@@ -1,8 +1,8 @@
-use super::ParamValue;
 use super::{
     BinType, FlowCondition, FlowID, GroupType, Limit, LimitSelector, LoopCount, PatternGroupType,
     ResourcesType, UniquenessOption,
 };
+use super::{ParamValue, SetupRefValue};
 use crate::ast::Meta;
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::prog_gen::PGM;
@@ -58,6 +58,19 @@ pub fn set_test_attr(
     meta: Option<Meta>,
 ) -> Result<()> {
     let n = node!(PGM::SetAttr, id, name.to_owned(), value, allow_missing; meta);
+    FLOW.push(n)?;
+    Ok(())
+}
+
+/// Set a typed setupRef attribute (or list containing setupRefs) on a test, invocation, or collection item
+pub fn set_test_setup_ref_attr(
+    id: usize,
+    name: &str,
+    value: SetupRefValue,
+    allow_missing: bool,
+    meta: Option<Meta>,
+) -> Result<()> {
+    let n = node!(PGM::SetSetupRefAttr, id, name.to_owned(), value, allow_missing; meta);
     FLOW.push(n)?;
     Ok(())
 }

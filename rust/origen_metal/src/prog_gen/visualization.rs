@@ -278,16 +278,45 @@ fn parameter_details(scope: &str, prefix: &str, test: &Test) -> Vec<ParameterDet
             (Some(_), None) => true,
             _ => false,
         };
+        let (configured, value_str, default_str) = if let Some(sr) = test.setup_refs.get(name) {
+            let default_sr = test.definition.default_setup_refs.get(name);
+            let configured = match default_sr {
+                Some(default) => !default.is_same_value(sr),
+                None => true,
+            };
+            (
+                configured,
+                if configured {
+                    Some(sr.to_string())
+                } else {
+                    None
+                },
+                default_sr.map(|d| d.to_string()),
+            )
+        } else {
+            let default_sr = test.definition.default_setup_refs.get(name);
+            (
+                configured,
+                if configured {
+                    value.map(parameter_value)
+                } else {
+                    None
+                },
+                default
+                    .map(parameter_value)
+                    .or_else(|| default_sr.map(|d| d.to_string())),
+            )
+        };
         parameters.push(ParameterDetails {
             scope: scope.to_string(),
             path: join_path(prefix, name),
-            kind: parameter_kind(kind),
-            value: if configured {
-                value.map(parameter_value)
+            kind: if test.definition.setup_ref_params.contains(name) {
+                "SetupRef".to_string()
             } else {
-                None
+                parameter_kind(kind)
             },
-            default: default.map(parameter_value),
+            value: value_str,
+            default: default_str,
             configured,
             aliases: aliases_for(name, &test.definition.aliases),
             constraints: test
@@ -313,15 +342,25 @@ fn parameter_details(scope: &str, prefix: &str, test: &Test) -> Vec<ParameterDet
     }
     for (name, value) in &test.values {
         if !test.definition.params.contains_key(name) {
-            let kind = match value {
-                ParamValue::SetupRef(_) => ParamType::SetupRef,
-                _ => ParamType::Any,
-            };
             parameters.push(ParameterDetails {
                 scope: scope.to_string(),
                 path: join_path(prefix, name),
-                kind: parameter_kind(&kind),
+                kind: parameter_kind(&ParamType::Any),
                 value: Some(parameter_value(value)),
+                default: None,
+                configured: true,
+                aliases: Vec::new(),
+                constraints: Vec::new(),
+            });
+        }
+    }
+    for (name, value) in &test.setup_refs {
+        if !test.definition.params.contains_key(name) {
+            parameters.push(ParameterDetails {
+                scope: scope.to_string(),
+                path: join_path(prefix, name),
+                kind: "SetupRef".to_string(),
+                value: Some(value.to_string()),
                 default: None,
                 configured: true,
                 aliases: Vec::new(),
@@ -343,9 +382,22 @@ fn collect_collection_parameters(
         parameters.push(ParameterDetails {
             scope: scope.to_string(),
             path: join_path(prefix, name),
-            kind: parameter_kind(kind),
+            kind: if collection.setup_ref_params.contains(name) {
+                "SetupRef".to_string()
+            } else {
+                parameter_kind(kind)
+            },
             value: None,
-            default: collection.default_values.get(name).map(parameter_value),
+            default: collection
+                .default_values
+                .get(name)
+                .map(parameter_value)
+                .or_else(|| {
+                    collection
+                        .default_setup_refs
+                        .get(name)
+                        .map(|d| d.to_string())
+                }),
             configured: false,
             aliases: aliases_for(name, &collection.aliases),
             constraints: collection
@@ -397,7 +449,6 @@ fn parameter_value(value: &ParamValue) -> String {
         ParamValue::String(value) | ParamValue::Class(value) | ParamValue::Any(value) => {
             value.clone()
         }
-        ParamValue::SetupRef(value) => format!("setupRef({})", value),
         ParamValue::Bool(value) => value.to_string(),
         ParamValue::Int(value) => value.to_string(),
         ParamValue::UInt(value) => value.to_string(),
@@ -422,6 +473,7 @@ fn describe_node(attrs: &PGM, model: &Model) -> Option<(&'static str, String, Op
         | PGM::AssignTestToInv(_, _)
         | PGM::DefTestCollectionItem(_, _, _, _, _)
         | PGM::SetAttr(_, _, _, _)
+        | PGM::SetSetupRefAttr(_, _, _, _)
         | PGM::SetLimit(_, _, _, _)
         | PGM::DefSubTest(_, _, _, _, _)
         | PGM::PatternGroup(_, _, _, _)

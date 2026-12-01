@@ -323,3 +323,275 @@ def test_setup_ref_rejects_incompatible_types_and_bad_attr_names(tmp_path):
     om.prog_gen.end_flow(refs)
     with pytest.raises(RuntimeError, match="Cannot assign a setupRef value"):
         om.prog_gen.render_program_for("v93ksmt8", str(tmp_path / "out_name"))
+
+
+def test_measurement_collision_emits_once_and_aligns_pattern_bookkeeping(tmp_path):
+    tpl_dir = tmp_path / "templates"
+    _write_template(
+        tpl_dir,
+        "custom_lib",
+        "simple",
+        {
+            "class_name": "example.tm.Simple",
+            "parameters": {
+                "pinList": {"type": "String"},
+            },
+        },
+    )
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    om.prog_gen.set_smt8_options(False, False)
+
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(8)
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+
+    # Suite legacy pattern/spec overridden by method SetupRef on measurement.pattern/specification
+    tm_method_wins = v93k.new_test_method("simple", "custom_lib")
+    tm_method_wins.set_attr("measurement.pattern", SetupRef("pkg.patterns.Qualified"))
+    tm_method_wins.set_attr("measurement.specification", SetupRef("pkg.specs.QualifiedSpec"))
+    ts_method_wins = v93k.new_test_suite("method_override_suite")
+    ts_method_wins.pattern = "LegacyPat"
+    ts_method_wins.spec = "LegacySpec"
+    ts_method_wins.test_method = tm_method_wins
+    interface.add_test(ts_method_wins, False)
+
+    # Suite SetupRef overrides both legacy pattern and method SetupRef
+    tm_suite_wins = v93k.new_test_method("simple", "custom_lib")
+    tm_suite_wins.set_attr("measurement.pattern", SetupRef("pkg.patterns.MethodLoses"))
+    ts_suite_wins = v93k.new_test_suite("suite_override_suite")
+    ts_suite_wins.pattern = "LegacyPat2"
+    ts_suite_wins.set_attr("measurement.pattern", SetupRef("pkg.patterns.SuiteWins"))
+    ts_suite_wins.test_method = tm_suite_wins
+    interface.add_test(ts_suite_wins, False)
+
+    om.prog_gen.end_flow(refs)
+    rendered = _render_flow(tmp_path)
+
+    assert (
+        "        suite method_override_suite calls example.tm.Simple {\n"
+        "            measurement.pattern = setupRef(pkg.patterns.Qualified);\n"
+        "            measurement.specification = setupRef(pkg.specs.QualifiedSpec);\n"
+        "        }\n"
+    ) in rendered, rendered
+    assert (
+        "        suite suite_override_suite calls example.tm.Simple {\n"
+        "            measurement.pattern = setupRef(pkg.patterns.SuiteWins);\n"
+        "        }\n"
+    ) in rendered, rendered
+    assert "LegacyPat" not in rendered
+    assert "LegacySpec" not in rendered
+    assert "MethodLoses" not in rendered
+
+
+def test_setup_ref_rejected_on_unsupported_targets_and_allowed_for_generic_v93k_on_smt8(tmp_path):
+    tpl_dir = tmp_path / "templates"
+    _write_template(
+        tpl_dir,
+        "custom_lib",
+        "simple",
+        {
+            "class_name": "example.tm.Simple",
+            "parameters": {
+                "refList": {"type": "ListStrings"},
+            },
+        },
+    )
+    # Also write an SMT7 template with a SetupRef-typed default parameter
+    smt7_tpl = tpl_dir / "v93ksmt7" / "custom_lib" / "with_ref.json"
+    smt7_tpl.parent.mkdir(parents=True, exist_ok=True)
+    smt7_tpl.write_text(
+        json.dumps(
+            {
+                "class_name": "example.tm.WithRef",
+                "parameters": {
+                    "primarySpec": {"type": "SetupRef", "value": "pkg.specs.Default"},
+                    "refList": {"type": "ListStrings"},
+                },
+            }
+        )
+    )
+    smt7_plain = tpl_dir / "v93ksmt7" / "custom_lib" / "simple.json"
+    smt7_plain.write_text(
+        json.dumps(
+            {
+                "class_name": "example.tm.Simple",
+                "parameters": {
+                    "refList": {"type": "ListStrings"},
+                },
+            }
+        )
+    )
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    om.prog_gen.set_smt8_options(False, False)
+
+    interface = om.interface.PyInterface()
+
+    # 1. SMT7 suite with SetupRef is rejected
+    v93k7 = om.tester_apis.V93K(7)
+    refs = om.prog_gen.start_new_flow("smt7_suite_ref", None, None, None)
+    tm7 = v93k7.new_test_method("simple", "custom_lib")
+    ts7 = v93k7.new_test_suite("s7")
+    ts7.set_attr("pattern", SetupRef("pkg.patterns.Qualified"))
+    ts7.test_method = tm7
+    interface.add_test(ts7, False)
+    om.prog_gen.end_flow(refs)
+    with pytest.raises(RuntimeError, match="only supported when rendering for V93KSMT8"):
+        om.prog_gen.render_program_for("v93ksmt7", str(tmp_path / "out_smt7_suite"))
+
+    # 2. SMT7 list containing SetupRef is rejected
+    om.prog_gen.reset()
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    refs = om.prog_gen.start_new_flow("smt7_list_ref", None, None, None)
+    tm7 = v93k7.new_test_method("simple", "custom_lib")
+    tm7.set_attr("refList", [SetupRef("pkg.specs.A"), "plain"])
+    ts7 = v93k7.new_test_suite("s7_list")
+    ts7.test_method = tm7
+    interface.add_test(ts7, False)
+    om.prog_gen.end_flow(refs)
+    with pytest.raises(RuntimeError, match="only supported when rendering for V93KSMT8"):
+        om.prog_gen.render_program_for("v93ksmt7", str(tmp_path / "out_smt7_list"))
+
+    # 3. SMT7 template-imported SetupRef is rejected
+    om.prog_gen.reset()
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    refs = om.prog_gen.start_new_flow("smt7_tpl_ref", None, None, None)
+    tm7_tpl = v93k7.new_test_method("with_ref", "custom_lib")
+    ts7 = v93k7.new_test_suite("s7_tpl")
+    ts7.test_method = tm7_tpl
+    interface.add_test(ts7, False)
+    om.prog_gen.end_flow(refs)
+    with pytest.raises(RuntimeError, match="only supported when rendering for V93KSMT8"):
+        om.prog_gen.render_program_for("v93ksmt7", str(tmp_path / "out_smt7_tpl"))
+
+    # 4. UltraFLEX test with SetupRef is rejected
+    om.prog_gen.reset()
+    refs = om.prog_gen.start_new_flow("uflex_ref", None, None, None)
+    igxl = om.tester_apis.IGXL("ultraflex")
+    ti = igxl.new_test_instance("t1", "functional", "std")
+    ti.set_attr("customRef", SetupRef("pkg.specs.Unsupported"))
+    interface.add_test(ti, False)
+    om.prog_gen.end_flow(refs)
+    with pytest.raises(RuntimeError, match="only supported when rendering for V93KSMT8"):
+        om.prog_gen.render_program_for("ultraflex", str(tmp_path / "out_uflex"))
+
+    # 5. Generic V93K definition works when rendered for SMT8 and fails when rendered for SMT7
+    om.prog_gen.reset()
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    om.prog_gen.set_smt8_options(False, False)
+    v93k_generic = om.tester_apis.V93K()
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    tm_gen = v93k_generic.new_test_method("simple", "custom_lib")
+    ts_gen = v93k_generic.new_test_suite("generic_suite")
+    ts_gen.set_attr("operatingSequence", SetupRef("pkg.opSeqs.generic_burst"))
+    ts_gen.test_method = tm_gen
+    interface.add_test(ts_gen, False)
+    om.prog_gen.end_flow(refs)
+
+    rendered_smt8 = _render_flow(tmp_path)
+    assert "operatingSequence = setupRef(pkg.opSeqs.generic_burst);" in rendered_smt8
+    with pytest.raises(RuntimeError, match="only supported when rendering for V93KSMT8"):
+        om.prog_gen.render_program_for("v93ksmt7", str(tmp_path / "out_generic_smt7"))
+
+
+def test_suite_setup_ref_override_validates_attached_method_schema(tmp_path):
+    tpl_dir = tmp_path / "templates"
+    _write_template(
+        tpl_dir,
+        "custom_lib",
+        "schema",
+        {
+            "class_name": "example.tm.Schema",
+            "parameters": {
+                "tries": {"type": "Int"},
+                "mode": {"type": "String", "accepted_values": ["FAST", "SLOW"]},
+            },
+        },
+    )
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    om.prog_gen.set_smt8_options(False, False)
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(8)
+
+    # Suite SetupRef set AFTER attaching method fails Int type check
+    refs = om.prog_gen.start_new_flow("after_attach", None, None, None)
+    tm = v93k.new_test_method("schema", "custom_lib")
+    ts = v93k.new_test_suite("s_after")
+    ts.test_method = tm
+    ts.set_attr("tries", SetupRef("pkg.Custom"))
+    interface.add_test(ts, False)
+    om.prog_gen.end_flow(refs)
+    with pytest.raises(RuntimeError, match="does not match the required type"):
+        om.prog_gen.render_program_for("v93ksmt8", str(tmp_path / "out_after"))
+
+    # Suite SetupRef set BEFORE attaching method also fails Int type check
+    om.prog_gen.reset()
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    refs = om.prog_gen.start_new_flow("before_attach", None, None, None)
+    tm = v93k.new_test_method("schema", "custom_lib")
+    ts = v93k.new_test_suite("s_before")
+    ts.set_attr("tries", SetupRef("pkg.Custom"))
+    ts.test_method = tm
+    interface.add_test(ts, False)
+    om.prog_gen.end_flow(refs)
+    with pytest.raises(RuntimeError, match="does not match the required type"):
+        om.prog_gen.render_program_for("v93ksmt8", str(tmp_path / "out_before"))
+
+    # Suite SetupRef violating method accepted_values constraint is rejected
+    om.prog_gen.reset()
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    refs = om.prog_gen.start_new_flow("bad_constraint", None, None, None)
+    tm = v93k.new_test_method("schema", "custom_lib")
+    ts = v93k.new_test_suite("s_constraint")
+    ts.set_attr("mode", SetupRef("pkg.Custom"))
+    ts.test_method = tm
+    interface.add_test(ts, False)
+    om.prog_gen.end_flow(refs)
+    with pytest.raises(RuntimeError, match="not one of the permitted values"):
+        om.prog_gen.render_program_for("v93ksmt8", str(tmp_path / "out_constraint"))
+
+
+def test_replacing_aliased_setup_ref_with_legacy_string_and_tname_rejection(tmp_path):
+    tpl_dir = tmp_path / "templates"
+    _write_template(
+        tpl_dir,
+        "custom_lib",
+        "simple",
+        {
+            "class_name": "example.tm.Simple",
+            "parameters": {},
+        },
+    )
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    om.prog_gen.set_smt8_options(False, True)
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(8)
+
+    # Replacing aliased SetupRef ("seqlbl") with legacy string preserves alias routing to pattern
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    tm = v93k.new_test_method("simple", "custom_lib")
+    ts = v93k.new_test_suite("alias_suite")
+    ts.set_attr("seqlbl", SetupRef("pkg.Custom"))
+    ts.set_attr("seqlbl", "Replacement")
+    ts.set_attr("tname", "LimitsName")
+    ts.set_attr("tname", None)
+    ts.test_method = tm
+    interface.add_test(ts, False)
+    om.prog_gen.end_flow(refs)
+
+    rendered = _render_flow(tmp_path)
+    assert "measurement.pattern = setupRef(patterns.Replacement);" in rendered, rendered
+    assert "pkg.Custom" not in rendered
+
+    # Assigning SetupRef to tname raises an error instead of silently clearing tname
+    om.prog_gen.reset()
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    refs = om.prog_gen.start_new_flow("bad_tname", None, None, None)
+    tm = v93k.new_test_method("simple", "custom_lib")
+    ts = v93k.new_test_suite("tname_suite")
+    ts.set_attr("tname", "LimitsName")
+    ts.set_attr("tname", SetupRef("pkg.Custom"))
+    ts.test_method = tm
+    interface.add_test(ts, False)
+    om.prog_gen.end_flow(refs)
+    with pytest.raises(RuntimeError, match="Cannot assign a setupRef value"):
+        om.prog_gen.render_program_for("v93ksmt8", str(tmp_path / "out_tname"))

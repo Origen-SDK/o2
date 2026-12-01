@@ -2,7 +2,7 @@ use crate::prog_gen::advantest::smt8::processors::create_flow_data::FlowData;
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::prog_gen::{
     BinType, FlowCondition, FlowID, GroupType, IGXLResource, Limit, LimitSelector, ParamValue,
-    PatternGroupType, ResourcesType, UniquenessOption,
+    PatternGroupType, ResourcesType, SetupRefValue, UniquenessOption,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -39,6 +39,8 @@ pub enum PGM {
     DefTestCollectionItem(usize, usize, String, String, bool),
     /// Set the attribute with the given name within the given test (ID), to the given value
     SetAttr(usize, String, Option<ParamValue>, bool),
+    /// Set a typed setupRef attribute (or list containing setupRefs) on a test, invocation, or collection item
+    SetSetupRefAttr(usize, String, SetupRefValue, bool),
     /// Set the limit of the given test or invocation, (test_id, inv_id, hi/lo, value). Note that either test_id
     /// or inv_id must be present, but not both.
     SetLimit(Option<usize>, Option<usize>, LimitSelector, Option<Limit>),

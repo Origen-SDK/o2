@@ -26,6 +26,7 @@ pub fn run(node: &Node<PGM>, tester: SupportedTester, model: Model) -> Result<(N
     let ast = node.process(&mut p)?.unwrap();
     p.pass = 1;
     let ast = ast.process(&mut p)?.unwrap();
+    p.model.validate_setup_refs_for_target()?;
     Ok((ast, p.model))
 }
 
@@ -121,6 +122,18 @@ impl Processor<PGM> for ExtractToModel {
                     trace!(
                         self.model
                             .set_test_attr(*id, name, value.to_owned(), *allow_missing),
+                        node
+                    );
+                    Return::None
+                }
+                PGM::SetSetupRefAttr(id, name, value, allow_missing) => {
+                    trace!(
+                        self.model.set_test_setup_ref_attr(
+                            *id,
+                            name,
+                            value.to_owned(),
+                            *allow_missing
+                        ),
                         node
                     );
                     Return::None

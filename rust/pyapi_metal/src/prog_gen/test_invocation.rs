@@ -1,6 +1,6 @@
 use super::src_caller_meta;
 use super::Test;
-use super::{to_limit_param_value, to_param_value};
+use super::{set_attr_from_py, to_limit_param_value};
 use crate::prog_gen::flow_options;
 use origen_metal::prog_gen::{flow_api, Limit, LimitSelector, ParamValue, SupportedTester};
 use origen_metal::Result;
@@ -77,12 +77,12 @@ impl TestInvocation {
             let test = value.extract::<Test>()?;
             return self.set_test_obj(test);
         }
-        self._set_attr(name, to_param_value(value)?, false)?;
+        set_attr_from_py(self.id, name, Some(value), false)?;
         Ok(())
     }
 
-    #[pyo3(signature=(name, value=None, allow_missing=false))]
-    pub fn set_attr(
+    #[pyo3(name = "set_attr", signature=(name, value=None, allow_missing=false))]
+    pub fn py_set_attr(
         &mut self,
         name: &str,
         value: Option<&PyAny>,
@@ -95,11 +95,7 @@ impl TestInvocation {
                 }
             }
         }
-        let value = match value {
-            Some(x) if !x.is_none() => to_param_value(x)?,
-            _ => None,
-        };
-        flow_api::set_test_attr(self.id, name, value, allow_missing, src_caller_meta())?;
+        set_attr_from_py(self.id, name, value, allow_missing)?;
         Ok(())
     }
 }
@@ -135,7 +131,7 @@ impl TestInvocation {
                         } else if name == "hi_limit" {
                             t.set_hi_limit(v)?;
                         } else {
-                            t._set_attr(&name, to_param_value(v)?, allow_missing)?;
+                            set_attr_from_py(t.id, &name, Some(v), allow_missing)?;
                         }
                     }
                 } else {
@@ -146,7 +142,7 @@ impl TestInvocation {
         Ok(t)
     }
 
-    pub fn _set_attr(
+    pub fn set_attr(
         &self,
         name: &str,
         value: Option<ParamValue>,

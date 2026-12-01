@@ -441,9 +441,10 @@ fn _get_stack(max_depth: Option<usize>, filter: Filter) -> StdResult<Vec<FrameIn
 }
 
 pub fn to_param_value(value: &PyAny) -> Result<Option<ParamValue>> {
-    Ok(if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
-        Some(ParamValue::SetupRef(v.reference.clone()))
-    } else if let Ok(v) = value.extract::<bool>() {
+    if value.extract::<PyRef<SetupRef>>().is_ok() {
+        bail!("SetupRef cannot be converted to a plain ParamValue");
+    }
+    Ok(if let Ok(v) = value.extract::<bool>() {
         Some(ParamValue::Bool(v))
     } else if let Ok(v) = value.extract::<u64>() {
         Some(ParamValue::UInt(v))
@@ -473,8 +474,7 @@ pub fn to_param_value(value: &PyAny) -> Result<Option<ParamValue>> {
                 | ParamValue::UInt(_)
                 | ParamValue::Int(_)
                 | ParamValue::Float(_)
-                | ParamValue::String(_)
-                | ParamValue::SetupRef(_) => values.push(item),
+                | ParamValue::String(_) => values.push(item),
                 _ => bail!("Illegal list value: only scalar elements are supported"),
             }
         }
@@ -484,6 +484,95 @@ pub fn to_param_value(value: &PyAny) -> Result<Option<ParamValue>> {
     } else {
         Some(ParamValue::Any(format!("{}", value.str()?)))
     })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PyAttrValue {
+    Param(Option<ParamValue>),
+    SetupRef(origen_metal::prog_gen::SetupRefValue),
+}
+
+pub(crate) fn to_attr_value(value: &PyAny) -> Result<PyAttrValue> {
+    if value.is_none() {
+        return Ok(PyAttrValue::Param(None));
+    }
+    if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
+        return Ok(PyAttrValue::SetupRef(
+            origen_metal::prog_gen::SetupRefValue::setup_ref(v.reference.clone())?,
+        ));
+    }
+    if value.downcast::<PyList>().is_ok() || value.downcast::<PyTuple>().is_ok() {
+        let mut has_setup_ref = false;
+        let mut items: Vec<origen_metal::prog_gen::SetupRefListItem> = vec![];
+        for item in value.iter()? {
+            let item = item?;
+            if item.is_none() {
+                bail!("Illegal list value: None elements are not supported")
+            }
+            if item.downcast::<PyList>().is_ok() || item.downcast::<PyTuple>().is_ok() {
+                bail!("Illegal list value: nested lists and tuples are not supported")
+            }
+            if item.downcast::<PyDict>().is_ok() {
+                bail!("Illegal list value: mapping elements are not supported")
+            }
+            if let Ok(sr) = item.extract::<PyRef<SetupRef>>() {
+                has_setup_ref = true;
+                items.push(origen_metal::prog_gen::SetupRefListItem::SetupRef(
+                    origen_metal::prog_gen::SetupRef::new(sr.reference.clone())?,
+                ));
+            } else {
+                let pv = to_param_value(item)?.ok_or_else(|| {
+                    Error::new("Illegal list value: None elements are not supported")
+                })?;
+                match pv {
+                    ParamValue::Bool(_)
+                    | ParamValue::UInt(_)
+                    | ParamValue::Int(_)
+                    | ParamValue::Float(_)
+                    | ParamValue::String(_) => {
+                        items.push(origen_metal::prog_gen::SetupRefListItem::Param(pv));
+                    }
+                    _ => bail!("Illegal list value: only scalar elements are supported"),
+                }
+            }
+        }
+        if has_setup_ref {
+            return Ok(PyAttrValue::SetupRef(
+                origen_metal::prog_gen::SetupRefValue::List(items),
+            ));
+        }
+        let plain = items
+            .into_iter()
+            .map(|item| match item {
+                origen_metal::prog_gen::SetupRefListItem::Param(pv) => pv,
+                origen_metal::prog_gen::SetupRefListItem::SetupRef(_) => unreachable!(),
+            })
+            .collect();
+        return Ok(PyAttrValue::Param(Some(ParamValue::List(plain))));
+    }
+    Ok(PyAttrValue::Param(to_param_value(value)?))
+}
+
+pub(crate) fn set_attr_from_py(
+    id: usize,
+    name: &str,
+    value: Option<&PyAny>,
+    allow_missing: bool,
+) -> Result<()> {
+    match value {
+        Some(v) => match to_attr_value(v)? {
+            PyAttrValue::Param(pv) => {
+                flow_api::set_test_attr(id, name, pv, allow_missing, src_caller_meta())?;
+            }
+            PyAttrValue::SetupRef(sr) => {
+                flow_api::set_test_setup_ref_attr(id, name, sr, allow_missing, src_caller_meta())?;
+            }
+        },
+        None => {
+            flow_api::set_test_attr(id, name, None, allow_missing, src_caller_meta())?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn to_limit_param_value(value: &PyAny) -> Result<Option<ParamValue>> {
@@ -557,30 +646,17 @@ pub fn to_param_value_with_type(ptype: &ParamType, value: &PyAny) -> Result<Para
             }
         }
         ParamType::String => {
-            if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
-                Ok(ParamValue::SetupRef(v.reference.clone()))
-            } else if let Ok(v) = value.extract::<String>() {
+            if let Ok(v) = value.extract::<String>() {
                 Ok(ParamValue::String(v))
             } else {
                 bail!("Illegal value, expected a String, got: '{}'", value)
             }
         }
         ParamType::Class => {
-            if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
-                Ok(ParamValue::SetupRef(v.reference.clone()))
-            } else if let Ok(v) = value.extract::<String>() {
+            if let Ok(v) = value.extract::<String>() {
                 Ok(ParamValue::Class(v))
             } else {
                 bail!("Illegal value, expected a Class, got: '{}'", value)
-            }
-        }
-        ParamType::SetupRef => {
-            if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
-                Ok(ParamValue::SetupRef(v.reference.clone()))
-            } else if let Ok(v) = value.extract::<String>() {
-                ParamValue::setup_ref(v)
-            } else {
-                bail!("Illegal value, expected a SetupRef, got: '{}'", value)
             }
         }
         ParamType::ListStrings | ParamType::ListClasses => match to_param_value(value)? {
@@ -607,12 +683,6 @@ pub fn to_param_value_with_type(ptype: &ParamType, value: &PyAny) -> Result<Para
             )),
             _ => bail!("Illegal value, expected a List, got: '{}'", value),
         },
-        ParamType::Any => {
-            if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
-                Ok(ParamValue::SetupRef(v.reference.clone()))
-            } else {
-                Ok(ParamValue::Any(format!("{}", value.str()?)))
-            }
-        }
+        ParamType::Any => Ok(ParamValue::Any(format!("{}", value.str()?))),
     }
 }

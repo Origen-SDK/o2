@@ -1,6 +1,6 @@
 use super::src_caller_meta;
 use super::TestCollectionItem;
-use super::{to_limit_param_value, to_param_value};
+use super::{set_attr_from_py, to_limit_param_value};
 use crate::prog_gen::flow_options;
 use origen_metal::prog_gen::{flow_api, Limit, LimitSelector, ParamValue, SupportedTester};
 use origen_metal::Result;
@@ -47,7 +47,7 @@ impl Test {
                         } else if name == "hi_limit" {
                             t.set_hi_limit(v)?;
                         } else {
-                            t._set_attr(&name, to_param_value(v)?, allow_missing)?;
+                            set_attr_from_py(t.id, &name, Some(v), allow_missing)?;
                         }
                     }
                 } else {
@@ -114,11 +114,7 @@ impl Test {
 
     #[pyo3(signature=(name, value, allow_missing=false))]
     pub fn set_attr(&self, name: &str, value: Option<&PyAny>, allow_missing: bool) -> Result<()> {
-        let value = match value {
-            Some(x) => to_param_value(x)?,
-            None => None,
-        };
-        flow_api::set_test_attr(self.id, name, value, allow_missing, src_caller_meta())?;
+        set_attr_from_py(self.id, name, value, allow_missing)?;
         Ok(())
     }
 
@@ -200,7 +196,7 @@ impl Test {
     }
 
     fn __setattr__(&mut self, name: &str, value: &PyAny) -> PyResult<()> {
-        self._set_attr(name, to_param_value(value)?, false)?;
+        set_attr_from_py(self.id, name, Some(value), false)?;
         Ok(())
     }
 }

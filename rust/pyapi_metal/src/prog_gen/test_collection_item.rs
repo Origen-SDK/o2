@@ -1,5 +1,5 @@
+use super::set_attr_from_py;
 use super::src_caller_meta;
-use super::to_param_value;
 use origen_metal::prog_gen::{flow_api, ParamValue};
 use origen_metal::Result;
 use pyo3::prelude::*;
@@ -30,11 +30,7 @@ impl TestCollectionItem {
 impl TestCollectionItem {
     #[pyo3(signature=(name, value=None, allow_missing=false))]
     pub fn set_attr(&self, name: &str, value: Option<&PyAny>, allow_missing: bool) -> Result<()> {
-        let value = match value {
-            Some(v) => to_param_value(v)?,
-            None => None,
-        };
-        self.set_attr_value(name, value, allow_missing)?;
+        set_attr_from_py(self.id, name, value, allow_missing)?;
         Ok(())
     }
 
@@ -56,7 +52,7 @@ impl TestCollectionItem {
     }
 
     fn __setattr__(&mut self, name: &str, value: &PyAny) -> PyResult<()> {
-        self.set_attr_value(name, to_param_value(value)?, false)?;
+        set_attr_from_py(self.id, name, Some(value), false)?;
         Ok(())
     }
 }

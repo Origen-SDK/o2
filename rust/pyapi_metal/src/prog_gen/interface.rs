@@ -94,7 +94,7 @@ impl PyInterface {
                             IGXL::new(Some(t.tester.to_string()))?.new_flow_line(allow_missing, kwargs)?;
                         flow_line.set_test_obj(t)?;
                         if let Some(number) = number {
-                            flow_line._set_attr(
+                            flow_line.set_attr(
                                 "number",
                                 Some(origen_metal::prog_gen::ParamValue::UInt(number as u64)),
                                 false,

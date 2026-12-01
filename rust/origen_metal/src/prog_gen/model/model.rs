@@ -1,7 +1,7 @@
 use super::template_loader::load_test_from_lib;
 use super::{
-    Flow, Limit, ParamValue, Pattern, PatternReferenceType, PatternType, ResourcesType, SubTest,
-    Test, TestCollectionItem, Variable, VariableOperation, VariableType,
+    Flow, Limit, ParamValue, Pattern, PatternReferenceType, PatternType, ResourcesType,
+    SetupRefValue, SubTest, Test, TestCollectionItem, Variable, VariableOperation, VariableType,
 };
 use crate::prog_gen::model::test::TEST_NUMBER_ALIASES;
 use crate::prog_gen::supported_testers::SupportedTester;
@@ -313,6 +313,14 @@ impl Model {
                 .insert(template_name.to_owned(), test);
         }
         let mut test = self.templates[library_name][template_name].clone();
+        if *tester != SupportedTester::V93KSMT8 && test.has_setup_ref_usage() {
+            bail!(
+                "SetupRef parameters or values in test template '{}.{}' are only supported when rendering for V93KSMT8 (target '{}')",
+                library_name,
+                template_name,
+                tester
+            );
+        }
         test.name = name;
         test.id = id;
         test.template_library = Some(library_name.to_string());
@@ -409,6 +417,7 @@ impl Model {
         inv.test_id = Some(test_id);
         let test = self.tests.get_mut(&test_id).unwrap();
         test.test_id = Some(inv_id);
+        inv.validate_invocation_setup_refs_against_test(test)?;
         Ok(())
     }
 
@@ -481,31 +490,24 @@ impl Model {
                         bail!("Invalid value for test number attribute, must be an integer or string representing an integer");
                     }
                 }
-            } else if let Some(ParamValue::SetupRef(reference)) = value {
-                inv.set_invocation_setup_ref(name, reference)?;
-            } else if !inv.definition.params.contains_key(name)
-                && matches!(inv.values.get(name), Some(ParamValue::SetupRef(_)))
-            {
-                inv.values.shift_remove(name);
-                if value.is_some() {
-                    if let Some(tid) = inv.test_id {
-                        if let Some(test) = self.tests.get_mut(&tid) {
-                            test.set(name, value, true)?;
-                        } else {
-                            bail!("Something has gone wrong, no test exists with ID '{}', it was referened by this test invocation: \n{:?}", id, inv);
-                        }
-                    }
-                }
             } else if inv.has_param(name) {
+                let canonical = inv.to_param_name(name).ok().map(|s| s.to_owned());
                 inv.set(name, value, true)?;
+                inv.setup_refs.shift_remove(name);
+                if let Some(canonical) = canonical {
+                    inv.setup_refs.shift_remove(&canonical);
+                }
             } else {
-                if let Some(tid) = inv.test_id {
+                let tid = inv.test_id;
+                if let Some(tid) = tid {
                     if let Some(test) = self.tests.get_mut(&tid) {
                         test.set(name, value, true)?;
                     } else {
                         bail!("Something has gone wrong, no test exists with ID '{}', it was referened by this test invocation: \n{:?}", id, inv);
                     }
                 }
+                let inv = self.test_invocations.get_mut(&id).unwrap();
+                inv.setup_refs.shift_remove(name);
             }
             return Ok(());
         }
@@ -523,6 +525,91 @@ impl Model {
             "Something has gone wrong, no test or invocation exists with ID '{}'",
             id
         )
+    }
+
+    /// Set a typed setupRef attribute (or list containing setupRefs) on a test, invocation, or
+    /// collection item. Only supported when rendering for V93KSMT8.
+    pub fn set_test_setup_ref_attr(
+        &mut self,
+        id: usize,
+        name: &str,
+        value: SetupRefValue,
+        allow_missing: bool,
+    ) -> Result<()> {
+        if self.tester != SupportedTester::V93KSMT8 {
+            bail!(
+                "SetupRef values are only supported when rendering for V93KSMT8 (attribute '{}' on target '{}')",
+                name,
+                self.tester
+            );
+        }
+        if self.test_invocations.contains_key(&id) {
+            let tid = self.test_invocations[&id].test_id;
+            let attached_test = match tid {
+                Some(tid) => match self.tests.get(&tid) {
+                    Some(test) => Some(test),
+                    None => {
+                        let inv = &self.test_invocations[&id];
+                        bail!("Something has gone wrong, no test exists with ID '{}', it was referened by this test invocation: \n{:?}", id, inv);
+                    }
+                },
+                None => None,
+            };
+            let inv = self.test_invocations.get_mut(&id).unwrap();
+            inv.set_invocation_setup_ref(name, value, attached_test)?;
+            return Ok(());
+        }
+        if self.tests.contains_key(&id) {
+            let test = self.tests.get_mut(&id).unwrap();
+            test.set_setup_ref(name, value, allow_missing)?;
+            return Ok(());
+        }
+        if self.test_collection_items.contains_key(&id) {
+            let item = self.test_collection_items.get_mut(&id).unwrap();
+            item.set_setup_ref(name, value, allow_missing)?;
+            return Ok(());
+        }
+        bail!(
+            "Something has gone wrong, no test or invocation exists with ID '{}'",
+            id
+        )
+    }
+
+    /// Validate that no typed setupRef values or parameters are present when targeting a
+    /// renderer that cannot consume them.
+    pub fn validate_setup_refs_for_target(&self) -> Result<()> {
+        if self.tester == SupportedTester::V93KSMT8 {
+            return Ok(());
+        }
+        for inv in self.test_invocations.values() {
+            if inv.has_setup_ref_usage() {
+                bail!(
+                    "SetupRef values on test invocation '{}' are only supported when rendering for V93KSMT8 (target '{}')",
+                    inv.name,
+                    self.tester
+                );
+            }
+        }
+        for test in self.tests.values() {
+            if test.has_setup_ref_usage() {
+                bail!(
+                    "SetupRef values on test '{}' are only supported when rendering for V93KSMT8 (target '{}')",
+                    test.name,
+                    self.tester
+                );
+            }
+        }
+        for item in self.test_collection_items.values() {
+            if item.has_setup_ref_usage() {
+                bail!(
+                    "SetupRef values on collection item '{}[{}]' are only supported when rendering for V93KSMT8 (target '{}')",
+                    item.collection_name,
+                    item.instance_id,
+                    self.tester
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn add_test_collection_item(
