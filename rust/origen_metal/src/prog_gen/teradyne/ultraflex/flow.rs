@@ -57,12 +57,14 @@ enum InstanceLookup {
 pub(super) struct FlowGenerator {
     pub(super) model: Model,
     pub(super) rows: Vec<FlowRow>,
+    basic: bool,
     current_flow: Option<String>,
     job_bindings: Vec<JobSheetBinding>,
     gates: Vec<Gate>,
     resources: bool,
     pub(super) patsets: IndexMap<usize, Patset>,
     pub(super) wait_flags: HashMap<usize, Vec<String>>,
+    effective_wait_flags: Option<HashMap<usize, Vec<String>>>,
     label_counter: usize,
     pub(super) resources_rows: Vec<ResourceRow>,
     resource_filename: String,
@@ -75,24 +77,28 @@ pub(super) struct FlowGenerator {
 impl FlowGenerator {
     #[cfg(test)]
     pub(super) fn new(model: Model) -> Self {
-        Self::with_context(model, false, vec![])
+        Self::with_context(model, false, false, vec![], None)
     }
 
     pub(super) fn with_context(
         model: Model,
+        basic: bool,
         blank_unnamed_tname: bool,
         job_bindings: Vec<JobSheetBinding>,
+        effective_wait_flags: Option<HashMap<usize, Vec<String>>>,
     ) -> Self {
         let instance_names = build_instance_names(&model);
         Self {
             model,
             rows: vec![],
+            basic,
             current_flow: None,
             job_bindings,
             gates: vec![],
             resources: false,
             patsets: IndexMap::new(),
             wait_flags: HashMap::new(),
+            effective_wait_flags,
             label_counter: 0,
             resources_rows: vec![],
             resource_filename: "global".to_string(),
@@ -357,7 +363,7 @@ impl FlowGenerator {
     }
 
     fn job_matches_active_gates(&self, job: &str) -> bool {
-        let job_upper = job.to_ascii_uppercase();
+        let job_upper = job.to_uppercase();
         for gate in &self.gates {
             let Some(expr) = gate.job.as_deref() else {
                 continue;
@@ -429,20 +435,121 @@ impl FlowGenerator {
         }
     }
 
-    /// Resolve a test name string to a test instance ID:
-    /// 1. Preserve an unambiguous local binding in the current flow first.
-    /// 2. If consuming jobs declare test-instance sheets for this flow, resolve within those
-    ///    sheets (filtered by any active job gates on the row).
-    /// 3. Otherwise fall back to an unambiguous cross-flow match across the model.
-    fn test_id_by_instance_name(&self, name: &str) -> Option<usize> {
+    fn resolve_without_sheet_constraint(&self, name: &str) -> InstanceLookup {
         if let Some(flow) = self.model.get_flow(None) {
             match self.resolve_in_ids(flow.tests.iter().copied(), name) {
-                InstanceLookup::Found(id) => return Some(id),
-                InstanceLookup::Ambiguous => return None,
+                InstanceLookup::Found(id) => return InstanceLookup::Found(id),
+                InstanceLookup::Ambiguous => return InstanceLookup::Ambiguous,
                 InstanceLookup::NotFound => {}
             }
         }
+        self.resolve_in_ids(self.model.tests.keys().copied(), name)
+    }
 
+    fn resolve_for_job(
+        &self,
+        binding: &JobSheetBinding,
+        current_flow: &str,
+        name: &str,
+    ) -> InstanceLookup {
+        if binding.instances.is_empty() {
+            return self.resolve_without_sheet_constraint(name);
+        }
+
+        let local_sheet = format!("{}_instances", current_flow);
+        let includes_local_sheet = binding.instances.iter().any(|sheet| sheet == &local_sheet);
+        if includes_local_sheet {
+            if let Some(flow) = self.model.get_flow(None) {
+                match self.resolve_in_ids(flow.tests.iter().copied(), name) {
+                    InstanceLookup::Found(id) => return InstanceLookup::Found(id),
+                    InstanceLookup::Ambiguous => return InstanceLookup::Ambiguous,
+                    InstanceLookup::NotFound => {}
+                }
+            }
+        }
+
+        let mut job_ids = Vec::new();
+        for sheet in &binding.instances {
+            if includes_local_sheet && sheet == &local_sheet {
+                continue;
+            }
+            if let Some(provider_flow) = sheet.strip_suffix("_instances") {
+                if let Some(flow) = self.model.flows.get(provider_flow) {
+                    job_ids.extend(flow.tests.iter().copied());
+                }
+            }
+        }
+        self.resolve_in_ids(job_ids.iter().copied(), name)
+    }
+
+    fn same_inline_instance(&self, left_id: usize, right_id: usize) -> Result<bool> {
+        if left_id == right_id {
+            return Ok(true);
+        }
+        let wait_flags = self
+            .effective_wait_flags
+            .as_ref()
+            .unwrap_or(&self.wait_flags);
+        let left = self.instance_fields(left_id, wait_flags)?;
+        let right = self.instance_fields(right_id, wait_flags)?;
+        Ok(match (left, right) {
+            (Some(l), Some(r)) => l[1..INSTANCE_FIELDS - 1] == r[1..INSTANCE_FIELDS - 1],
+            (None, None) => true,
+            _ => false,
+        })
+    }
+
+    fn lookups_agree(&self, left: InstanceLookup, right: InstanceLookup) -> Result<bool> {
+        Ok(match (left, right) {
+            (InstanceLookup::Found(l), InstanceLookup::Found(r)) => {
+                self.same_inline_instance(l, r)?
+            }
+            (InstanceLookup::NotFound, InstanceLookup::NotFound)
+            | (InstanceLookup::Ambiguous, InstanceLookup::Ambiguous) => true,
+            _ => false,
+        })
+    }
+
+    fn describe_job_lookup(&self, binding: &JobSheetBinding, lookup: InstanceLookup) -> String {
+        match lookup {
+            InstanceLookup::Found(id) => {
+                let rendered = self
+                    .instance_names
+                    .get(&id)
+                    .map(String::as_str)
+                    .unwrap_or("?");
+                let proc_name = self
+                    .model
+                    .tests
+                    .get(&id)
+                    .and_then(|test| test.get("proc_name").ok().flatten())
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                if proc_name.is_empty() {
+                    format!("{} -> generated instance '{}'", binding.job, rendered)
+                } else {
+                    format!(
+                        "{} -> generated instance '{}' ({})",
+                        binding.job, rendered, proc_name
+                    )
+                }
+            }
+            InstanceLookup::NotFound => format!("{} -> external/unresolved", binding.job),
+            InstanceLookup::Ambiguous => {
+                format!("{} -> ambiguous generated instances", binding.job)
+            }
+        }
+    }
+
+    /// Resolve a test name string to a test instance ID for Basic flow tables:
+    /// 1. If consuming jobs reference this flow, resolve each active job independently using
+    ///    its declared test-instance sheets (keeping local preference when the job includes the
+    ///    local sheet or has no explicit sheet constraint).
+    /// 2. If active jobs resolve differently on the same row, return a diagnostic instructing
+    ///    callers to gate the invocation by job.
+    /// 3. Otherwise (no consuming job in the Job List), prefer an unambiguous local binding and
+    ///    fall back to an unambiguous cross-flow match across the model.
+    fn test_id_by_instance_name(&self, name: &str) -> Result<Option<usize>> {
         if let Some(current_flow) = self.current_flow.as_deref() {
             let flow_sheet = format!("{}_flow", current_flow);
             let consuming_jobs: Vec<&JobSheetBinding> = self
@@ -455,34 +562,51 @@ impl FlowGenerator {
                     .into_iter()
                     .filter(|binding| self.job_matches_active_gates(&binding.job))
                     .collect();
-                let has_declared_instances = matching_jobs
-                    .iter()
-                    .any(|binding| !binding.instances.is_empty());
-                if has_declared_instances {
-                    let mut job_ids = Vec::new();
-                    for binding in &matching_jobs {
-                        for sheet in &binding.instances {
-                            if let Some(provider_flow) = sheet.strip_suffix("_instances") {
-                                if let Some(flow) = self.model.flows.get(provider_flow) {
-                                    job_ids.extend(flow.tests.iter().copied());
-                                }
-                            }
-                        }
-                    }
-                    return match self.resolve_in_ids(job_ids.iter().copied(), name) {
-                        InstanceLookup::Found(id) => Some(id),
-                        InstanceLookup::Ambiguous | InstanceLookup::NotFound => None,
-                    };
-                } else if matching_jobs.is_empty() {
-                    return None;
+                if matching_jobs.is_empty() {
+                    return Ok(None);
                 }
+
+                let mut resolutions = Vec::with_capacity(matching_jobs.len());
+                for binding in matching_jobs {
+                    let lookup = self.resolve_for_job(binding, current_flow, name);
+                    resolutions.push((binding, lookup));
+                }
+
+                let first = resolutions[0].1;
+                let mut all_agree = true;
+                for &(_, lookup) in &resolutions[1..] {
+                    if !self.lookups_agree(first, lookup)? {
+                        all_agree = false;
+                        break;
+                    }
+                }
+                if !all_agree {
+                    let details: Vec<String> = resolutions
+                        .iter()
+                        .map(|(binding, lookup)| self.describe_job_lookup(binding, *lookup))
+                        .collect();
+                    bail!(
+                        "UltraFLEX Basic flow '{}' cannot inline string test invocation '{}' on a \
+                         single row because active jobs resolve it differently: {}. Gate the \
+                         invocation by job (for example with if_job) so each Basic flow row has a \
+                         single test instance.",
+                        current_flow,
+                        name,
+                        details.join("; "),
+                    );
+                }
+
+                return Ok(match first {
+                    InstanceLookup::Found(id) => Some(id),
+                    InstanceLookup::Ambiguous | InstanceLookup::NotFound => None,
+                });
             }
         }
 
-        match self.resolve_in_ids(self.model.tests.keys().copied(), name) {
+        Ok(match self.resolve_without_sheet_constraint(name) {
             InstanceLookup::Found(id) => Some(id),
             InstanceLookup::Ambiguous | InstanceLookup::NotFound => None,
-        }
+        })
     }
 
     fn string_test_row(
@@ -494,7 +618,10 @@ impl FlowGenerator {
         flow_id: &crate::prog_gen::FlowID,
         flag_pass: bool,
         flag_fail: bool,
-    ) {
+    ) -> Result<()> {
+        if self.resources {
+            return Ok(());
+        }
         let mut row = vec![String::new(); 32];
         row[5] = "Test".to_string();
         row[6] = name.to_string();
@@ -514,8 +641,13 @@ impl FlowGenerator {
         if flag_fail {
             row[20] = format!("{}_FAILED", flow_id.to_str());
         }
-        let test_id = self.test_id_by_instance_name(name);
+        let test_id = if self.basic {
+            self.test_id_by_instance_name(name)?
+        } else {
+            None
+        };
         self.emit_row(row, test_id);
+        Ok(())
     }
 
     fn result_flags(node: &Node<PGM>) -> (bool, bool) {
@@ -747,7 +879,7 @@ impl Processor<PGM> for FlowGenerator {
             PGM::TestStr(name, flow_id, bin, softbin, number) => {
                 let (pass, mut fail) = Self::result_flags(node);
                 fail |= !self.group_results.is_empty();
-                self.string_test_row(name, *bin, *softbin, *number, flow_id, pass, fail);
+                self.string_test_row(name, *bin, *softbin, *number, flow_id, pass, fail)?;
                 self.process_test_children(node, flow_id)?;
                 self.update_group_results(flow_id)?;
                 Return::None

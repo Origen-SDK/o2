@@ -1488,3 +1488,316 @@ fn basic_mode_omits_generated_instance_sheets_from_job_list_while_keeping_extern
     assert!(classic_job_list.contains("\tprb1_instances,global_instances\t"));
     Ok(())
 }
+
+#[test]
+fn basic_flow_table_honors_job_declared_sheets_on_local_name_collision() -> Result<()> {
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+    for provider_first in [true, false] {
+        let cases: [(&str, Option<Vec<String>>, &str); 3] = [
+            (
+                "provider_only",
+                Some(vec!["provider_instances".to_string()]),
+                "Provider.Routine",
+            ),
+            (
+                "local_and_provider",
+                Some(vec![
+                    "consumer_instances".to_string(),
+                    "provider_instances".to_string(),
+                ]),
+                "Local.Routine",
+            ),
+            ("unconstrained", None, "Local.Routine"),
+        ];
+        for (label, job_instances, expected_proc) in cases {
+            let provider = node!(PGM::Flow, "provider".to_string() =>
+                node!(PGM::DefTest, 1, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+                node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+                node!(PGM::SetAttr, 1, "proc_name".to_string(), any("Provider.Routine"), false)
+            );
+            let consumer = match job_instances {
+                Some(instances) => node!(PGM::Flow, "consumer".to_string() =>
+                    node!(PGM::DefTest, 2, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+                    node!(PGM::SetAttr, 2, "proc_type".to_string(), any(".NET"), false),
+                    node!(PGM::SetAttr, 2, "proc_name".to_string(), any("Local.Routine"), false),
+                    node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("call_shared"), None, None, Some(10)),
+                    node!(PGM::IGXLResource, IGXLResource {
+                        kind: IGXLResourceKind::Jobs,
+                        name: "job_consumer".to_string(),
+                        values: IndexMap::from([
+                            ("instances".to_string(), instances),
+                            ("flows".to_string(), vec!["consumer_flow".to_string()]),
+                        ]),
+                    })
+                ),
+                None => node!(PGM::Flow, "consumer".to_string() =>
+                    node!(PGM::DefTest, 2, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+                    node!(PGM::SetAttr, 2, "proc_type".to_string(), any(".NET"), false),
+                    node!(PGM::SetAttr, 2, "proc_name".to_string(), any("Local.Routine"), false),
+                    node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("call_shared"), None, None, Some(10)),
+                    node!(PGM::IGXLResource, IGXLResource {
+                        kind: IGXLResourceKind::Jobs,
+                        name: "job_consumer".to_string(),
+                        values: IndexMap::from([
+                            ("flows".to_string(), vec!["consumer_flow".to_string()]),
+                        ]),
+                    })
+                ),
+            };
+            let ordered = if provider_first {
+                vec![("provider", provider), ("consumer", consumer)]
+            } else {
+                vec![("consumer", consumer), ("provider", provider)]
+            };
+            let mut model = Model::new(SupportedTester::ULTRAFLEX);
+            let mut processed = vec![];
+            for (name, root) in ordered {
+                let mut src = crate::ast::AST::new();
+                src.start(root);
+                let (ast, next_model) =
+                    process_flow(&src, model, SupportedTester::ULTRAFLEX, true)?;
+                model = next_model;
+                processed.push((name.to_string(), ast));
+            }
+            let dir = tempdir()?;
+            render_basic_flows(&processed, dir.path(), model, true)?;
+            let consumer_rendered = std::fs::read_to_string(dir.path().join("consumer_flow.txt"))?;
+            let row = find_flow_row(&consumer_rendered, "Test", "shared");
+            assert_eq!(
+                (row[36], row[37]),
+                (".NET", expected_proc),
+                "provider_first={}, case={}",
+                provider_first,
+                label
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn basic_flow_table_rejects_ungated_shared_row_with_conflicting_active_jobs() -> Result<()> {
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+
+    // Case 1: one active job resolves to a generated provider and another uses an external sheet.
+    let build_generated_vs_external = || -> Result<(Model, Vec<(String, Node<PGM>)>)> {
+        let alpha = node!(PGM::Flow, "alpha".to_string() =>
+            node!(PGM::DefTest, 1, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+            node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+            node!(PGM::SetAttr, 1, "proc_name".to_string(), any("Alpha.Routine"), false)
+        );
+        let consumer = node!(PGM::Flow, "consumer".to_string() =>
+            node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("ungated"), None, None, Some(10)),
+            node!(PGM::IGXLResource, IGXLResource {
+                kind: IGXLResourceKind::Jobs,
+                name: "job_a".to_string(),
+                values: IndexMap::from([
+                    ("instances".to_string(), vec!["alpha_instances".to_string()]),
+                    ("flows".to_string(), vec!["consumer_flow".to_string()]),
+                ]),
+            }),
+            node!(PGM::IGXLResource, IGXLResource {
+                kind: IGXLResourceKind::Jobs,
+                name: "job_b".to_string(),
+                values: IndexMap::from([
+                    ("instances".to_string(), vec!["external_instances".to_string()]),
+                    ("flows".to_string(), vec!["consumer_flow".to_string()]),
+                ]),
+            })
+        );
+        let mut model = Model::new(SupportedTester::ULTRAFLEX);
+        let mut processed = vec![];
+        for (name, root) in [("alpha", alpha), ("consumer", consumer)] {
+            let mut src = crate::ast::AST::new();
+            src.start(root);
+            let (ast, next_model) = process_flow(&src, model, SupportedTester::ULTRAFLEX, true)?;
+            model = next_model;
+            processed.push((name.to_string(), ast));
+        }
+        Ok((model, processed))
+    };
+
+    let (model, processed) = build_generated_vs_external()?;
+    let dir = tempdir()?;
+    let err = render_basic_flows(&processed, dir.path(), model, true)
+        .err()
+        .expect("ungated row with generated and external active jobs must fail in Basic mode");
+    let msg = err.to_string();
+    assert!(msg.contains("consumer"), "err={}", msg);
+    assert!(msg.contains("shared"), "err={}", msg);
+    assert!(msg.contains("job_a"), "err={}", msg);
+    assert!(msg.contains("job_b"), "err={}", msg);
+    assert!(msg.contains("if_job"), "err={}", msg);
+
+    // Classic mode still renders the same ungated flow without error.
+    let (classic_model, classic_processed) = build_generated_vs_external()?;
+    let classic_dir = tempdir()?;
+    let mut classic_model = classic_model;
+    for (name, ast) in &classic_processed {
+        let (next_model, _, _, _) = render_flow_as(
+            ast,
+            classic_dir.path(),
+            classic_model,
+            name,
+            false,
+            false,
+            None,
+            None,
+        )?;
+        classic_model = next_model;
+    }
+    let classic_flow = std::fs::read_to_string(classic_dir.path().join("consumer_flow.txt"))?;
+    let classic_row = find_flow_row(&classic_flow, "Test", "shared");
+    assert_eq!(classic_row[2], "");
+
+    // Case 2: two active jobs resolve to different generated providers on an ungated row.
+    let alpha = node!(PGM::Flow, "alpha".to_string() =>
+        node!(PGM::DefTest, 1, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+        node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+        node!(PGM::SetAttr, 1, "proc_name".to_string(), any("Alpha.Routine"), false)
+    );
+    let beta = node!(PGM::Flow, "beta".to_string() =>
+        node!(PGM::DefTest, 2, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+        node!(PGM::SetAttr, 2, "proc_type".to_string(), any(".NET"), false),
+        node!(PGM::SetAttr, 2, "proc_name".to_string(), any("Beta.Routine"), false)
+    );
+    let consumer_two_gen = node!(PGM::Flow, "consumer".to_string() =>
+        node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("ungated_two"), None, None, Some(10)),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_a".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["alpha_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_flow".to_string()]),
+            ]),
+        }),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_b".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["beta_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_flow".to_string()]),
+            ]),
+        })
+    );
+    let mut model = Model::new(SupportedTester::ULTRAFLEX);
+    let mut processed = vec![];
+    for (name, root) in [
+        ("alpha", alpha),
+        ("beta", beta),
+        ("consumer", consumer_two_gen),
+    ] {
+        let mut src = crate::ast::AST::new();
+        src.start(root);
+        let (ast, next_model) = process_flow(&src, model, SupportedTester::ULTRAFLEX, true)?;
+        model = next_model;
+        processed.push((name.to_string(), ast));
+    }
+    let dir_two = tempdir()?;
+    let err_two = render_basic_flows(&processed, dir_two.path(), model, true)
+        .err()
+        .expect("ungated row with two differing generated providers must fail in Basic mode");
+    let msg_two = err_two.to_string();
+    assert!(msg_two.contains("Alpha.Routine"), "err={}", msg_two);
+    assert!(msg_two.contains("Beta.Routine"), "err={}", msg_two);
+    assert!(msg_two.contains("if_job"), "err={}", msg_two);
+
+    // Case 3: gating by job resolves each row independently (generated vs external).
+    let alpha = node!(PGM::Flow, "alpha".to_string() =>
+        node!(PGM::DefTest, 1, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+        node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+        node!(PGM::SetAttr, 1, "proc_name".to_string(), any("Alpha.Routine"), false)
+    );
+    let consumer_gated = node!(PGM::Flow, "consumer".to_string() =>
+        node!(PGM::Condition, FlowCondition::IfJob(vec!["job_a".to_string()]) =>
+            node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("gated_a"), None, None, Some(10))
+        ),
+        node!(PGM::Condition, FlowCondition::IfJob(vec!["job_b".to_string()]) =>
+            node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("gated_b"), None, None, Some(20))
+        ),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_a".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["alpha_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_flow".to_string()]),
+            ]),
+        }),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_b".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["external_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_flow".to_string()]),
+            ]),
+        })
+    );
+    let mut model = Model::new(SupportedTester::ULTRAFLEX);
+    let mut processed = vec![];
+    for (name, root) in [("alpha", alpha), ("consumer", consumer_gated)] {
+        let mut src = crate::ast::AST::new();
+        src.start(root);
+        let (ast, next_model) = process_flow(&src, model, SupportedTester::ULTRAFLEX, true)?;
+        model = next_model;
+        processed.push((name.to_string(), ast));
+    }
+    let dir_gated = tempdir()?;
+    render_basic_flows(&processed, dir_gated.path(), model, true)?;
+    let gated_rendered = std::fs::read_to_string(dir_gated.path().join("consumer_flow.txt"))?;
+    let rows: Vec<Vec<&str>> = gated_rendered
+        .lines()
+        .skip(4)
+        .map(|line| line.split('\t').skip(1).collect())
+        .filter(|cols: &Vec<&str>| cols[5] == "Test" && cols[6] == "shared")
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][2], "JOB_A");
+    assert_eq!((rows[0][36], rows[0][37]), (".NET", "Alpha.Routine"));
+    assert_eq!(rows[1][2], "JOB_B");
+    assert!(rows[1][36..178].iter().all(|field| field.is_empty()));
+
+    // Case 4: two active jobs that resolve to the same generated instance succeed ungated.
+    let alpha = node!(PGM::Flow, "alpha".to_string() =>
+        node!(PGM::DefTest, 1, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+        node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+        node!(PGM::SetAttr, 1, "proc_name".to_string(), any("Alpha.Routine"), false)
+    );
+    let consumer_agree = node!(PGM::Flow, "consumer".to_string() =>
+        node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("agree"), None, None, Some(10)),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_a".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["alpha_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_flow".to_string()]),
+            ]),
+        }),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_b".to_string(),
+            values: IndexMap::from([
+                (
+                    "instances".to_string(),
+                    vec!["alpha_instances".to_string(), "external_instances".to_string()],
+                ),
+                ("flows".to_string(), vec!["consumer_flow".to_string()]),
+            ]),
+        })
+    );
+    let mut model = Model::new(SupportedTester::ULTRAFLEX);
+    let mut processed = vec![];
+    for (name, root) in [("alpha", alpha), ("consumer", consumer_agree)] {
+        let mut src = crate::ast::AST::new();
+        src.start(root);
+        let (ast, next_model) = process_flow(&src, model, SupportedTester::ULTRAFLEX, true)?;
+        model = next_model;
+        processed.push((name.to_string(), ast));
+    }
+    let dir_agree = tempdir()?;
+    render_basic_flows(&processed, dir_agree.path(), model, true)?;
+    let agree_rendered = std::fs::read_to_string(dir_agree.path().join("consumer_flow.txt"))?;
+    let agree_row = find_flow_row(&agree_rendered, "Test", "shared");
+    assert_eq!((agree_row[36], agree_row[37]), (".NET", "Alpha.Routine"));
+
+    Ok(())
+}

@@ -279,7 +279,20 @@ fn render_flow_as(
             collected
         }
     };
-    let mut generator = FlowGenerator::with_context(model, blank_unnamed_tname, bindings);
+    let collected_wait_flags = if basic && effective_wait_flags.is_none() {
+        let mut collected = HashMap::new();
+        collect_wait_flags(ast, &mut collected);
+        Some(collected)
+    } else {
+        effective_wait_flags.cloned()
+    };
+    let mut generator = FlowGenerator::with_context(
+        model,
+        basic,
+        blank_unnamed_tname,
+        bindings,
+        collected_wait_flags,
+    );
     ast.process(&mut generator)?;
 
     let flow_path = output_dir.join(format!("{}_flow.txt", flow_name));

@@ -808,3 +808,142 @@ def test_ultraflex_blank_unnamed_tname_override(tmp_path):
     ]
     row = next(r for r in lines[4:] if r[6] == "Test" and r[7] == "func_a")
     assert row[8] == ""
+
+
+@pytest.mark.parametrize("provider_first", [True, False])
+def test_ultraflex_basic_flow_tables_local_collision_honors_provider_only_job_sheet(
+    tmp_path, provider_first
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    def build_provider():
+        refs = om.prog_gen.start_new_flow("provider", None, None, None)
+        igxl.new_custom_test_instance("shared", "Provider.Routine", proc_type=".NET")
+        om.prog_gen.end_flow(refs)
+
+    def build_consumer():
+        refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+        igxl.new_custom_test_instance("shared", "Local.Routine", proc_type=".NET")
+        interface.add_test("shared")
+        igxl.new_job(
+            "job_provider_only",
+            instances=["provider_instances"],
+            flows="consumer_flow",
+        )
+        om.prog_gen.end_flow(refs)
+
+    if provider_first:
+        build_provider()
+        build_consumer()
+    else:
+        build_consumer()
+        build_provider()
+
+    out_dir = tmp_path / ("provider_first" if provider_first else "consumer_first")
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    consumer_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    row = next(r for r in consumer_lines[4:] if r[6] == "Test" and r[7] == "shared")
+    assert (row[37], row[38]) == (".NET", "Provider.Routine")
+
+
+def test_ultraflex_basic_flow_tables_shared_ungated_row_generated_vs_external_job(
+    tmp_path,
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    # Classic mode continues to render the ungated shared flow without error.
+    classic_dir = tmp_path / "classic"
+    om.prog_gen.set_ultraflex_options(basic_flow_tables=False)
+    om.prog_gen.render_program_for("ultraflex", str(classic_dir))
+    classic_jobs = open(classic_dir / "global.txt").read()
+    assert "\talpha_instances\tconsumer_flow\t" in classic_jobs
+    assert "\texternal_instances\tconsumer_flow\t" in classic_jobs
+
+    # Basic mode rejects an ungated row whose active jobs resolve differently.
+    basic_dir = tmp_path / "basic"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        with pytest.raises(RuntimeError, match="if_job"):
+            om.prog_gen.render_program_for("ultraflex", str(basic_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+
+def test_ultraflex_basic_flow_tables_gated_shared_row_generated_vs_external_job(
+    tmp_path,
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    with interface.if_job("job_a"):
+        interface.add_test("shared")
+    with interface.if_job("job_b"):
+        interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    out_dir = tmp_path / "basic_gated"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    consumer_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    shared_rows = [
+        r for r in consumer_lines[4:] if r[6] == "Test" and r[7] == "shared"
+    ]
+    assert len(shared_rows) == 2
+    assert shared_rows[0][3] == "JOB_A"
+    assert (shared_rows[0][37], shared_rows[0][38]) == (".NET", "Alpha.Routine")
+    assert shared_rows[1][3] == "JOB_B"
+    assert shared_rows[1][37] == ""
+    assert shared_rows[1][38] == ""
+    job_list = open(out_dir / "global.txt").read()
+    assert "alpha_instances" not in job_list
+    assert "\texternal_instances\tconsumer_flow\t" in job_list
