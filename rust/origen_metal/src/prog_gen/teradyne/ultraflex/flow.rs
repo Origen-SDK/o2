@@ -196,7 +196,7 @@ impl FlowGenerator {
         row[7] = invocation
             .tname
             .clone()
-            .unwrap_or_else(|| invocation.name.clone());
+            .unwrap_or_else(|| flow_line_tname(&invocation.name));
         row[8] = invocation.number.map(|n| n.to_string()).unwrap_or_default();
         let mapped_fields = [
             (0, "label"),
@@ -294,7 +294,7 @@ impl FlowGenerator {
             limit_row[7] = subtest
                 .name
                 .clone()
-                .unwrap_or_else(|| invocation_name.clone());
+                .unwrap_or_else(|| flow_line_tname(&invocation_name));
             limit_row[8] = subtest.number.map(|n| n.to_string()).unwrap_or_default();
             if let Some(limit) = &subtest.lo_limit {
                 limit_row[9] = limit.value.to_string();
@@ -798,6 +798,16 @@ fn opposite_condition(condition: &FlowCondition) -> Option<FlowCondition> {
         FlowCondition::UnlessExpr(e) => FlowCondition::IfExpr(e.clone()),
         _ => return None,
     })
+}
+
+/// The TName of a flow line that is not given one: its name, or blank for an unnamed flow
+/// line, see `UNNAMED_FLOW_LINE`
+fn flow_line_tname(name: &str) -> String {
+    if name == crate::prog_gen::UNNAMED_FLOW_LINE {
+        String::new()
+    } else {
+        name.to_string()
+    }
 }
 
 fn merge_field(field: &mut String, value: Option<&str>) {

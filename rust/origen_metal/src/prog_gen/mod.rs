@@ -16,6 +16,11 @@ use std::path::Path;
 use std::path::PathBuf;
 
 pub use flow_manager::FlowManager;
+
+/// The name of an IG-XL flow line that is created without one, e.g. by the IGXL tester API's
+/// `new_flow_line()`. Its TName column is left blank, for IG-XL to name the test, rather than
+/// written as this name.
+pub const UNNAMED_FLOW_LINE: &str = "_";
 use model::load_test_from_lib;
 pub use model::Bin;
 pub use model::BinType;

@@ -541,6 +541,47 @@ fn rejects_ambiguous_specs_and_limit_units() -> Result<()> {
 }
 
 #[test]
+fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
+    let unnamed = crate::prog_gen::UNNAMED_FLOW_LINE.to_string();
+    let flow = node!(PGM::Flow, "tnames".to_string() =>
+        node!(PGM::DefTest, 1, "unnamed_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::DefTestInv, 2, unnamed.clone(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 2, 1),
+        node!(PGM::DefSubTest, 1, "lim1".to_string(), Some(1001), None, None),
+        node!(PGM::DefTest, 3, "given_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::DefTestInv, 4, unnamed, SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 4, 3),
+        node!(PGM::SetAttr, 4, "tname".to_string(), Some(ParamValue::String("given_tname".to_string())), false),
+        node!(PGM::DefTest, 5, "named_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::DefTestInv, 6, "named".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 6, 5),
+        node!(PGM::Test, 2, FlowID::from_str("unnamed")),
+        node!(PGM::Test, 4, FlowID::from_str("given")),
+        node!(PGM::Test, 6, FlowID::from_str("named"))
+    );
+    let mut source = crate::ast::AST::new();
+    source.start(flow);
+    let (ast, model) = process_flow(
+        &source,
+        Model::new(SupportedTester::ULTRAFLEX),
+        SupportedTester::ULTRAFLEX,
+        true,
+    )?;
+    let dir = tempdir()?;
+    render_flow_as(&ast, dir.path(), model, "tnames", false)?;
+    let flow = std::fs::read_to_string(dir.path().join("tnames_flow.txt"))?;
+    assert!(!flow.contains("\t_\t"), "{}", flow);
+    assert_eq!(
+        find_flow_row(&flow, "Test-defer-limits", "unnamed_ins")[7],
+        ""
+    );
+    assert_eq!(find_flow_row(&flow, "Use-Limit", "unnamed_ins")[7], "lim1");
+    assert_eq!(find_flow_row(&flow, "Test", "given_ins")[7], "given_tname");
+    assert_eq!(find_flow_row(&flow, "Test", "named_ins")[7], "named");
+    Ok(())
+}
+
+#[test]
 fn renders_a_basic_flow_table_with_its_test_instances_inline() -> Result<()> {
     let volts = |value: f64, kind: LimitType| Limit {
         kind,
