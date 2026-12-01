@@ -5690,6 +5690,151 @@ mod tests {
         assert!(err.contains("already writes that path"), "{}", err);
         Ok(())
     }
+
+    #[test]
+    fn declaration_only_and_bypassed_external_flows_do_not_set_ran_flags() -> crate::Result<()> {
+        use crate::prog_gen::flow_api::external_flow_node;
+
+        let flow = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::ResourcesKeepFlows =>
+                external_flow_node(
+                    "pkg.flows.DECLARE_ONLY",
+                    Some("DECLARE_ONLY"),
+                    vec![],
+                    Some(FlowID::from_str("declare_only")),
+                    None,
+                )?,
+            ),
+            node!(PGM::BypassSubFlows =>
+                external_flow_node(
+                    "pkg.flows.SKIP_EXT",
+                    Some("SKIP_EXT"),
+                    vec![],
+                    Some(FlowID::from_str("skip_ext")),
+                    None,
+                )?,
+            ),
+            external_flow_node(
+                "pkg.flows.EXEC_CALL",
+                Some("EXEC_CALL"),
+                vec![],
+                Some(FlowID::from_str("exec_call")),
+                None,
+            )?,
+            node!(PGM::Condition, FlowCondition::IfRan(vec![FlowID::from_str("declare_only")]) =>
+                node!(PGM::SetFlag, "DECL_SEEN".to_string(), true, false),
+            ),
+            node!(PGM::Condition, FlowCondition::IfRan(vec![FlowID::from_str("skip_ext")]) =>
+                node!(PGM::SetFlag, "SKIP_SEEN".to_string(), true, false),
+            ),
+            node!(PGM::Condition, FlowCondition::IfRan(vec![FlowID::from_str("exec_call")]) =>
+                node!(PGM::SetFlag, "EXEC_SEEN".to_string(), true, false),
+            ),
+        );
+
+        let main_flow = render_flow_file(flow, "MAIN.flow")?;
+        assert!(
+            main_flow.contains("flow DECLARE_ONLY calls pkg.flows.DECLARE_ONLY { }"),
+            "{}",
+            main_flow
+        );
+        assert!(
+            !main_flow.contains("DECLARE_ONLY.execute();"),
+            "{}",
+            main_flow
+        );
+        assert!(
+            !main_flow.contains("DECLARE_ONLY_RAN = 1;"),
+            "{}",
+            main_flow
+        );
+        assert!(
+            main_flow.contains(
+                "flow SKIP_EXT calls pkg.flows.SKIP_EXT {\n            bypass = true;\n        }"
+            ),
+            "{}",
+            main_flow
+        );
+        assert!(
+            main_flow.contains("        SKIP_EXT.execute();\n"),
+            "{}",
+            main_flow
+        );
+        assert!(!main_flow.contains("SKIP_EXT_RAN = 1;"), "{}", main_flow);
+        assert!(
+            main_flow.contains("        EXEC_CALL.execute();\n        EXEC_CALL_RAN = 1;\n"),
+            "{}",
+            main_flow
+        );
+        assert!(
+            main_flow.contains("if (DECLARE_ONLY_RAN == 1)"),
+            "{}",
+            main_flow
+        );
+        assert!(
+            main_flow.contains("if (SKIP_EXT_RAN == 1)"),
+            "{}",
+            main_flow
+        );
+        assert!(
+            main_flow.contains("if (EXEC_CALL_RAN == 1)"),
+            "{}",
+            main_flow
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn external_flow_dollar_prefixed_param_variable_routes_with_prefix() -> crate::Result<()> {
+        use crate::prog_gen::flow_api::external_flow_node;
+
+        let flow = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::SetFlag, "$ALARM".to_string(), true, false),
+            node!(PGM::Group, "caller".to_string(), None, GroupType::Flow, Some(FlowID::from_str("caller")) =>
+                external_flow_node(
+                    "pkg.flows.POWERDOWN",
+                    None,
+                    vec![("$ALARM".to_string(), "$ALARM".to_string())],
+                    None,
+                    None,
+                )?,
+            ),
+        );
+
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(flow);
+        let (ast, model) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
+        let dir = tempdir()?;
+        let flows_dir = dir.path().join("flows");
+        let (_model, _files) = run(&ast, &flows_dir, model)?;
+
+        let main_flow = fs::read_to_string(flows_dir.join("MAIN.flow"))?;
+        let caller_flow = fs::read_to_string(flows_dir.join("main/CALLER.flow"))?;
+        assert!(!main_flow.contains("in ALARM"), "{}", main_flow);
+        assert!(!main_flow.contains("CALLER.ALARM"), "{}", main_flow);
+        assert!(
+            main_flow.contains("        CALLER.$ALARM = $ALARM;\n"),
+            "{}",
+            main_flow
+        );
+        assert!(!caller_flow.contains("in ALARM"), "{}", caller_flow);
+        assert!(
+            caller_flow.contains("    in $ALARM = -1;\n"),
+            "{}",
+            caller_flow
+        );
+        assert!(
+            caller_flow.contains("        POWERDOWN.$ALARM = $ALARM;\n"),
+            "{}",
+            caller_flow
+        );
+        Ok(())
+    }
 }
 
 fn extract_bin(nodes: &Vec<Box<Node<PGM>>>) -> (Option<usize>, Option<usize>) {

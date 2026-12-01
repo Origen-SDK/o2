@@ -447,3 +447,69 @@ def test_numbered_repeat_sub_flow_modifying_guard_reevaluates_condition(tmp_path
         "        }\n"
     ) in flow
     assert flow.count("if (READY == 1)") == 2
+
+
+def test_declaration_only_and_bypassed_external_flows_do_not_set_ran_flags(tmp_path):
+    interface = om.interface.PyInterface()
+    refs = om.prog_gen.start_new_flow("ext_ran_semantics")
+    with interface.resources(keep_flows=True):
+        interface.call_external_flow(
+            "pkg.flows.DECLARE_ONLY",
+            name="DECLARE_ONLY",
+            id="declare_only",
+        )
+    interface.call_external_flow(
+        "pkg.flows.SKIP_EXT",
+        name="SKIP_EXT",
+        bypass=True,
+        id="skip_ext",
+    )
+    interface.call_external_flow(
+        "pkg.flows.EXEC_CALL",
+        name="EXEC_CALL",
+        id="exec_call",
+    )
+    with interface.if_ran("declare_only"):
+        interface.set_flag("DECL_SEEN", True)
+    with interface.if_ran("skip_ext"):
+        interface.set_flag("SKIP_SEEN", True)
+    with interface.if_ran("exec_call"):
+        interface.set_flag("EXEC_SEEN", True)
+    om.prog_gen.end_flow(refs)
+    om.prog_gen.render_program_for("V93KSMT8", str(tmp_path))
+
+    flow = (tmp_path / "flows" / "EXT_RAN_SEMANTICS.flow").read_text()
+    assert "flow DECLARE_ONLY calls pkg.flows.DECLARE_ONLY { }" in flow
+    assert "DECLARE_ONLY.execute();" not in flow
+    assert "DECLARE_ONLY_RAN = 1;" not in flow
+    assert "flow SKIP_EXT calls pkg.flows.SKIP_EXT {\n            bypass = true;\n        }" in flow
+    assert "        SKIP_EXT.execute();\n" in flow
+    assert "SKIP_EXT_RAN = 1;" not in flow
+    assert "        EXEC_CALL.execute();\n        EXEC_CALL_RAN = 1;\n" in flow
+    assert "if (DECLARE_ONLY_RAN == 1)" in flow
+    assert "if (SKIP_EXT_RAN == 1)" in flow
+    assert "if (EXEC_CALL_RAN == 1)" in flow
+
+
+def test_external_flow_dollar_prefixed_param_routes_from_parent_to_nested_sub_flow(
+    tmp_path,
+):
+    interface = om.interface.PyInterface()
+    refs = om.prog_gen.start_new_flow("dollar_param_routing")
+    interface.set_flag("$ALARM", True)
+    with interface.group("caller"):
+        interface.call_external_flow(
+            "pkg.flows.POWERDOWN",
+            params={"$ALARM": "$ALARM"},
+        )
+    om.prog_gen.end_flow(refs)
+    om.prog_gen.render_program_for("V93KSMT8", str(tmp_path))
+
+    parent_flow = (tmp_path / "flows" / "DOLLAR_PARAM_ROUTING.flow").read_text()
+    caller_flow = (tmp_path / "flows" / "dollar_param_routing" / "CALLER.flow").read_text()
+    assert "in ALARM" not in parent_flow
+    assert "CALLER.ALARM" not in parent_flow
+    assert "        CALLER.$ALARM = $ALARM;\n" in parent_flow
+    assert "in ALARM" not in caller_flow
+    assert "    in $ALARM = -1;\n" in caller_flow
+    assert "        POWERDOWN.$ALARM = $ALARM;\n" in caller_flow
