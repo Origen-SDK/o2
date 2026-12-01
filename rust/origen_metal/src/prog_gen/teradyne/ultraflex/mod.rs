@@ -10,10 +10,10 @@ use crate::prog_gen::process_flow;
 use crate::prog_gen::visualization::build_flow_visualization_files;
 use crate::prog_gen::{process_flow_with_config, Model, SupportedTester, PGM};
 use crate::utils::file::{
-    acquire_destination_locks, dedup_last_write, dest_path_key, write_files_ordered,
-    write_files_parallel, DestPathKey,
+    acquire_destination_locks, anchor_output_dir, dedup_last_write, dest_path_key,
+    remap_anchored_path, write_files_ordered, write_files_parallel, DestPathKey,
 };
-use crate::{Result, FLOW, PROG_GEN_CONFIG};
+use crate::{Error, Result, FLOW, PROG_GEN_CONFIG};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ const FLOW_HEADER: [&str; 4] = [
 /// exposing a second UltraFLEX-specific flow API.
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, &config, false)?;
+    let (files, model) = render_internal(output_dir, None, &config, false)?;
     Ok((files.into_iter().map(|(p, _)| p).collect(), model))
 }
 
@@ -44,7 +44,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
 /// pairs sorted by path.
 pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, &config, true)?;
+    let (files, model) = render_internal(output_dir, None, &config, true)?;
     Ok((
         files
             .into_iter()
@@ -56,32 +56,73 @@ pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>,
 
 pub(crate) fn render_internal(
     output_dir: &Path,
+    base_dir: Option<&Path>,
     config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
+    let io_output_dir = anchor_output_dir(output_dir, base_dir)?;
+    if !compute_digests {
+        std::fs::create_dir_all(&io_output_dir)?;
+    }
     let mut pending_flow_files: Vec<(PathBuf, Vec<u8>)> = vec![];
     let mut resource_rows = vec![];
     let mut referenced_patterns = vec![];
+    let mut first_error: Option<Error> = None;
     let model = FLOW.with_all_flows(|flows| {
         let mut model = Model::new(SupportedTester::ULTRAFLEX);
         for (name, flow) in flows {
-            let (ast, next_model) =
-                process_flow_with_config(flow, model, SupportedTester::ULTRAFLEX, true, config)?;
+            let (ast, next_model) = match process_flow_with_config(
+                flow,
+                model,
+                SupportedTester::ULTRAFLEX,
+                true,
+                config,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    if compute_digests {
+                        return Err(err);
+                    }
+                    model = Model::new(SupportedTester::ULTRAFLEX);
+                    first_error = Some(err);
+                    break;
+                }
+            };
             if config.flow_visualization_enabled {
-                pending_flow_files.append(&mut build_flow_visualization_files(
+                match build_flow_visualization_files(
                     name,
                     SupportedTester::ULTRAFLEX,
                     &ast,
                     &next_model,
-                    output_dir,
-                )?);
+                    &io_output_dir,
+                ) {
+                    Ok(mut viz_files) => pending_flow_files.append(&mut viz_files),
+                    Err(err) => {
+                        if compute_digests {
+                            return Err(err);
+                        }
+                        model = next_model;
+                        first_error = Some(err);
+                        break;
+                    }
+                }
             }
-            let (next_model, mut files, mut rows, mut patterns) =
-                render_flow_to_buffers(&ast, output_dir, next_model, name)?;
-            model = next_model;
-            pending_flow_files.append(&mut files);
-            resource_rows.append(&mut rows);
-            referenced_patterns.append(&mut patterns);
+            match render_flow_to_buffers(&ast, &io_output_dir, next_model, name) {
+                Ok((next_model, mut files, mut rows, mut patterns)) => {
+                    model = next_model;
+                    pending_flow_files.append(&mut files);
+                    resource_rows.append(&mut rows);
+                    referenced_patterns.append(&mut patterns);
+                }
+                Err(err) => {
+                    if compute_digests {
+                        return Err(err);
+                    }
+                    model = Model::new(SupportedTester::ULTRAFLEX);
+                    first_error = Some(err);
+                    break;
+                }
+            }
         }
         Ok(model)
     })?;
@@ -91,32 +132,41 @@ pub(crate) fn render_internal(
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    lock_paths.extend(resource_generator.sheet_paths(output_dir));
-    if !referenced_patterns.is_empty() {
-        lock_paths.push(output_dir.join("referenced.list"));
+    if first_error.is_none() {
+        lock_paths.extend(resource_generator.sheet_paths(&io_output_dir));
+        if !referenced_patterns.is_empty() {
+            lock_paths.push(io_output_dir.join("referenced.list"));
+        }
     }
     let _pub_guard = acquire_destination_locks(lock_paths.iter().map(PathBuf::as_path))?;
 
-    std::fs::create_dir_all(output_dir)?;
+    if compute_digests {
+        std::fs::create_dir_all(&io_output_dir)?;
+    }
 
     let mut generated: Vec<(PathBuf, Option<String>)> = if compute_digests {
         let deduped = dedup_last_write(pending_flow_files)?;
         write_files_parallel(deduped, true)?
     } else {
-        write_files_ordered(pending_flow_files)?
-            .into_iter()
-            .map(|path| (path, None))
-            .collect()
+        let paths = write_files_ordered(pending_flow_files)?;
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        paths.into_iter().map(|path| (path, None)).collect()
     };
-    for (path, digest) in resource_generator.render_with_digests(output_dir, compute_digests)? {
+    for (path, digest) in resource_generator.render_with_digests(&io_output_dir, compute_digests)? {
         generated.push((path, digest));
     }
     if let Some((path, digest)) =
-        write_referenced_list(output_dir, referenced_patterns, compute_digests)?
+        write_referenced_list(&io_output_dir, referenced_patterns, compute_digests)?
     {
         generated.push((path, digest));
     }
     if !compute_digests {
+        let generated = generated
+            .into_iter()
+            .map(|(p, d)| (remap_anchored_path(p, &io_output_dir, output_dir), d))
+            .collect();
         return Ok((generated, model));
     }
     let mut last_index: HashMap<DestPathKey, usize> = HashMap::with_capacity(generated.len());
@@ -131,6 +181,7 @@ pub(crate) fn render_internal(
         .enumerate()
         .zip(keys.into_iter())
         .filter_map(|((idx, item), key)| (last_index.get(&key) == Some(&idx)).then_some(item))
+        .map(|(p, d)| (remap_anchored_path(p, &io_output_dir, output_dir), d))
         .collect();
     generated.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((generated, model))

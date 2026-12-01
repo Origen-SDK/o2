@@ -182,12 +182,25 @@ fn render_program_for(
         }
     };
     let output_dir = Path::new(output_dir).to_path_buf();
+    let base_dir =
+        if !output_dir.is_absolute() {
+            Some(std::env::current_dir().map_err(|e| {
+                Error::new(&format!("Failed to determine current directory: {}", e))
+            })?)
+        } else {
+            None
+        };
     let mut config = origen_metal::PROG_GEN_CONFIG.snapshot();
     if let Some(enabled) = flow_visualization {
         config.flow_visualization_enabled = enabled;
     }
     let result = py.allow_threads(|| {
-        origen_metal::prog_gen::render_program_with_config(t, &output_dir, &config)
+        origen_metal::prog_gen::render_program_with_config_and_base(
+            t,
+            &output_dir,
+            base_dir.as_deref(),
+            &config,
+        )
     });
     let (files, model) = result?;
     // Only the files are returned. Freeing a large program's model (every test, test invocation
@@ -216,12 +229,25 @@ fn render_program_for_with_digests(
         }
     };
     let output_dir = Path::new(output_dir).to_path_buf();
+    let base_dir =
+        if !output_dir.is_absolute() {
+            Some(std::env::current_dir().map_err(|e| {
+                Error::new(&format!("Failed to determine current directory: {}", e))
+            })?)
+        } else {
+            None
+        };
     let mut config = origen_metal::PROG_GEN_CONFIG.snapshot();
     if let Some(enabled) = flow_visualization {
         config.flow_visualization_enabled = enabled;
     }
     let result = py.allow_threads(|| {
-        origen_metal::prog_gen::render_program_with_digests_and_config(t, &output_dir, &config)
+        origen_metal::prog_gen::render_program_with_digests_and_config_and_base(
+            t,
+            &output_dir,
+            base_dir.as_deref(),
+            &config,
+        )
     });
     let (files, model) = result?;
     std::thread::spawn(move || drop(model));

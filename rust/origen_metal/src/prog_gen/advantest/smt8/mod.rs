@@ -6,10 +6,10 @@ use crate::prog_gen::supported_testers::SupportedTester;
 use crate::prog_gen::visualization::{build_flow_visualization_files, safe_visualization_stem};
 use crate::prog_gen::{process_flow_with_config, Model, PGM};
 use crate::utils::file::{
-    acquire_destination_locks, dedup_last_write, preflight_destinations, write_files_ordered,
-    write_files_parallel,
+    acquire_destination_locks, anchor_output_dir, dedup_last_write, preflight_destinations,
+    remap_anchored_path, write_files_ordered, write_files_parallel,
 };
-use crate::{Result, FLOW, PROG_GEN_CONFIG};
+use crate::{Error, Result, FLOW, PROG_GEN_CONFIG};
 use indexmap::IndexMap;
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -18,14 +18,14 @@ use std::path::{Path, PathBuf};
 /// Main entry point to render the current test program, paths to all files generated are returned
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, &config, false)?;
+    let (files, model) = render_internal(output_dir, None, &config, false)?;
     Ok((files.into_iter().map(|(p, _)| p).collect(), model))
 }
 
 /// Renders the current test program and returns `(path, sha256_hex)` pairs sorted by path.
 pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, &config, true)?;
+    let (files, model) = render_internal(output_dir, None, &config, true)?;
     Ok((
         files
             .into_iter()
@@ -37,88 +37,177 @@ pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>,
 
 pub(crate) fn render_internal(
     output_dir: &Path,
+    base_dir: Option<&Path>,
     config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
-    let testflow_dir = output_dir.join("flows");
+    let io_output_dir = anchor_output_dir(output_dir, base_dir)?;
+    let testflow_dir = io_output_dir.join("flows");
     if !testflow_dir.exists() {
         std::fs::create_dir_all(&testflow_dir)?;
     }
 
-    let (pending_files, model) = FLOW.with_all_flows(|flows| {
+    struct PerFlowOutcome {
+        model: Option<Model>,
+        files: Vec<(PathBuf, Vec<u8>)>,
+        error: Option<Error>,
+    }
+
+    let (pending_files, model, first_error) = FLOW.with_all_flows(|flows| {
         if flows_are_independent(flows, config.flow_visualization_enabled) {
             let flow_entries: Vec<(&String, &AST<PGM>)> = flows.iter().collect();
-            let per_flow_outcomes: Vec<Result<(Model, Vec<(PathBuf, Vec<u8>)>)>> = flow_entries
+            let per_flow_outcomes: Vec<PerFlowOutcome> = flow_entries
                 .par_iter()
                 .map(|(name, flow)| {
                     log_debug!("Preparing flow '{}' for V93k SMT8", name);
-                    let (ast, m) = process_flow_with_config(
+                    let (ast, m) = match process_flow_with_config(
                         flow,
                         Model::new(SupportedTester::V93KSMT8),
                         SupportedTester::V93KSMT8,
                         true,
                         config,
-                    )?;
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return PerFlowOutcome {
+                                model: None,
+                                files: vec![],
+                                error: Some(e),
+                            };
+                        }
+                    };
                     let mut flow_files = vec![];
                     if config.flow_visualization_enabled {
-                        flow_files.append(&mut build_flow_visualization_files(
+                        match build_flow_visualization_files(
                             name,
                             SupportedTester::V93KSMT8,
                             &ast,
                             &m,
-                            output_dir,
-                        )?);
+                            &io_output_dir,
+                        ) {
+                            Ok(mut viz_files) => flow_files.append(&mut viz_files),
+                            Err(e) => {
+                                return PerFlowOutcome {
+                                    model: None,
+                                    files: flow_files,
+                                    error: Some(e),
+                                };
+                            }
+                        }
                     }
                     log_debug!("Rendering the main flow file '{}' for V93k SMT8", name);
-                    let (m, mut new_files) = processors::flow_generator::render_to_buffers(
+                    match processors::flow_generator::render_to_buffers(
                         &ast,
                         &testflow_dir,
                         m,
                         config,
-                    )?;
-                    flow_files.append(&mut new_files);
-                    Ok((m, flow_files))
+                    ) {
+                        Ok((m, mut new_files)) => {
+                            flow_files.append(&mut new_files);
+                            PerFlowOutcome {
+                                model: Some(m),
+                                files: flow_files,
+                                error: None,
+                            }
+                        }
+                        Err(e) => PerFlowOutcome {
+                            model: None,
+                            files: flow_files,
+                            error: Some(e),
+                        },
+                    }
                 })
                 .collect();
 
             let mut merged_model = Model::new(SupportedTester::V93KSMT8);
             let mut all_files = vec![];
-            for outcome in per_flow_outcomes {
-                let (flow_model, mut flow_files) = outcome?;
-                merged_model.merge(flow_model)?;
-                all_files.append(&mut flow_files);
+            let mut first_err: Option<Error> = None;
+            for mut outcome in per_flow_outcomes {
+                all_files.append(&mut outcome.files);
+                if let Some(err) = outcome.error {
+                    if compute_digests {
+                        return Err(err);
+                    }
+                    first_err = Some(err);
+                    break;
+                }
+                if let Some(flow_model) = outcome.model {
+                    if let Err(err) = merged_model.merge(flow_model) {
+                        if compute_digests {
+                            return Err(err);
+                        }
+                        first_err = Some(err);
+                        break;
+                    }
+                }
             }
-            return Ok((all_files, merged_model));
+            return Ok((all_files, merged_model, first_err));
         }
 
         let mut model = Model::new(SupportedTester::V93KSMT8);
         let mut pending = vec![];
+        let mut first_err: Option<Error> = None;
 
         for (name, flow) in flows {
             log_debug!("Preparing flow '{}' for V93k SMT8", name);
-            let (ast, m) =
-                process_flow_with_config(flow, model, SupportedTester::V93KSMT8, true, config)?;
+            let (ast, m) = match process_flow_with_config(
+                flow,
+                model,
+                SupportedTester::V93KSMT8,
+                true,
+                config,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    if compute_digests {
+                        return Err(err);
+                    }
+                    model = Model::new(SupportedTester::V93KSMT8);
+                    first_err = Some(err);
+                    break;
+                }
+            };
             if config.flow_visualization_enabled {
-                pending.append(&mut build_flow_visualization_files(
+                match build_flow_visualization_files(
                     name,
                     SupportedTester::V93KSMT8,
                     &ast,
                     &m,
-                    output_dir,
-                )?);
+                    &io_output_dir,
+                ) {
+                    Ok(mut viz_files) => pending.append(&mut viz_files),
+                    Err(err) => {
+                        if compute_digests {
+                            return Err(err);
+                        }
+                        model = m;
+                        first_err = Some(err);
+                        break;
+                    }
+                }
             }
 
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
             // Generate the flow and limits files
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
             log_debug!("Rendering the main flow file '{}' for V93k SMT8", name);
-            let (m, mut new_files) =
-                processors::flow_generator::render_to_buffers(&ast, &testflow_dir, m, config)?;
-            model = m;
-            pending.append(&mut new_files);
+            match processors::flow_generator::render_to_buffers(&ast, &testflow_dir, m, config) {
+                Ok((m, mut new_files)) => {
+                    model = m;
+                    pending.append(&mut new_files);
+                }
+                Err(err) => {
+                    if compute_digests {
+                        return Err(err);
+                    }
+                    model = Model::new(SupportedTester::V93KSMT8);
+                    first_err = Some(err);
+                    break;
+                }
+            }
         }
 
-        Ok((pending, model))
+        Ok((pending, model, first_err))
     })?;
 
     let _pub_guard = acquire_destination_locks(pending_files.iter().map(|(p, _)| p.as_path()))?;
@@ -127,14 +216,27 @@ pub(crate) fn render_internal(
         // return sorted, unique `(path, sha256_hex)` pairs matching the final bytes on disk.
         let pending_files = dedup_last_write(pending_files)?;
         preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
-        let mut files = write_files_parallel(pending_files, true)?;
+        let mut files: Vec<(PathBuf, Option<String>)> = write_files_parallel(pending_files, true)?
+            .into_iter()
+            .map(|(p, d)| (remap_anchored_path(p, &io_output_dir, output_dir), d))
+            .collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));
         Ok((files, model))
     } else {
         // Legacy path-only API: preserve original emission order, multiplicity, and fail-fast
-        // ordered write-failure semantics while keeping parallel AST processing and formatting.
+        // ordered write-failure and per-flow error semantics while keeping parallel AST processing
+        // and formatting.
         let paths = write_files_ordered(pending_files)?;
-        Ok((paths.into_iter().map(|p| (p, None)).collect(), model))
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok((
+            paths
+                .into_iter()
+                .map(|p| (remap_anchored_path(p, &io_output_dir, output_dir), None))
+                .collect(),
+            model,
+        ))
     }
 }
 
@@ -417,6 +519,175 @@ mod tests {
         for (path, digest) in &col_dig {
             assert_eq!(sha256_hex(&std::fs::read(path)?), *digest);
         }
+        Ok(())
+    }
+
+    fn setup_valid_then_invalid_flows() -> Result<()> {
+        FLOW.reset();
+        // Flow 1: valid
+        FLOW.start("valid")?;
+        crate::prog_gen::flow_api::execute_test_str(
+            "t_valid".to_string(),
+            FlowID::from_str("t_valid"),
+            None,
+            None,
+            Some(10),
+            None,
+        )?;
+        FLOW.end()?;
+
+        // Flow 2: invalid (duplicate ID)
+        FLOW.start("invalid")?;
+        crate::prog_gen::flow_api::execute_test_str(
+            "t_dup_1".to_string(),
+            FlowID::from_str("dup_id"),
+            None,
+            None,
+            Some(20),
+            None,
+        )?;
+        crate::prog_gen::flow_api::execute_test_str(
+            "t_dup_2".to_string(),
+            FlowID::from_str("dup_id"),
+            None,
+            None,
+            Some(30),
+            None,
+        )?;
+        FLOW.end()?;
+        Ok(())
+    }
+
+    #[test]
+    fn path_only_render_preserves_earlier_flow_output_and_write_error_precedence() -> Result<()> {
+        let _guard = FLOW_TEST_LOCK.lock();
+
+        // (a) Valid flow 1 + invalid flow 2: SMT8 path-only writes flow 1 before returning flow 2's error.
+        setup_valid_then_invalid_flows()?;
+        let dir_smt8 = tempdir()?;
+        let err = render(dir_smt8.path()).unwrap_err().to_string();
+        assert!(err.contains("dup_id"), "unexpected error: {}", err);
+        assert!(
+            dir_smt8.path().join("flows").join("VALID.flow").is_file(),
+            "expected earlier valid SMT8 flow output to be written"
+        );
+
+        // (b) Blocked flow 1 write + invalid flow 2: flow 1's write error wins over flow 2's validation error.
+        let dir_smt8_blocked = tempdir()?;
+        std::fs::create_dir_all(dir_smt8_blocked.path().join("flows").join("VALID.flow"))?;
+        let err_blocked = render(dir_smt8_blocked.path()).unwrap_err().to_string();
+        assert!(
+            err_blocked.contains("Failed to write file"),
+            "expected flow 1 write error to precede flow 2 validation error, got: {}",
+            err_blocked
+        );
+
+        // Same checks for SMT7 path-only API
+        let dir_smt7 = tempdir()?;
+        let err_smt7 = crate::prog_gen::advantest::smt7::render(dir_smt7.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_smt7.contains("dup_id"),
+            "unexpected error: {}",
+            err_smt7
+        );
+        assert!(
+            dir_smt7.path().join("testflow").join("valid.tf").is_file(),
+            "expected earlier valid SMT7 flow output to be written"
+        );
+
+        let dir_smt7_blocked = tempdir()?;
+        std::fs::create_dir_all(dir_smt7_blocked.path().join("testflow").join("valid.tf"))?;
+        let err_smt7_blocked = crate::prog_gen::advantest::smt7::render(dir_smt7_blocked.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_smt7_blocked.contains("Failed to write file"),
+            "expected SMT7 flow 1 write error, got: {}",
+            err_smt7_blocked
+        );
+
+        // Same checks for UltraFLEX path-only API
+        let dir_uflex = tempdir()?;
+        let err_uflex = crate::prog_gen::teradyne::ultraflex::render(dir_uflex.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_uflex.contains("dup_id"),
+            "unexpected error: {}",
+            err_uflex
+        );
+        assert!(
+            dir_uflex.path().join("valid_flow.txt").is_file(),
+            "expected earlier valid UltraFLEX flow output to be written"
+        );
+
+        let dir_uflex_blocked = tempdir()?;
+        std::fs::create_dir_all(dir_uflex_blocked.path().join("valid_flow.txt"))?;
+        let err_uflex_blocked =
+            crate::prog_gen::teradyne::ultraflex::render(dir_uflex_blocked.path())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_uflex_blocked.contains("Failed to write file"),
+            "expected UltraFLEX flow 1 write error, got: {}",
+            err_uflex_blocked
+        );
+
+        FLOW.reset();
+        Ok(())
+    }
+
+    #[test]
+    fn render_with_base_anchors_relative_output_dir_and_preserves_spelling() -> Result<()> {
+        let _guard = FLOW_TEST_LOCK.lock();
+        FLOW.reset();
+        FLOW.start("valid")?;
+        crate::prog_gen::flow_api::execute_test_str(
+            "t_valid".to_string(),
+            FlowID::from_str("t_valid"),
+            None,
+            None,
+            Some(10),
+            None,
+        )?;
+        FLOW.end()?;
+
+        let dir = tempdir()?;
+        let base_a = dir.path().join("a");
+        std::fs::create_dir_all(&base_a)?;
+        let rel_out = Path::new("rel_out");
+        let config = PROG_GEN_CONFIG.snapshot();
+
+        let (plain_paths, _) = crate::prog_gen::render_program_with_config_and_base(
+            SupportedTester::V93KSMT8,
+            rel_out,
+            Some(&base_a),
+            &config,
+        )?;
+        assert!(plain_paths.iter().all(|p| p.starts_with(rel_out)));
+        assert!(base_a
+            .join("rel_out")
+            .join("flows")
+            .join("VALID.flow")
+            .is_file());
+
+        let (digest_pairs, _) = crate::prog_gen::render_program_with_digests_and_config_and_base(
+            SupportedTester::V93KSMT8,
+            Path::new("rel_out_dig"),
+            Some(&base_a),
+            &config,
+        )?;
+        assert!(digest_pairs
+            .iter()
+            .all(|(p, _)| p.starts_with(Path::new("rel_out_dig"))));
+        for (rel_p, digest) in &digest_pairs {
+            let disk_bytes = std::fs::read(base_a.join(rel_p))?;
+            assert_eq!(sha256_hex(&disk_bytes), *digest);
+        }
+
+        FLOW.reset();
         Ok(())
     }
 }

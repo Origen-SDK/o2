@@ -977,3 +977,91 @@ def test_concurrent_cross_renderer_shared_destinations_do_not_interleave(tmp_pat
         assert errors == []
         final_bytes = shared_sheet.read_bytes()
         assert final_bytes in (expected_uflex_bytes, other_payload)
+
+
+def test_write_files_with_digests_anchors_relative_paths_before_releasing_gil(
+    tmp_path, monkeypatch
+):
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    monkeypatch.chdir(dir_a)
+
+    rel_items = [("file_{:02d}.txt".format(i), "payload-{}".format(i)) for i in range(32)]
+    release_chdir = threading.Event()
+    stop_chdir = threading.Event()
+
+    def flip_cwd():
+        release_chdir.wait(timeout=5.0)
+        while not stop_chdir.is_set():
+            os.chdir(dir_b)
+            os.chdir(dir_a)
+
+    def yielding_items():
+        for idx, item in enumerate(rel_items):
+            if idx == len(rel_items) - 1:
+                release_chdir.set()
+            yield item
+
+    t = threading.Thread(target=flip_cwd)
+    t.start()
+    try:
+        pairs = write_files_with_digests(yielding_items())
+    finally:
+        stop_chdir.set()
+        release_chdir.set()
+        t.join(timeout=5.0)
+
+    assert [p for p, _ in pairs] == [p for p, _ in rel_items]
+    a_count = sum(1 for p, _ in rel_items if (dir_a / p).is_file())
+    b_count = sum(1 for p, _ in rel_items if (dir_b / p).is_file())
+    # All files in the batch must land in the single anchored directory (never split across dirs).
+    assert (a_count, b_count) in ((len(rel_items), 0), (0, len(rel_items)))
+    landed_dir = dir_a if a_count == len(rel_items) else dir_b
+    for rel_path, digest in pairs:
+        assert _sha256_file(landed_dir / rel_path) == digest
+
+
+def test_render_program_for_anchors_relative_output_dir_and_preserves_spelling(
+    tmp_path, monkeypatch
+):
+    _build_multi_flow_smt8_program(flow_names=("alpha", "beta"), groups_per_flow=2)
+    dir_a = tmp_path / "a"
+    dir_a.mkdir()
+    monkeypatch.chdir(dir_a)
+
+    plain_paths = render_program_for("v93ksmt8", "rel_plain")
+    assert plain_paths
+    assert all(not Path(p).is_absolute() for p in plain_paths)
+    assert all(Path(p).parts[0] == "rel_plain" for p in plain_paths)
+    assert (dir_a / "rel_plain" / "flows" / "ALPHA.flow").is_file()
+
+    digest_pairs = render_program_for_with_digests("v93ksmt8", "rel_digests")
+    assert digest_pairs
+    assert all(not Path(p).is_absolute() for p, _ in digest_pairs)
+    assert all(Path(p).parts[0] == "rel_digests" for p, _ in digest_pairs)
+    for rel_path, digest in digest_pairs:
+        assert _sha256_file(dir_a / rel_path) == digest
+
+
+def test_render_program_for_preserves_earlier_flow_output_on_later_validation_error(tmp_path):
+    interface = om.interface.PyInterface()
+    refs1 = om.prog_gen.start_new_flow("valid", None, None, None)
+    interface.add_test("t_valid", False, id="t_valid", number=10)
+    om.prog_gen.end_flow(refs1)
+
+    refs2 = om.prog_gen.start_new_flow("invalid", None, None, None)
+    interface.add_test("t_dup_1", False, id="dup_id", number=20)
+    interface.add_test("t_dup_2", False, id="dup_id", number=30)
+    om.prog_gen.end_flow(refs2)
+
+    out_dir = tmp_path / "ordered_err"
+    with pytest.raises(RuntimeError, match="dup_id"):
+        render_program_for("v93ksmt8", str(out_dir))
+    assert (out_dir / "flows" / "VALID.flow").is_file()
+
+    blocked_dir = tmp_path / "blocked_first"
+    (blocked_dir / "flows" / "VALID.flow").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="Failed to write file"):
+        render_program_for("v93ksmt8", str(blocked_dir))

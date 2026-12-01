@@ -63,7 +63,16 @@ pub(crate) fn write_files_with_digests(
         return Ok(vec![]);
     }
 
-    let results =
-        py.allow_threads(|| origen_metal::utils::file::write_files_with_digests(prepared))?;
+    let base_dir = if prepared.iter().any(|(path, _)| !path.is_absolute()) {
+        Some(std::env::current_dir().map_err(|e| {
+            origen_metal::Error::new(&format!("Failed to determine current directory: {}", e))
+        })?)
+    } else {
+        None
+    };
+
+    let results = py.allow_threads(|| {
+        origen_metal::utils::file::write_files_with_digests_with_base(prepared, base_dir.as_deref())
+    })?;
     Ok(results)
 }

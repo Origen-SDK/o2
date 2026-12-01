@@ -318,6 +318,8 @@ impl<W: Write> Write for HashingWriter<W> {
 pub(crate) enum DestPathKey {
     #[cfg(unix)]
     ExistingInode(u64, u64),
+    #[cfg(windows)]
+    ExistingFileId(u32, u64),
     #[cfg(not(windows))]
     Path(PathBuf),
     #[cfg(windows)]
@@ -346,6 +348,103 @@ fn path_to_dest_key(path: PathBuf) -> DestPathKey {
     DestPathKey::Path(wide)
 }
 
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> Option<(u32, u64)> {
+    use std::ffi::c_void;
+    use std::mem::MaybeUninit;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = MaybeUninit::<ByHandleFileInformation>::uninit();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let file_index = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64);
+    if info.dw_volume_serial_number == 0 && file_index == 0 {
+        return None;
+    }
+    Some((info.dw_volume_serial_number, file_index))
+}
+
+/// Anchors a relative path against `base_dir` (or `env::current_dir()` if `base_dir` is `None`).
+/// Absolute and empty paths are returned unchanged.
+pub(crate) fn anchor_path(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf> {
+    if path.is_absolute() || path.as_os_str().is_empty() {
+        return Ok(path.to_path_buf());
+    }
+    match base_dir {
+        Some(base) => Ok(base.join(path)),
+        None => Ok(env::current_dir()
+            .map_err(|e| Error::new(&format!("Failed to determine current directory: {}", e)))?
+            .join(path)),
+    }
+}
+
+/// Anchors a render output directory against `base_dir` (or `env::current_dir()` if `base_dir` is
+/// `None`). Unlike `anchor_path`, an empty relative directory `""` is also anchored to the base
+/// directory so subsequent I/O does not depend on `current_dir()`.
+pub(crate) fn anchor_output_dir(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    match base_dir {
+        Some(base) => Ok(base.join(path)),
+        None => Ok(env::current_dir()
+            .map_err(|e| Error::new(&format!("Failed to determine current directory: {}", e)))?
+            .join(path)),
+    }
+}
+
+/// Remaps an anchored I/O path back to the caller-supplied `display_root` prefix when `path`
+/// resides under `io_root`. Paths outside `io_root` (such as explicit absolute paths) are
+/// returned unchanged.
+pub(crate) fn remap_anchored_path(path: PathBuf, io_root: &Path, display_root: &Path) -> PathBuf {
+    if io_root == display_root {
+        return path;
+    }
+    match path.strip_prefix(io_root) {
+        Ok(rel) => display_root.join(rel),
+        Err(_) => path,
+    }
+}
+
 fn dest_path_key_inner(path: &Path, depth: u8) -> Result<DestPathKey> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -359,6 +458,10 @@ fn dest_path_key_inner(path: &Path, depth: u8) -> Result<DestPathKey> {
         #[cfg(unix)]
         if let Ok(meta) = std::fs::metadata(&canon) {
             return Ok(DestPathKey::ExistingInode(meta.dev(), meta.ino()));
+        }
+        #[cfg(windows)]
+        if let Some((vol, idx)) = windows_file_id(&canon) {
+            return Ok(DestPathKey::ExistingFileId(vol, idx));
         }
         return Ok(path_to_dest_key(canon));
     }
@@ -423,6 +526,10 @@ fn dest_path_key_inner(path: &Path, depth: u8) -> Result<DestPathKey> {
             if let Ok(meta) = std::fs::metadata(&canon) {
                 return Ok(DestPathKey::ExistingInode(meta.dev(), meta.ino()));
             }
+            #[cfg(windows)]
+            if let Some((vol, idx)) = windows_file_id(&canon) {
+                return Ok(DestPathKey::ExistingFileId(vol, idx));
+            }
             return Ok(path_to_dest_key(canon));
         }
         if depth < 16 {
@@ -466,6 +573,10 @@ fn dest_path_lock_keys_inner(path: &Path, depth: u8, keys: &mut Vec<DestPathKey>
         #[cfg(unix)]
         if let Ok(meta) = std::fs::metadata(&canon) {
             keys.push(DestPathKey::ExistingInode(meta.dev(), meta.ino()));
+        }
+        #[cfg(windows)]
+        if let Some((vol, idx)) = windows_file_id(&canon) {
+            keys.push(DestPathKey::ExistingFileId(vol, idx));
         }
         return Ok(());
     }
@@ -532,6 +643,10 @@ fn dest_path_lock_keys_inner(path: &Path, depth: u8, keys: &mut Vec<DestPathKey>
             if let Ok(meta) = std::fs::metadata(&canon) {
                 keys.push(DestPathKey::ExistingInode(meta.dev(), meta.ino()));
             }
+            #[cfg(windows)]
+            if let Some((vol, idx)) = windows_file_id(&canon) {
+                keys.push(DestPathKey::ExistingFileId(vol, idx));
+            }
             return Ok(());
         }
         if depth < 16 {
@@ -566,6 +681,10 @@ lazy_static! {
         active: Mutex::new(HashSet::new()),
         available: Condvar::new(),
     };
+    static ref PUBLICATION_IO_POOL: Option<rayon::ThreadPool> = rayon::ThreadPoolBuilder::new()
+        .thread_name(|idx| format!("origen-pub-io-{}", idx))
+        .build()
+        .ok();
 }
 
 /// RAII guard that holds exclusive publication rights for a set of resolved destination keys
@@ -722,6 +841,65 @@ fn validate_unique_destinations(items: &[(PathBuf, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
+fn validate_unique_anchored_destinations(items: &[(PathBuf, PathBuf, Vec<u8>)]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(items.len());
+    for (display_path, io_path, _) in items {
+        if display_path.as_os_str().is_empty() || io_path.as_os_str().is_empty() {
+            bail!("Destination path must not be empty");
+        }
+        let key = dest_path_key(io_path)?;
+        if !seen.insert(key) {
+            bail!("Duplicate destination path '{}'", display_path.display());
+        }
+    }
+    Ok(())
+}
+
+fn write_anchored_items_parallel(
+    items: Vec<(PathBuf, PathBuf, Vec<u8>)>,
+    compute_digests: bool,
+) -> Result<Vec<(PathBuf, Option<String>)>> {
+    if items.is_empty() {
+        return Ok(vec![]);
+    }
+
+    validate_unique_anchored_destinations(&items)?;
+    create_parent_dirs(items.iter().map(|(_, io_path, _)| io_path.as_path()))?;
+    // Re-verify destination identity after creating parent directories so aliases that only
+    // become canonicalizable once intermediate directories exist are rejected before writing.
+    validate_unique_anchored_destinations(&items)?;
+
+    let write_one = |(display_path, io_path, bytes): (PathBuf, PathBuf, Vec<u8>)| {
+        std::fs::write(&io_path, &bytes).map_err(|e| {
+            Error::new(&format!(
+                "Failed to write file '{}': {}",
+                display_path.display(),
+                e
+            ))
+        })?;
+        let digest = if compute_digests {
+            Some(sha256_hex(&bytes))
+        } else {
+            None
+        };
+        Ok((display_path, digest))
+    };
+
+    let outcomes: Vec<Result<(PathBuf, Option<String>)>> = if items.len() <= 1 {
+        items.into_iter().map(write_one).collect()
+    } else if let Some(pool) = PUBLICATION_IO_POOL.as_ref() {
+        pool.install(|| items.into_par_iter().map(write_one).collect())
+    } else {
+        items.into_iter().map(write_one).collect()
+    };
+
+    let mut results = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        results.push(outcome?);
+    }
+    Ok(results)
+}
+
 /// Writes files sequentially in exact input order, creating each parent directory just before
 /// writing and stopping immediately on the first error. Preserves input order and multiplicity.
 pub(crate) fn write_files_ordered(items: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<PathBuf>> {
@@ -771,20 +949,25 @@ pub(crate) fn write_files_parallel(
     // become canonicalizable once intermediate directories exist are rejected before writing.
     validate_unique_destinations(&items)?;
 
-    let outcomes: Vec<Result<(PathBuf, Option<String>)>> = items
-        .into_par_iter()
-        .map(|(path, bytes)| {
-            std::fs::write(&path, &bytes).map_err(|e| {
-                Error::new(&format!("Failed to write file '{}': {}", path.display(), e))
-            })?;
-            let digest = if compute_digests {
-                Some(sha256_hex(&bytes))
-            } else {
-                None
-            };
-            Ok((path, digest))
-        })
-        .collect();
+    let write_one = |(path, bytes): (PathBuf, Vec<u8>)| {
+        std::fs::write(&path, &bytes).map_err(|e| {
+            Error::new(&format!("Failed to write file '{}': {}", path.display(), e))
+        })?;
+        let digest = if compute_digests {
+            Some(sha256_hex(&bytes))
+        } else {
+            None
+        };
+        Ok((path, digest))
+    };
+
+    let outcomes: Vec<Result<(PathBuf, Option<String>)>> = if items.len() <= 1 {
+        items.into_iter().map(write_one).collect()
+    } else if let Some(pool) = PUBLICATION_IO_POOL.as_ref() {
+        pool.install(|| items.into_par_iter().map(write_one).collect())
+    } else {
+        items.into_iter().map(write_one).collect()
+    };
 
     let mut results = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
@@ -801,12 +984,42 @@ pub(crate) fn write_files_parallel(
 /// parallel write stage, all worker tasks run to completion and the first error in input order is
 /// returned, so sibling files that succeeded may remain on disk when a write error occurs.
 pub fn write_files_with_digests(items: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<(PathBuf, String)>> {
+    write_files_with_digests_with_base(items, None)
+}
+
+/// Writes `(dest_path, content)` items in parallel using a dedicated publication I/O thread pool,
+/// anchoring any relative `dest_path` values once against `base_dir` (or `env::current_dir()` when
+/// `base_dir` is `None`) for both lock/identity resolution and actual file I/O while preserving
+/// the caller-supplied `dest_path` spelling in the returned pairs.
+pub fn write_files_with_digests_with_base(
+    items: Vec<(PathBuf, Vec<u8>)>,
+    base_dir: Option<&Path>,
+) -> Result<Vec<(PathBuf, String)>> {
     if items.is_empty() {
         return Ok(vec![]);
     }
-    validate_unique_destinations(&items)?;
-    let _guard = acquire_destination_locks(items.iter().map(|(path, _)| path.as_path()))?;
-    let results = write_files_parallel(items, true)?;
+    let captured_cwd =
+        if base_dir.is_none()
+            && items
+                .iter()
+                .any(|(path, _)| !path.is_absolute() && !path.as_os_str().is_empty())
+        {
+            Some(env::current_dir().map_err(|e| {
+                Error::new(&format!("Failed to determine current directory: {}", e))
+            })?)
+        } else {
+            None
+        };
+    let effective_base = base_dir.or(captured_cwd.as_deref());
+    let mut anchored = Vec::with_capacity(items.len());
+    for (display_path, bytes) in items {
+        let io_path = anchor_path(&display_path, effective_base)?;
+        anchored.push((display_path, io_path, bytes));
+    }
+    validate_unique_anchored_destinations(&anchored)?;
+    let _guard =
+        acquire_destination_locks(anchored.iter().map(|(_, io_path, _)| io_path.as_path()))?;
+    let results = write_anchored_items_parallel(anchored, true)?;
     Ok(results
         .into_iter()
         .map(|(path, digest)| (path, digest.expect("digest computed when requested")))
@@ -1089,6 +1302,203 @@ mod tests {
         drop(_guard2);
 
         t1.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_does_not_deadlock_with_rayon_callers() -> Result<()> {
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = tempdir()?;
+        let shared = dir.path().join("shared.txt");
+        let batch_dir = dir.path().to_path_buf();
+
+        // Scenario 1: All workers in a small 2-thread Rayon pool and an ordinary thread contend
+        // on the same destination while writing multi-file batches.
+        let (tx, rx) = mpsc::channel();
+        let shared_small = shared.clone();
+        let batch_dir_small = batch_dir.clone();
+        thread::spawn(move || {
+            let result: Result<()> = (|| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .map_err(|e| Error::new(&format!("Failed to build Rayon pool: {}", e)))?;
+                let start = Arc::new(Barrier::new(3));
+
+                let s_ord = shared_small.clone();
+                let d_ord = batch_dir_small.clone();
+                let b_ord = Arc::clone(&start);
+                let ord = thread::spawn(move || -> Result<()> {
+                    b_ord.wait();
+                    let mut items = Vec::with_capacity(32);
+                    items.push((s_ord, b"ordinary-thread".to_vec()));
+                    for i in 0..31 {
+                        items.push((
+                            d_ord.join(format!("ord_{:02}.txt", i)),
+                            format!("ord-{}", i).into_bytes(),
+                        ));
+                    }
+                    let res = write_files_with_digests(items)?;
+                    assert_eq!(res.len(), 32);
+                    Ok(())
+                });
+
+                let pool_res: Result<()> = pool.install(|| {
+                    let outcomes: Vec<Result<()>> = (0..2)
+                        .into_par_iter()
+                        .map(|worker| {
+                            start.wait();
+                            let mut items = Vec::with_capacity(16);
+                            items.push((
+                                shared_small.clone(),
+                                format!("worker-{}", worker).into_bytes(),
+                            ));
+                            for i in 0..15 {
+                                items.push((
+                                    batch_dir_small.join(format!("w{}_{:02}.txt", worker, i)),
+                                    format!("w{}-{}", worker, i).into_bytes(),
+                                ));
+                            }
+                            let res = write_files_with_digests(items)?;
+                            assert_eq!(res.len(), 16);
+                            Ok(())
+                        })
+                        .collect();
+                    for outcome in outcomes {
+                        outcome?;
+                    }
+                    Ok(())
+                });
+                pool_res?;
+                ord.join().unwrap()?;
+                Ok(())
+            })();
+            let _ = tx.send(result);
+        });
+        rx.recv_timeout(Duration::from_secs(15)).map_err(|_| {
+            Error::new("Timed out waiting for small-pool overlapping batch writers")
+        })??;
+
+        // Scenario 2: Every worker on the global Rayon pool enters an overlapping call while an
+        // ordinary thread holds the destination lock and runs a 32-file parallel batch.
+        let (tx2, rx2) = mpsc::channel();
+        let shared_global = dir.path().join("shared_global.txt");
+        let batch_dir_global = dir.path().to_path_buf();
+        thread::spawn(move || {
+            let result: Result<()> = (|| {
+                let global_threads = rayon::current_num_threads();
+                let start = Arc::new(Barrier::new(global_threads + 1));
+
+                let s_ord = shared_global.clone();
+                let d_ord = batch_dir_global.clone();
+                let b_ord = Arc::clone(&start);
+                let ord = thread::spawn(move || -> Result<()> {
+                    b_ord.wait();
+                    let mut items = Vec::with_capacity(32);
+                    items.push((s_ord, b"global-ordinary".to_vec()));
+                    for i in 0..31 {
+                        items.push((
+                            d_ord.join(format!("gord_{:02}.txt", i)),
+                            format!("gord-{}", i).into_bytes(),
+                        ));
+                    }
+                    let res = write_files_with_digests(items)?;
+                    assert_eq!(res.len(), 32);
+                    Ok(())
+                });
+
+                let outcomes: Vec<Result<()>> = rayon::broadcast(|ctx| {
+                    start.wait();
+                    let res = write_files_with_digests(vec![(
+                        shared_global.clone(),
+                        format!("global-worker-{}", ctx.index()).into_bytes(),
+                    )])?;
+                    assert_eq!(res.len(), 1);
+                    Ok(())
+                });
+                for outcome in outcomes {
+                    outcome?;
+                }
+                ord.join().unwrap()?;
+                Ok(())
+            })();
+            let _ = tx2.send(result);
+        });
+        rx2.recv_timeout(Duration::from_secs(15)).map_err(|_| {
+            Error::new("Timed out waiting for global-pool overlapping batch writers")
+        })??;
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_with_base_anchors_relative_paths() -> Result<()> {
+        let dir = tempdir()?;
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_b)?;
+        std::fs::write(dir_b.join("shared.txt"), b"keep-b")?;
+
+        // Anchor relative paths against `dir_a` regardless of process current_dir.
+        let rel_shared = PathBuf::from("shared.txt");
+        let rel_nested = PathBuf::from("sub").join("extra.txt");
+        let results = write_files_with_digests_with_base(
+            vec![
+                (rel_shared.clone(), b"anchored-a".to_vec()),
+                (rel_nested.clone(), b"nested-a".to_vec()),
+            ],
+            Some(&dir_a),
+        )?;
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, rel_shared);
+        assert_eq!(results[0].1, sha256_hex(b"anchored-a"));
+        assert_eq!(results[1].0, rel_nested);
+        assert_eq!(results[1].1, sha256_hex(b"nested-a"));
+        assert_eq!(std::fs::read(dir_a.join("shared.txt"))?, b"anchored-a");
+        assert_eq!(
+            std::fs::read(dir_a.join("sub").join("extra.txt"))?,
+            b"nested-a"
+        );
+        assert_eq!(std::fs::read(dir_b.join("shared.txt"))?, b"keep-b");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_files_with_digests_rejects_windows_hard_link_aliases_and_shares_lock_key() -> Result<()>
+    {
+        let dir = tempdir()?;
+        let original = dir.path().join("original.txt");
+        let hard_link = dir.path().join("hard_link.txt");
+        std::fs::write(&original, b"original-bytes")?;
+        std::fs::hard_link(&original, &hard_link)?;
+
+        let err = write_files_with_digests(vec![
+            (original.clone(), b"first".to_vec()),
+            (hard_link.clone(), b"second".to_vec()),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Duplicate destination path"), "{}", err);
+        assert_eq!(std::fs::read(&original)?, b"original-bytes");
+        assert_eq!(std::fs::read(&hard_link)?, b"original-bytes");
+
+        let mut keys_a = Vec::new();
+        let mut keys_b = Vec::new();
+        dest_path_lock_keys_inner(&original, 0, &mut keys_a)?;
+        dest_path_lock_keys_inner(&hard_link, 0, &mut keys_b)?;
+        let id_a = keys_a
+            .iter()
+            .find(|k| matches!(k, DestPathKey::ExistingFileId(_, _)));
+        let id_b = keys_b
+            .iter()
+            .find(|k| matches!(k, DestPathKey::ExistingFileId(_, _)));
+        assert!(id_a.is_some(), "expected ExistingFileId in {:?}", keys_a);
+        assert_eq!(id_a, id_b);
         Ok(())
     }
 }

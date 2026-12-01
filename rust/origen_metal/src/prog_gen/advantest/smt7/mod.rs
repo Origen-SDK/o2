@@ -7,23 +7,24 @@ use crate::prog_gen::{
     process_flow_with_config, Model, PatternReferenceType, PatternType, VariableType,
 };
 use crate::utils::file::{
-    acquire_destination_locks, dedup_last_write, write_files_ordered, write_files_parallel,
+    acquire_destination_locks, anchor_output_dir, dedup_last_write, remap_anchored_path,
+    write_files_ordered, write_files_parallel,
 };
-use crate::{Result, FLOW, PROG_GEN_CONFIG};
+use crate::{Error, Result, FLOW, PROG_GEN_CONFIG};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Main entry point to render the current test program, paths to all files generated are returned
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, &config, false)?;
+    let (files, model) = render_internal(output_dir, None, &config, false)?;
     Ok((files.into_iter().map(|(p, _)| p).collect(), model))
 }
 
 /// Renders the current test program and returns `(path, sha256_hex)` pairs sorted by path.
 pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, &config, true)?;
+    let (files, model) = render_internal(output_dir, None, &config, true)?;
     Ok((
         files
             .into_iter()
@@ -35,12 +36,15 @@ pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>,
 
 pub(crate) fn render_internal(
     output_dir: &Path,
+    base_dir: Option<&Path>,
     config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
+    let io_output_dir = anchor_output_dir(output_dir, base_dir)?;
     let mut pending_files: Vec<(PathBuf, Vec<u8>)> = vec![];
+    let mut first_error: Option<Error> = None;
 
-    let testflow_dir = output_dir.join("testflow");
+    let testflow_dir = io_output_dir.join("testflow");
     if !testflow_dir.exists() {
         std::fs::create_dir_all(&testflow_dir)?;
     }
@@ -48,7 +52,7 @@ pub(crate) fn render_internal(
     if !testflow_setup_dir.exists() {
         std::fs::create_dir_all(&testflow_setup_dir)?;
     }
-    let vectors_dir = output_dir.join("vectors");
+    let vectors_dir = io_output_dir.join("vectors");
     if !vectors_dir.exists() {
         std::fs::create_dir_all(&vectors_dir)?;
     }
@@ -58,29 +62,69 @@ pub(crate) fn render_internal(
 
         for (name, flow) in flows {
             log_debug!("Rendering flow '{}' for V93k SMT7", name);
-            let (ast, m) =
-                process_flow_with_config(flow, model, SupportedTester::V93KSMT7, true, config)?;
+            let (ast, m) = match process_flow_with_config(
+                flow,
+                model,
+                SupportedTester::V93KSMT7,
+                true,
+                config,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    if compute_digests {
+                        return Err(err);
+                    }
+                    model = Model::new(SupportedTester::V93KSMT7);
+                    first_error = Some(err);
+                    break;
+                }
+            };
             if config.flow_visualization_enabled {
-                pending_files.append(&mut build_flow_visualization_files(
+                match build_flow_visualization_files(
                     name,
                     SupportedTester::V93KSMT7,
                     &ast,
                     &m,
-                    output_dir,
-                )?);
+                    &io_output_dir,
+                ) {
+                    Ok(mut viz_files) => pending_files.append(&mut viz_files),
+                    Err(err) => {
+                        if compute_digests {
+                            return Err(err);
+                        }
+                        model = m;
+                        first_error = Some(err);
+                        break;
+                    }
+                }
             }
 
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
             // Generate the main flow file
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
-            let (m, mut new_files) = processors::flow_generator::run_buffered(
+            match processors::flow_generator::run_buffered(
                 &ast,
                 &testflow_dir,
                 m,
                 config.smt7.clone(),
-            )?;
-            model = m;
-            pending_files.append(&mut new_files);
+            ) {
+                Ok((m, mut new_files)) => {
+                    model = m;
+                    pending_files.append(&mut new_files);
+                }
+                Err(err) => {
+                    if compute_digests {
+                        return Err(err);
+                    }
+                    model = Model::new(SupportedTester::V93KSMT7);
+                    first_error = Some(err);
+                    break;
+                }
+            }
+        }
+
+        if first_error.is_some() {
+            return Ok(model);
         }
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -111,7 +155,7 @@ pub(crate) fn render_internal(
         ////////////////////////////////////////////////////////////////////////////////////////////////////////
         for (name, pat_ids) in &model.pattern_collections {
             if !pat_ids.is_empty() {
-                let aiv = output_dir.join(&format!("{}.aiv", name));
+                let aiv = io_output_dir.join(&format!("{}.aiv", name));
                 let mut f: Vec<u8> = Vec::new();
                 writeln!(&mut f, "AI_DIR_FILE")?;
                 writeln!(&mut f, "tmp_dir                         ./tmp")?;
@@ -259,13 +303,25 @@ pub(crate) fn render_internal(
         // Preserve flow-order overwrite semantics when generated paths collide and return sorted,
         // unique `(path, sha256_hex)` pairs matching the final bytes on disk.
         let pending_files = dedup_last_write(pending_files)?;
-        let mut files = write_files_parallel(pending_files, true)?;
+        let mut files: Vec<(PathBuf, Option<String>)> = write_files_parallel(pending_files, true)?
+            .into_iter()
+            .map(|(p, d)| (remap_anchored_path(p, &io_output_dir, output_dir), d))
+            .collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));
         Ok((files, model))
     } else {
         // Legacy path-only API: preserve original emission order, multiplicity, and fail-fast
-        // ordered write-failure semantics.
+        // ordered write-failure and per-flow error semantics.
         let paths = write_files_ordered(pending_files)?;
-        Ok((paths.into_iter().map(|p| (p, None)).collect(), model))
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok((
+            paths
+                .into_iter()
+                .map(|p| (remap_anchored_path(p, &io_output_dir, output_dir), None))
+                .collect(),
+            model,
+        ))
     }
 }
