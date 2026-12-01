@@ -130,7 +130,7 @@ impl FlowGenerator {
         });
         let mut rendered_names = HashSet::new();
         for id in ids {
-            if let Some(fields) = self.instance_fields(id)? {
+            if let Some(fields) = self.instance_fields(id, &self.wait_flags)? {
                 if !rendered_names.insert(fields[0].clone()) {
                     continue;
                 }
@@ -142,7 +142,11 @@ impl FlowGenerator {
 
     /// The fields of the given test's instance row, see `INSTANCE_FIELDS`, or None when the
     /// model has no such test
-    pub(super) fn instance_fields(&self, id: usize) -> Result<Option<Vec<String>>> {
+    pub(super) fn instance_fields(
+        &self,
+        id: usize,
+        wait_flags: &HashMap<usize, Vec<String>>,
+    ) -> Result<Option<Vec<String>>> {
         let test = match self.model.tests.get(&id) {
             Some(test) => test,
             None => return Ok(None),
@@ -162,7 +166,7 @@ impl FlowGenerator {
                 fields[13 + arg] = param(test.get(&key)?);
             }
         }
-        if let Some(flags) = self.model.wait_flags.get(&id) {
+        if let Some(flags) = wait_flags.get(&id) {
             for flag in flags {
                 let offset = match flag.to_ascii_lowercase().as_str() {
                     "a" => Some(0),

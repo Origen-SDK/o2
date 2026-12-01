@@ -400,6 +400,7 @@ fn describe_node(attrs: &PGM, model: &Model) -> Option<(&'static str, String, Op
         PGM::Nil
         | PGM::DefTest(_, _, _, _, _)
         | PGM::DefTestInv(_, _, _)
+        | PGM::DefUnnamedTestInv(_, _, _)
         | PGM::AssignTestToInv(_, _)
         | PGM::DefTestCollectionItem(_, _, _, _, _)
         | PGM::SetAttr(_, _, _, _)

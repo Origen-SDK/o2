@@ -7,11 +7,11 @@ use crate::ast::Node;
 use crate::prog_gen::visualization::render_flow_visualization;
 use crate::prog_gen::{process_flow, IGXLResourceKind, Model, SupportedTester, PGM};
 use crate::{Result, FLOW, PROG_GEN_CONFIG};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use flow::FlowGenerator;
+use flow::{collect_wait_flags, FlowGenerator};
 use patterns::write_referenced_list;
 use resources::{ResourceGenerator, ResourceRow};
 
@@ -140,32 +140,57 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let mut omitted_instance_sheets = HashSet::new();
     let model = FLOW.with_all_flows(|flows| {
         let mut model = Model::new(SupportedTester::ULTRAFLEX);
-        for (name, flow) in flows {
-            let (ast, next_model) = process_flow(flow, model, SupportedTester::ULTRAFLEX, true)?;
-            if PROG_GEN_CONFIG.flow_visualization_enabled() {
-                generated.append(&mut render_flow_visualization(
-                    name,
-                    SupportedTester::ULTRAFLEX,
-                    &ast,
-                    &next_model,
-                    output_dir,
-                )?);
-            }
-            if basic {
+        if basic {
+            let mut processed_flows = Vec::with_capacity(flows.len());
+            for (name, flow) in flows {
+                let (ast, next_model) =
+                    process_flow(flow, model, SupportedTester::ULTRAFLEX, true)?;
+                if PROG_GEN_CONFIG.flow_visualization_enabled() {
+                    generated.append(&mut render_flow_visualization(
+                        name,
+                        SupportedTester::ULTRAFLEX,
+                        &ast,
+                        &next_model,
+                        output_dir,
+                    )?);
+                }
                 omitted_instance_sheets.insert(format!("{}_instances", name));
+                model = next_model;
+                processed_flows.push((name.clone(), ast));
             }
-            let (next_model, mut files, mut rows, mut patterns) = render_flow_as(
-                &ast,
-                output_dir,
-                next_model,
-                name,
-                basic,
-                blank_unnamed_tname,
-            )?;
+            let (next_model, mut files, mut rows, mut patterns) =
+                render_basic_flows(&processed_flows, output_dir, model, blank_unnamed_tname)?;
             model = next_model;
             generated.append(&mut files);
             resource_rows.append(&mut rows);
             referenced_patterns.append(&mut patterns);
+        } else {
+            for (name, flow) in flows {
+                let (ast, next_model) =
+                    process_flow(flow, model, SupportedTester::ULTRAFLEX, true)?;
+                if PROG_GEN_CONFIG.flow_visualization_enabled() {
+                    generated.append(&mut render_flow_visualization(
+                        name,
+                        SupportedTester::ULTRAFLEX,
+                        &ast,
+                        &next_model,
+                        output_dir,
+                    )?);
+                }
+                let (next_model, mut files, mut rows, mut patterns) = render_flow_as(
+                    &ast,
+                    output_dir,
+                    next_model,
+                    name,
+                    false,
+                    blank_unnamed_tname,
+                    None,
+                )?;
+                model = next_model;
+                generated.append(&mut files);
+                resource_rows.append(&mut rows);
+                referenced_patterns.append(&mut patterns);
+            }
         }
         Ok(model)
     })?;
@@ -192,7 +217,41 @@ fn render_flow(
         flow_name,
         PROG_GEN_CONFIG.ultraflex_basic_flow_tables(),
         PROG_GEN_CONFIG.ultraflex_blank_unnamed_tname(),
+        None,
     )
+}
+
+/// Render all processed flows as Basic flow tables after every flow's definitions and
+/// post-cleaning wait flags have been collected.
+fn render_basic_flows(
+    processed_flows: &[(String, Node<PGM>)],
+    output_dir: &Path,
+    mut model: Model,
+    blank_unnamed_tname: bool,
+) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
+    let mut effective_wait_flags = HashMap::new();
+    for (_, ast) in processed_flows {
+        collect_wait_flags(ast, &mut effective_wait_flags);
+    }
+    let mut generated = vec![];
+    let mut resource_rows = vec![];
+    let mut referenced_patterns = vec![];
+    for (name, ast) in processed_flows {
+        let (next_model, mut files, mut rows, mut patterns) = render_flow_as(
+            ast,
+            output_dir,
+            model,
+            name,
+            true,
+            blank_unnamed_tname,
+            Some(&effective_wait_flags),
+        )?;
+        model = next_model;
+        generated.append(&mut files);
+        resource_rows.append(&mut rows);
+        referenced_patterns.append(&mut patterns);
+    }
+    Ok((model, generated, resource_rows, referenced_patterns))
 }
 
 /// Render a flow as a Basic flow table when `basic`, else as a classic flow table and its test
@@ -204,6 +263,7 @@ fn render_flow_as(
     flow_name: &str,
     basic: bool,
     blank_unnamed_tname: bool,
+    effective_wait_flags: Option<&HashMap<usize, Vec<String>>>,
 ) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
     let mut generator = FlowGenerator::with_options(model, blank_unnamed_tname);
     ast.process(&mut generator)?;
@@ -214,7 +274,8 @@ fn render_flow_as(
         // Its test instances are on its flow lines
         let header = basic_flow_header();
         let header: Vec<&str> = header.iter().map(String::as_str).collect();
-        write_sheet(&flow_path, &header, &generator.basic_rows()?)?;
+        let wait_flags = effective_wait_flags.unwrap_or(&generator.wait_flags);
+        write_sheet(&flow_path, &header, &generator.basic_rows(wait_flags)?)?;
     } else {
         write_sheet(&flow_path, &FLOW_HEADER, &generator.classic_rows())?;
         let instance_path = output_dir.join(format!("{}_instances.txt", flow_name));

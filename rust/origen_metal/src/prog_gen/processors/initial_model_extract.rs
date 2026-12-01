@@ -73,6 +73,14 @@ impl Processor<PGM> for ExtractToModel {
                     );
                     Return::None
                 }
+                PGM::DefUnnamedTestInv(id, name, _) => {
+                    trace!(
+                        self.model
+                            .add_unnamed_test_invocation(*id, name.to_owned(), &self.tester),
+                        node
+                    );
+                    Return::None
+                }
                 PGM::AssignTestToInv(inv_id, test_id) => {
                     trace!(self.model.assign_test_to_inv(*inv_id, *test_id), node);
                     Return::None
@@ -108,10 +116,6 @@ impl Processor<PGM> for ExtractToModel {
                         node
                     );
                     Return::None
-                }
-                PGM::IGXLSetWaitFlags(id, flags) => {
-                    self.model.wait_flags.insert(*id, flags.clone());
-                    Return::Unmodified
                 }
                 _ => Return::ProcessChildren,
             })

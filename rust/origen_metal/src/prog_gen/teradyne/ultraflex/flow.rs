@@ -46,6 +46,7 @@ pub(super) struct FlowGenerator {
     gates: Vec<Gate>,
     resources: bool,
     pub(super) patsets: IndexMap<usize, Patset>,
+    pub(super) wait_flags: HashMap<usize, Vec<String>>,
     label_counter: usize,
     pub(super) resources_rows: Vec<ResourceRow>,
     resource_filename: String,
@@ -69,6 +70,7 @@ impl FlowGenerator {
             gates: vec![],
             resources: false,
             patsets: IndexMap::new(),
+            wait_flags: HashMap::new(),
             label_counter: 0,
             resources_rows: vec![],
             resource_filename: "global".to_string(),
@@ -131,7 +133,10 @@ impl FlowGenerator {
     /// The flow sheet's rows, as a Basic flow table writes them: the flow columns, the CT
     /// Profile Data columns, the instance of the test that a row runs (Type to Arg129) and
     /// the comment
-    pub(super) fn basic_rows(&self) -> Result<Vec<String>> {
+    pub(super) fn basic_rows(
+        &self,
+        wait_flags: &HashMap<usize, Vec<String>>,
+    ) -> Result<Vec<String>> {
         let mut rows = vec![];
         for row in &self.rows {
             match row {
@@ -140,7 +145,7 @@ impl FlowGenerator {
                     columns.extend(fields[..FLOW_COLUMNS - 1].iter().cloned());
                     columns.extend(vec![String::new(); CT_PROFILE_COLUMNS]);
                     let instance = match test_id {
-                        Some(id) => self.instance_fields(*id)?,
+                        Some(id) => self.instance_fields(*id, wait_flags)?,
                         None => None,
                     };
                     match instance {
@@ -183,6 +188,7 @@ impl FlowGenerator {
             .ok_or_else(|| {
                 crate::Error::new(&format!("No UltraFLEX flow line with ID {}", invocation_id))
             })?;
+        let is_unnamed = self.model.unnamed_test_invocations.contains(&invocation_id);
         let test = invocation.test_id.and_then(|id| self.model.tests.get(&id));
         let mut row = vec![String::new(); 32];
         let test_parameter = match (test, cz_setup) {
@@ -198,10 +204,9 @@ impl FlowGenerator {
                 .unwrap_or_else(|| test.name.clone()),
             (None, _) => invocation.name.clone(),
         };
-        row[7] = invocation
-            .tname
-            .clone()
-            .unwrap_or_else(|| flow_line_tname(&invocation.name, self.blank_unnamed_tname));
+        row[7] = invocation.tname.clone().unwrap_or_else(|| {
+            flow_line_tname(&invocation.name, is_unnamed, self.blank_unnamed_tname)
+        });
         row[8] = invocation.number.map(|n| n.to_string()).unwrap_or_default();
         let mapped_fields = [
             (0, "label"),
@@ -296,10 +301,9 @@ impl FlowGenerator {
             let mut limit_row = vec![String::new(); 32];
             limit_row[5] = "Use-Limit".to_string();
             limit_row[6] = test_name.clone();
-            limit_row[7] = subtest
-                .name
-                .clone()
-                .unwrap_or_else(|| flow_line_tname(&invocation_name, self.blank_unnamed_tname));
+            limit_row[7] = subtest.name.clone().unwrap_or_else(|| {
+                flow_line_tname(&invocation_name, is_unnamed, self.blank_unnamed_tname)
+            });
             limit_row[8] = subtest.number.map(|n| n.to_string()).unwrap_or_default();
             if let Some(limit) = &subtest.lo_limit {
                 limit_row[9] = limit.value.to_string();
@@ -759,7 +763,9 @@ impl Processor<PGM> for FlowGenerator {
                 Return::None
             }
             PGM::IGXLSetWaitFlags(id, flags) => {
-                self.model.wait_flags.insert(*id, flags.clone());
+                if !self.resources {
+                    self.wait_flags.insert(*id, flags.clone());
+                }
                 Return::None
             }
             PGM::IGXLResource(resource) => {
@@ -826,15 +832,28 @@ fn opposite_condition(condition: &FlowCondition) -> Option<FlowCondition> {
     })
 }
 
-/// The TName of a flow line that is not given one: its name, or blank (or `"_"` in classic mode
-/// by default) for an unnamed flow line, see `UNNAMED_FLOW_LINE`.
-fn flow_line_tname(name: &str, blank_unnamed_tname: bool) -> String {
-    if name == crate::prog_gen::UNNAMED_FLOW_LINE {
-        if blank_unnamed_tname {
-            String::new()
-        } else {
-            "_".to_string()
+/// Collect post-cleaning `IGXLSetWaitFlags` assignments from a processed flow AST, ignoring any
+/// inside `Resources` blocks.
+pub(super) fn collect_wait_flags(node: &Node<PGM>, wait_flags: &mut HashMap<usize, Vec<String>>) {
+    match &node.attrs {
+        PGM::Resources | PGM::ResourcesKeepFlows => {}
+        PGM::IGXLSetWaitFlags(id, flags) => {
+            wait_flags.insert(*id, flags.clone());
         }
+        _ => {
+            for child in &node.children {
+                collect_wait_flags(child, wait_flags);
+            }
+        }
+    }
+}
+
+/// The TName of a flow line that is not given one: blank for an unnamed flow line when
+/// `blank_unnamed_tname` is enabled, otherwise its name (which is `"_"` for an unnamed flow line,
+/// and preserved verbatim for explicitly named invocations including `""` and `"_"`).
+fn flow_line_tname(name: &str, is_unnamed: bool, blank_unnamed_tname: bool) -> String {
+    if is_unnamed && blank_unnamed_tname {
+        String::new()
     } else {
         name.to_string()
     }

@@ -546,14 +546,15 @@ fn rejects_ambiguous_specs_and_limit_units() -> Result<()> {
 
 #[test]
 fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
+    assert_eq!(crate::prog_gen::UNNAMED_FLOW_LINE, "_");
     let unnamed = crate::prog_gen::UNNAMED_FLOW_LINE.to_string();
     let flow = node!(PGM::Flow, "tnames".to_string() =>
         node!(PGM::DefTest, 1, "unnamed_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
-        node!(PGM::DefTestInv, 2, unnamed.clone(), SupportedTester::ULTRAFLEX),
+        node!(PGM::DefUnnamedTestInv, 2, unnamed.clone(), SupportedTester::ULTRAFLEX),
         node!(PGM::AssignTestToInv, 2, 1),
         node!(PGM::DefSubTest, 1, "lim1".to_string(), Some(1001), None, None),
         node!(PGM::DefTest, 3, "given_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
-        node!(PGM::DefTestInv, 4, unnamed, SupportedTester::ULTRAFLEX),
+        node!(PGM::DefUnnamedTestInv, 4, unnamed.clone(), SupportedTester::ULTRAFLEX),
         node!(PGM::AssignTestToInv, 4, 3),
         node!(PGM::SetAttr, 4, "tname".to_string(), Some(ParamValue::String("given_tname".to_string())), false),
         node!(PGM::DefTest, 5, "named_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
@@ -562,10 +563,20 @@ fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
         node!(PGM::DefTest, 7, "literal_underscore_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
         node!(PGM::DefTestInv, 8, "_".to_string(), SupportedTester::ULTRAFLEX),
         node!(PGM::AssignTestToInv, 8, 7),
+        // Direct unnamed flow line with no test instance attached
+        node!(PGM::DefUnnamedTestInv, 9, unnamed, SupportedTester::ULTRAFLEX),
+        // Explicitly empty invocation name (with and without an attached test instance)
+        node!(PGM::DefTest, 10, "explicit_empty_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::DefTestInv, 11, "".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 11, 10),
+        node!(PGM::DefTestInv, 12, "".to_string(), SupportedTester::ULTRAFLEX),
         node!(PGM::Test, 2, FlowID::from_str("unnamed")),
         node!(PGM::Test, 4, FlowID::from_str("given")),
         node!(PGM::Test, 6, FlowID::from_str("named")),
-        node!(PGM::Test, 8, FlowID::from_str("literal_underscore"))
+        node!(PGM::Test, 8, FlowID::from_str("literal_underscore")),
+        node!(PGM::Test, 9, FlowID::from_str("direct_unnamed")),
+        node!(PGM::Test, 11, FlowID::from_str("explicit_empty_attached")),
+        node!(PGM::Test, 12, FlowID::from_str("explicit_empty_direct"))
     );
     let mut source = crate::ast::AST::new();
     source.start(flow);
@@ -584,11 +595,12 @@ fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
             "tnames",
             basic,
             blank_unnamed_tname,
+            None,
         )?;
         Ok(std::fs::read_to_string(dir.path().join("tnames_flow.txt"))?)
     };
 
-    // Classic default preserves "_" for unnamed flow lines
+    // Classic default preserves "_" for unnamed flow lines and keeps explicit "" empty
     let classic_default = render(false, false)?;
     assert_eq!(
         find_flow_row(&classic_default, "Test-defer-limits", "unnamed_ins")[7],
@@ -610,8 +622,19 @@ fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
         find_flow_row(&classic_default, "Test", "literal_underscore_ins")[7],
         "_"
     );
+    let direct_unnamed = find_flow_row(&classic_default, "Test", "_");
+    assert_eq!(direct_unnamed[6], "_");
+    assert_eq!(direct_unnamed[7], "_");
+    assert_eq!(
+        find_flow_row(&classic_default, "Test", "explicit_empty_ins")[7],
+        ""
+    );
+    let direct_empty = find_flow_row(&classic_default, "Test", "");
+    assert_eq!(direct_empty[6], "");
+    assert_eq!(direct_empty[7], "");
 
-    // Classic opt-in and Basic mode leave unnamed TName blank while preserving literal "_"
+    // Classic opt-in and Basic mode leave unnamed TName blank while preserving Parameter "_"
+    // and literal "_" / explicit "" invocation names
     for basic in [false, true] {
         let rendered = render(basic, true)?;
         assert_eq!(
@@ -631,6 +654,16 @@ fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
             find_flow_row(&rendered, "Test", "literal_underscore_ins")[7],
             "_"
         );
+        let direct_unnamed = find_flow_row(&rendered, "Test", "_");
+        assert_eq!(direct_unnamed[6], "_");
+        assert_eq!(direct_unnamed[7], "");
+        assert_eq!(
+            find_flow_row(&rendered, "Test", "explicit_empty_ins")[7],
+            ""
+        );
+        let direct_empty = find_flow_row(&rendered, "Test", "");
+        assert_eq!(direct_empty[6], "");
+        assert_eq!(direct_empty[7], "");
     }
     Ok(())
 }
@@ -678,7 +711,8 @@ fn renders_a_basic_flow_table_with_its_test_instances_inline() -> Result<()> {
             true,
         )?;
         let dir = tempdir()?;
-        let (_, files, _, _) = render_flow_as(&ast, dir.path(), model, "basic", basic, basic)?;
+        let (_, files, _, _) =
+            render_flow_as(&ast, dir.path(), model, "basic", basic, basic, None)?;
         Ok((dir, files))
     };
     let (classic_dir, _) = render(false)?;
@@ -791,9 +825,9 @@ fn basic_flow_table_preserves_wait_flags_when_instance_is_reused_across_flows() 
     let dir = tempdir()?;
     let model = Model::new(SupportedTester::ULTRAFLEX);
     let (ast1, model) = process_flow(&src1, model, SupportedTester::ULTRAFLEX, true)?;
-    let (model, _, _, _) = render_flow_as(&ast1, dir.path(), model, "flow1", true, true)?;
     let (ast2, model) = process_flow(&src2, model, SupportedTester::ULTRAFLEX, true)?;
-    let (_, _, _, _) = render_flow_as(&ast2, dir.path(), model, "flow2", true, true)?;
+    let processed = vec![("flow1".to_string(), ast1), ("flow2".to_string(), ast2)];
+    render_basic_flows(&processed, dir.path(), model, true)?;
 
     for flow_name in ["flow1", "flow2"] {
         let rendered = std::fs::read_to_string(dir.path().join(format!("{}_flow.txt", flow_name)))?;
@@ -805,6 +839,153 @@ fn basic_flow_table_preserves_wait_flags_when_instance_is_reused_across_flows() 
             .expect("shared_func row");
         // Arg0 is at index 49, so Arg28 (wait flag A) is at 49 + 28 = 77
         assert_eq!(row[77], "-1", "{} should preserve wait flag A", flow_name);
+    }
+    Ok(())
+}
+
+#[test]
+fn wait_flags_in_resources_and_later_flows_preserve_classic_and_stay_consistent_in_basic(
+) -> Result<()> {
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+
+    // 1. Wait flags inside a resources block must be ignored in both classic and Basic modes,
+    //    and must not overwrite a normal wait-flag assignment preceding the resources block.
+    let resources_flow = node!(PGM::Flow, "res_flags".to_string() =>
+        node!(PGM::DefTest, 1, "res_only".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::SetAttr, 1, "pattern".to_string(), any("pat1"), false),
+        node!(PGM::DefTest, 2, "normal_then_res".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::SetAttr, 2, "pattern".to_string(), any("pat2"), false),
+        node!(PGM::IGXLSetWaitFlags, 2, vec!["a".to_string()]),
+        node!(PGM::Resources =>
+            node!(PGM::IGXLSetWaitFlags, 1, vec!["b".to_string()]),
+            node!(PGM::IGXLSetWaitFlags, 2, vec!["b".to_string()])
+        ),
+        node!(PGM::DefTestInv, 3, "run_res_only".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 3, 1),
+        node!(PGM::Test, 3, FlowID::from_str("run_res_only")),
+        node!(PGM::DefTestInv, 4, "run_normal".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 4, 2),
+        node!(PGM::Test, 4, FlowID::from_str("run_normal"))
+    );
+    let mut res_src = crate::ast::AST::new();
+    res_src.start(resources_flow);
+
+    // Classic mode
+    let (ast, model) = process_flow(
+        &res_src,
+        Model::new(SupportedTester::ULTRAFLEX),
+        SupportedTester::ULTRAFLEX,
+        true,
+    )?;
+    let classic_dir = tempdir()?;
+    render_flow_as(
+        &ast,
+        classic_dir.path(),
+        model,
+        "res_flags",
+        false,
+        false,
+        None,
+    )?;
+    let inst_sheet = std::fs::read_to_string(classic_dir.path().join("res_flags_instances.txt"))?;
+    let inst_rows: HashMap<&str, Vec<&str>> = inst_sheet
+        .lines()
+        .skip(4)
+        .map(|line| line.split('\t').skip(1).collect::<Vec<_>>())
+        .map(|fields| (fields[0], fields))
+        .collect();
+    // In instances sheet (after leading tab), Arg0 is at index 13, so Arg28=41, Arg29=42
+    assert_eq!(&inst_rows["res_only"][41..43], &["-2", "-2"]);
+    assert_eq!(&inst_rows["normal_then_res"][41..43], &["-1", "-2"]);
+
+    // Basic mode
+    let (ast, model) = process_flow(
+        &res_src,
+        Model::new(SupportedTester::ULTRAFLEX),
+        SupportedTester::ULTRAFLEX,
+        true,
+    )?;
+    let basic_dir = tempdir()?;
+    render_basic_flows(
+        &[("res_flags".to_string(), ast)],
+        basic_dir.path(),
+        model,
+        true,
+    )?;
+    let basic_flow = std::fs::read_to_string(basic_dir.path().join("res_flags_flow.txt"))?;
+    let res_only_row = find_flow_row(&basic_flow, "Test", "res_only");
+    let normal_row = find_flow_row(&basic_flow, "Test", "normal_then_res");
+    // After skipping the leading tab, Arg0 is at index 48, so Arg28=76, Arg29=77
+    assert_eq!(&res_only_row[76..78], &["-2", "-2"]);
+    assert_eq!(&normal_row[76..78], &["-1", "-2"]);
+
+    // 2. Wait-flag assignment in a second top-level flow:
+    //    Classic keeps the first flow's instance sheet entry at -2;
+    //    Basic uses one post-cleaning effective source so both flows render -1.
+    let first_flow = node!(PGM::Flow, "flow1".to_string() =>
+        node!(PGM::DefTest, 1, "later_flag".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::SetAttr, 1, "pattern".to_string(), any("pat_later"), false),
+        node!(PGM::DefTestInv, 2, "run1".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 2, 1),
+        node!(PGM::Test, 2, FlowID::from_str("run1"))
+    );
+    let second_flow = node!(PGM::Flow, "flow2".to_string() =>
+        node!(PGM::IGXLSetWaitFlags, 1, vec!["a".to_string()]),
+        node!(PGM::DefTestInv, 3, "run2".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 3, 1),
+        node!(PGM::Test, 3, FlowID::from_str("run2"))
+    );
+    let mut src1 = crate::ast::AST::new();
+    src1.start(first_flow);
+    let mut src2 = crate::ast::AST::new();
+    src2.start(second_flow);
+
+    let classic_multi = tempdir()?;
+    let model = Model::new(SupportedTester::ULTRAFLEX);
+    let (ast1, model) = process_flow(&src1, model, SupportedTester::ULTRAFLEX, true)?;
+    let (model, _, _, _) = render_flow_as(
+        &ast1,
+        classic_multi.path(),
+        model,
+        "flow1",
+        false,
+        false,
+        None,
+    )?;
+    let (ast2, model) = process_flow(&src2, model, SupportedTester::ULTRAFLEX, true)?;
+    let (_, _, _, _) = render_flow_as(
+        &ast2,
+        classic_multi.path(),
+        model,
+        "flow2",
+        false,
+        false,
+        None,
+    )?;
+    let classic_inst = std::fs::read_to_string(classic_multi.path().join("flow1_instances.txt"))?;
+    let classic_entry: Vec<&str> = classic_inst
+        .lines()
+        .skip(4)
+        .map(|line| line.split('\t').skip(1).collect::<Vec<_>>())
+        .find(|fields| fields[0] == "later_flag")
+        .expect("later_flag classic instance");
+    assert_eq!(classic_entry[41], "-2");
+
+    let basic_multi = tempdir()?;
+    let model = Model::new(SupportedTester::ULTRAFLEX);
+    let (ast1, model) = process_flow(&src1, model, SupportedTester::ULTRAFLEX, true)?;
+    let (ast2, model) = process_flow(&src2, model, SupportedTester::ULTRAFLEX, true)?;
+    let processed = vec![("flow1".to_string(), ast1), ("flow2".to_string(), ast2)];
+    render_basic_flows(&processed, basic_multi.path(), model, true)?;
+    for flow_name in ["flow1", "flow2"] {
+        let rendered =
+            std::fs::read_to_string(basic_multi.path().join(format!("{}_flow.txt", flow_name)))?;
+        let row = find_flow_row(&rendered, "Test", "later_flag");
+        assert_eq!(
+            row[76], "-1",
+            "{} should use the single effective wait-flag value",
+            flow_name
+        );
     }
     Ok(())
 }
@@ -830,7 +1011,7 @@ fn basic_flow_table_inlines_local_instances_called_by_name_and_keeps_external_pa
         true,
     )?;
     let dir = tempdir()?;
-    render_flow_as(&ast, dir.path(), model, "by_name_flow", true, true)?;
+    render_flow_as(&ast, dir.path(), model, "by_name_flow", true, true, None)?;
 
     let rendered = std::fs::read_to_string(dir.path().join("by_name_flow_flow.txt"))?;
     let rows: Vec<Vec<&str>> = rendered
@@ -851,6 +1032,66 @@ fn basic_flow_table_inlines_local_instances_called_by_name_and_keeps_external_pa
         .find(|row| row[6] == "Test" && row[7] == "external_only")
         .expect("external_only row");
     assert!(external[37..179].iter().all(|field| field.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn basic_flow_table_resolves_string_calls_across_flows_in_either_order() -> Result<()> {
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+    for library_first in [true, false] {
+        let consumer = node!(PGM::Flow, "consumer".to_string() =>
+            node!(PGM::TestStr, "from_other_flow".to_string(), FlowID::from_str("cross"), None, None, Some(10)),
+            node!(PGM::TestStr, "external_only".to_string(), FlowID::from_str("ext"), None, None, Some(20))
+        );
+        let library = node!(PGM::Flow, "library".to_string() =>
+            node!(PGM::DefTest, 1, "from_other_flow".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+            node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+            node!(PGM::SetAttr, 1, "proc_name".to_string(), any("Library.Routine"), false)
+        );
+        let mut consumer_src = crate::ast::AST::new();
+        consumer_src.start(consumer);
+        let mut library_src = crate::ast::AST::new();
+        library_src.start(library);
+
+        let ordered: Vec<(&str, &crate::ast::AST<PGM>)> = if library_first {
+            vec![("library", &library_src), ("consumer", &consumer_src)]
+        } else {
+            vec![("consumer", &consumer_src), ("library", &library_src)]
+        };
+
+        let mut model = Model::new(SupportedTester::ULTRAFLEX);
+        let mut processed = vec![];
+        for (name, src) in ordered {
+            let (ast, next_model) = process_flow(src, model, SupportedTester::ULTRAFLEX, true)?;
+            model = next_model;
+            processed.push((name.to_string(), ast));
+        }
+        let dir = tempdir()?;
+        render_basic_flows(&processed, dir.path(), model, true)?;
+
+        let rendered = std::fs::read_to_string(dir.path().join("consumer_flow.txt"))?;
+        let rows: Vec<Vec<&str>> = rendered
+            .lines()
+            .skip(4)
+            .map(|line| line.split('\t').collect())
+            .collect();
+        let cross = rows
+            .iter()
+            .find(|row| row[6] == "Test" && row[7] == "from_other_flow")
+            .expect("from_other_flow row");
+        assert_eq!(cross[37], ".NET", "library_first={}", library_first);
+        assert_eq!(
+            cross[38], "Library.Routine",
+            "library_first={}",
+            library_first
+        );
+
+        let external = rows
+            .iter()
+            .find(|row| row[6] == "Test" && row[7] == "external_only")
+            .expect("external_only row");
+        assert!(external[37..179].iter().all(|field| field.is_empty()));
+    }
     Ok(())
 }
 

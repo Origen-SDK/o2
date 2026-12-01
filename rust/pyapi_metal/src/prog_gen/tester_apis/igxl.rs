@@ -173,7 +173,7 @@ impl IGXL {
         allow_missing: bool,
         kwargs: Option<&PyDict>,
     ) -> PyResult<TestInvocation> {
-        let t = TestInvocation::new(
+        let t = TestInvocation::new_unnamed(
             origen_metal::prog_gen::UNNAMED_FLOW_LINE.to_owned(),
             self.tester,
             allow_missing,

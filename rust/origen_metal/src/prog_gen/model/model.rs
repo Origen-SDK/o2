@@ -21,10 +21,10 @@ pub struct Model {
     /// Test invocation objects, stored by their internal ID.
     /// These map to test flow lines for IG-XL and test suites for V93K.
     pub test_invocations: IndexMap<usize, Test>,
+    /// Internal IDs of test invocations created without an explicit name.
+    pub unnamed_test_invocations: HashSet<usize>,
     /// IG-XL test-instance group name to member test IDs.
     pub test_instance_groups: IndexMap<String, Vec<usize>>,
-    /// IG-XL CPU wait flags per test instance ID, shared across flows.
-    pub wait_flags: IndexMap<usize, Vec<String>>,
     /// Collection item objects referenced by test methods and nested collection items.
     pub test_collection_items: IndexMap<usize, TestCollectionItem>,
     /// Tests can store a single limit, but if a test has multiple limits then they are represented as sub-tests
@@ -63,8 +63,8 @@ impl Model {
             current_variable_resource: None,
             tests: IndexMap::new(),
             test_invocations: IndexMap::new(),
+            unnamed_test_invocations: HashSet::new(),
             test_instance_groups: IndexMap::new(),
-            wait_flags: IndexMap::new(),
             test_collection_items: IndexMap::new(),
             sub_tests: vec![],
             templates: IndexMap::new(),
@@ -390,6 +390,18 @@ impl Model {
             self.get_flow_mut(None).test_invocations.push(id);
             Ok(())
         }
+    }
+
+    /// Create a new unnamed test invocation within the model while keeping its public name.
+    pub fn add_unnamed_test_invocation(
+        &mut self,
+        id: usize,
+        name: String,
+        tester: &SupportedTester,
+    ) -> Result<()> {
+        self.add_test_invocation(id, name, tester)?;
+        self.unnamed_test_invocations.insert(id);
+        Ok(())
     }
 
     /// Assign the given test to the given invocation, returns an error if neither exists.

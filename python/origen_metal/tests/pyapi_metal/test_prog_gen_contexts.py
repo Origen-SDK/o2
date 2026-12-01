@@ -479,6 +479,157 @@ def test_ultraflex_basic_flow_tables_option(tmp_path, basic_flow_tables):
         assert "\tflow1_instances,global_instances\tflow1_flow\t" in job_list
 
 
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_direct_flow_line_preserves_name_and_parameter(tmp_path, basic_flow_tables):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("direct_line", None, None, None)
+    flow_line = igxl.new_flow_line()
+    assert flow_line.name == "_"
+    interface.add_test(flow_line)
+    om.prog_gen.end_flow(refs)
+
+    out_dir = tmp_path / ("basic" if basic_flow_tables else "classic")
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    flow_lines = [
+        line.split("\t")
+        for line in open(out_dir / "direct_line_flow.txt").read().splitlines()
+    ]
+    row = next(r for r in flow_lines[4:] if r[6] == "Test")
+    assert row[7] == "_"
+    assert row[8] == ("" if basic_flow_tables else "_")
+
+
+@pytest.mark.parametrize("library_first", [True, False])
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_basic_flow_tables_cross_flow_string_calls(
+    tmp_path, library_first, basic_flow_tables
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    def build_library():
+        refs = om.prog_gen.start_new_flow("library", None, None, None)
+        igxl.new_custom_test_instance(
+            "from_other_flow",
+            "Library.Routine",
+            proc_type=".NET",
+        )
+        om.prog_gen.end_flow(refs)
+
+    def build_consumer():
+        refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+        interface.add_test("from_other_flow")
+        interface.add_test("external_only")
+        igxl.new_job(
+            "prb1",
+            instances=["library_instances", "external_instances"],
+            flows="consumer_flow",
+        )
+        om.prog_gen.end_flow(refs)
+
+    if library_first:
+        build_library()
+        build_consumer()
+    else:
+        build_consumer()
+        build_library()
+
+    out_dir = tmp_path / f"{'lib_first' if library_first else 'consumer_first'}_{basic_flow_tables}"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    consumer_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    job_list = open(out_dir / "global.txt").read()
+
+    if basic_flow_tables:
+        assert not (out_dir / "library_instances.txt").exists()
+        cross = next(r for r in consumer_lines[4:] if r[6] == "Test" and r[7] == "from_other_flow")
+        assert cross[37] == ".NET"
+        assert cross[38] == "Library.Routine"
+        external = next(r for r in consumer_lines[4:] if r[6] == "Test" and r[7] == "external_only")
+        assert all(field == "" for field in external[37:179])
+        assert "\texternal_instances\tconsumer_flow\t" in job_list
+        assert "library_instances" not in job_list
+    else:
+        assert (out_dir / "library_instances.txt").exists()
+        assert "\tlibrary_instances,external_instances\tconsumer_flow\t" in job_list
+
+
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_wait_flags_resources_and_later_flow(tmp_path, basic_flow_tables):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs1 = om.prog_gen.start_new_flow("flow1", None, None, None)
+    res_only = igxl.functional("res_only", pattern="pat_res")
+    normal_then_res = igxl.functional("normal_then_res", pattern="pat_norm")
+    later_flag = igxl.functional("later_flag", pattern="pat_later")
+    igxl.set_wait_flags(normal_then_res, "a")
+    with interface.resources():
+        igxl.set_wait_flags(res_only, "b")
+        igxl.set_wait_flags(normal_then_res, "b")
+    interface.add_test(res_only)
+    interface.add_test(normal_then_res)
+    interface.add_test(later_flag)
+    om.prog_gen.end_flow(refs1)
+
+    refs2 = om.prog_gen.start_new_flow("flow2", None, None, None)
+    igxl.set_wait_flags(later_flag, "a")
+    interface.add_test(later_flag)
+    om.prog_gen.end_flow(refs2)
+
+    out_dir = tmp_path / ("basic" if basic_flow_tables else "classic")
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    if basic_flow_tables:
+        flow1_lines = [
+            line.split("\t")
+            for line in open(out_dir / "flow1_flow.txt").read().splitlines()
+        ]
+        flow2_lines = [
+            line.split("\t")
+            for line in open(out_dir / "flow2_flow.txt").read().splitlines()
+        ]
+        row_res = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "res_only")
+        row_norm = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "normal_then_res")
+        row_later_1 = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "later_flag")
+        row_later_2 = next(r for r in flow2_lines[4:] if r[6] == "Test" and r[7] == "later_flag")
+        # Arg0 is at index 49, so Arg28=77, Arg29=78
+        assert row_res[77:79] == ["-2", "-2"]
+        assert row_norm[77:79] == ["-1", "-2"]
+        assert row_later_1[77:79] == ["-1", "-2"]
+        assert row_later_2[77:79] == ["-1", "-2"]
+    else:
+        inst_rows = {
+            fields[1]: fields
+            for fields in (
+                line.split("\t")
+                for line in open(out_dir / "flow1_instances.txt").read().splitlines()[4:]
+            )
+        }
+        # Leading tab at index 0, Test Name at 1, Arg0 at 14, so Arg28=42, Arg29=43
+        assert inst_rows["res_only"][42:44] == ["-2", "-2"]
+        assert inst_rows["normal_then_res"][42:44] == ["-1", "-2"]
+        assert inst_rows["later_flag"][42:44] == ["-2", "-2"]
+
+
 def test_ultraflex_blank_unnamed_tname_override(tmp_path):
     interface = om.interface.PyInterface()
     igxl = om.tester_apis.IGXL("ultraflex")
