@@ -153,12 +153,18 @@ fn set_flow_visualization(enabled: bool) -> PyResult<()> {
 
 /// Sets the UltraFLEX options. With basic_flow_tables=True, each flow is rendered as a Basic
 /// flow table, with its test instances on its flow lines and no separate test instance sheet,
-/// see Config::set_ultraflex_basic_flow_tables. Like the other options, it takes its default,
-/// False, when it is not given.
+/// see Config::set_ultraflex_basic_flow_tables. With blank_unnamed_tname=None (the default),
+/// unnamed flow lines leave TName blank when basic_flow_tables=True and keep "_" in classic mode;
+/// pass True or False to override explicitly. Like the other options, omitted arguments take
+/// their defaults.
 #[pyfunction]
-#[pyo3(signature=(basic_flow_tables=false))]
-fn set_ultraflex_options(basic_flow_tables: bool) -> PyResult<()> {
+#[pyo3(signature=(basic_flow_tables=false, blank_unnamed_tname=None))]
+fn set_ultraflex_options(
+    basic_flow_tables: bool,
+    blank_unnamed_tname: Option<bool>,
+) -> PyResult<()> {
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_basic_flow_tables(basic_flow_tables);
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_blank_unnamed_tname(blank_unnamed_tname);
     Ok(())
 }
 

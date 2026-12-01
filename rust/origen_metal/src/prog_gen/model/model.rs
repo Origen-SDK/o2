@@ -23,6 +23,8 @@ pub struct Model {
     pub test_invocations: IndexMap<usize, Test>,
     /// IG-XL test-instance group name to member test IDs.
     pub test_instance_groups: IndexMap<String, Vec<usize>>,
+    /// IG-XL CPU wait flags per test instance ID, shared across flows.
+    pub wait_flags: IndexMap<usize, Vec<String>>,
     /// Collection item objects referenced by test methods and nested collection items.
     pub test_collection_items: IndexMap<usize, TestCollectionItem>,
     /// Tests can store a single limit, but if a test has multiple limits then they are represented as sub-tests
@@ -62,6 +64,7 @@ impl Model {
             tests: IndexMap::new(),
             test_invocations: IndexMap::new(),
             test_instance_groups: IndexMap::new(),
+            wait_flags: IndexMap::new(),
             test_collection_items: IndexMap::new(),
             sub_tests: vec![],
             templates: IndexMap::new(),

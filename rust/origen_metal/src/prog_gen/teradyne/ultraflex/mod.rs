@@ -5,8 +5,9 @@ mod resources;
 
 use crate::ast::Node;
 use crate::prog_gen::visualization::render_flow_visualization;
-use crate::prog_gen::{process_flow, Model, SupportedTester, PGM};
+use crate::prog_gen::{process_flow, IGXLResourceKind, Model, SupportedTester, PGM};
 use crate::{Result, FLOW, PROG_GEN_CONFIG};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -134,6 +135,9 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let mut generated = vec![];
     let mut resource_rows = vec![];
     let mut referenced_patterns = vec![];
+    let basic = PROG_GEN_CONFIG.ultraflex_basic_flow_tables();
+    let blank_unnamed_tname = PROG_GEN_CONFIG.ultraflex_blank_unnamed_tname();
+    let mut omitted_instance_sheets = HashSet::new();
     let model = FLOW.with_all_flows(|flows| {
         let mut model = Model::new(SupportedTester::ULTRAFLEX);
         for (name, flow) in flows {
@@ -147,8 +151,17 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
                     output_dir,
                 )?);
             }
-            let (next_model, mut files, mut rows, mut patterns) =
-                render_flow(&ast, output_dir, next_model, name)?;
+            if basic {
+                omitted_instance_sheets.insert(format!("{}_instances", name));
+            }
+            let (next_model, mut files, mut rows, mut patterns) = render_flow_as(
+                &ast,
+                output_dir,
+                next_model,
+                name,
+                basic,
+                blank_unnamed_tname,
+            )?;
             model = next_model;
             generated.append(&mut files);
             resource_rows.append(&mut rows);
@@ -156,6 +169,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
         }
         Ok(model)
     })?;
+    reconcile_basic_job_instances(&mut resource_rows, &omitted_instance_sheets);
     generated.append(&mut ResourceGenerator::new(resource_rows).render(output_dir)?);
     if let Some(path) = write_referenced_list(output_dir, referenced_patterns)? {
         generated.push(path);
@@ -163,6 +177,8 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     Ok((generated, model))
 }
 
+/// Render a flow using the current global UltraFLEX configuration.
+#[cfg(test)]
 fn render_flow(
     ast: &Node<PGM>,
     output_dir: &Path,
@@ -175,19 +191,21 @@ fn render_flow(
         model,
         flow_name,
         PROG_GEN_CONFIG.ultraflex_basic_flow_tables(),
+        PROG_GEN_CONFIG.ultraflex_blank_unnamed_tname(),
     )
 }
 
-/// As render_flow, as a Basic flow table when `basic`, else as a flow table and its test
-/// instance sheet
+/// Render a flow as a Basic flow table when `basic`, else as a classic flow table and its test
+/// instance sheet.
 fn render_flow_as(
     ast: &Node<PGM>,
     output_dir: &Path,
     model: Model,
     flow_name: &str,
     basic: bool,
+    blank_unnamed_tname: bool,
 ) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
-    let mut generator = FlowGenerator::new(model);
+    let mut generator = FlowGenerator::with_options(model, blank_unnamed_tname);
     ast.process(&mut generator)?;
 
     let flow_path = output_dir.join(format!("{}_flow.txt", flow_name));
@@ -230,6 +248,41 @@ fn render_flow_as(
         })
         .collect();
     Ok((generator.model, files, generator.resources_rows, patterns))
+}
+
+/// Omit Job List `instances` references to generated `<flow>_instances` sheets that Basic mode
+/// does not write, while preserving references to external test instance sheets.
+fn reconcile_basic_job_instances(
+    resource_rows: &mut [ResourceRow],
+    omitted_instance_sheets: &HashSet<String>,
+) {
+    if omitted_instance_sheets.is_empty() {
+        return;
+    }
+    for row in resource_rows {
+        if row.kind != IGXLResourceKind::Jobs {
+            continue;
+        }
+        if let Some(instances) = row.values.get_mut("instances") {
+            let kept: Vec<String> = instances
+                .iter()
+                .flat_map(|entry| entry.split(','))
+                .map(str::trim)
+                .filter(|sheet| {
+                    if sheet.is_empty() {
+                        return false;
+                    }
+                    let base = sheet
+                        .strip_suffix(".txt")
+                        .or_else(|| sheet.strip_suffix(".TXT"))
+                        .unwrap_or(sheet);
+                    !omitted_instance_sheets.contains(base)
+                })
+                .map(str::to_string)
+                .collect();
+            *instances = kept;
+        }
+    }
 }
 
 fn write_sheet(path: &Path, header: &[&str], rows: &[String]) -> Result<()> {

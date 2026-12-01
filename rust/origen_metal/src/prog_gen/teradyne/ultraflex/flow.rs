@@ -46,17 +46,22 @@ pub(super) struct FlowGenerator {
     gates: Vec<Gate>,
     resources: bool,
     pub(super) patsets: IndexMap<usize, Patset>,
-    pub(super) wait_flags: HashMap<usize, Vec<String>>,
     label_counter: usize,
     pub(super) resources_rows: Vec<ResourceRow>,
     resource_filename: String,
     resource_filenames: HashMap<IGXLResourceKind, String>,
     group_results: Vec<(String, String)>,
     pub(super) instance_names: HashMap<usize, String>,
+    blank_unnamed_tname: bool,
 }
 
 impl FlowGenerator {
+    #[cfg(test)]
     pub(super) fn new(model: Model) -> Self {
+        Self::with_options(model, false)
+    }
+
+    pub(super) fn with_options(model: Model, blank_unnamed_tname: bool) -> Self {
         let instance_names = build_instance_names(&model);
         Self {
             model,
@@ -64,13 +69,13 @@ impl FlowGenerator {
             gates: vec![],
             resources: false,
             patsets: IndexMap::new(),
-            wait_flags: HashMap::new(),
             label_counter: 0,
             resources_rows: vec![],
             resource_filename: "global".to_string(),
             resource_filenames: HashMap::new(),
             group_results: vec![],
             instance_names,
+            blank_unnamed_tname,
         }
     }
 
@@ -196,7 +201,7 @@ impl FlowGenerator {
         row[7] = invocation
             .tname
             .clone()
-            .unwrap_or_else(|| flow_line_tname(&invocation.name));
+            .unwrap_or_else(|| flow_line_tname(&invocation.name, self.blank_unnamed_tname));
         row[8] = invocation.number.map(|n| n.to_string()).unwrap_or_default();
         let mapped_fields = [
             (0, "label"),
@@ -294,7 +299,7 @@ impl FlowGenerator {
             limit_row[7] = subtest
                 .name
                 .clone()
-                .unwrap_or_else(|| flow_line_tname(&invocation_name));
+                .unwrap_or_else(|| flow_line_tname(&invocation_name, self.blank_unnamed_tname));
             limit_row[8] = subtest.number.map(|n| n.to_string()).unwrap_or_default();
             if let Some(limit) = &subtest.lo_limit {
                 limit_row[9] = limit.value.to_string();
@@ -315,6 +320,26 @@ impl FlowGenerator {
             self.emit(limit_row);
         }
         Ok(())
+    }
+
+    /// Resolve a test name string to a locally defined test instance ID by rendered instance name,
+    /// preferring instances defined in the current flow.
+    fn test_id_by_instance_name(&self, name: &str) -> Option<usize> {
+        if let Some(flow) = self.model.get_flow(None) {
+            if let Some(id) = flow
+                .tests
+                .iter()
+                .copied()
+                .find(|id| self.instance_names.get(id).map(String::as_str) == Some(name))
+            {
+                return Some(id);
+            }
+        }
+        self.model
+            .tests
+            .keys()
+            .copied()
+            .find(|id| self.instance_names.get(id).map(String::as_str) == Some(name))
     }
 
     fn string_test_row(
@@ -346,7 +371,8 @@ impl FlowGenerator {
         if flag_fail {
             row[20] = format!("{}_FAILED", flow_id.to_str());
         }
-        self.emit(row);
+        let test_id = self.test_id_by_instance_name(name);
+        self.emit_row(row, test_id);
     }
 
     fn result_flags(node: &Node<PGM>) -> (bool, bool) {
@@ -733,7 +759,7 @@ impl Processor<PGM> for FlowGenerator {
                 Return::None
             }
             PGM::IGXLSetWaitFlags(id, flags) => {
-                self.wait_flags.insert(*id, flags.clone());
+                self.model.wait_flags.insert(*id, flags.clone());
                 Return::None
             }
             PGM::IGXLResource(resource) => {
@@ -800,11 +826,15 @@ fn opposite_condition(condition: &FlowCondition) -> Option<FlowCondition> {
     })
 }
 
-/// The TName of a flow line that is not given one: its name, or blank for an unnamed flow
-/// line, see `UNNAMED_FLOW_LINE`
-fn flow_line_tname(name: &str) -> String {
+/// The TName of a flow line that is not given one: its name, or blank (or `"_"` in classic mode
+/// by default) for an unnamed flow line, see `UNNAMED_FLOW_LINE`.
+fn flow_line_tname(name: &str, blank_unnamed_tname: bool) -> String {
     if name == crate::prog_gen::UNNAMED_FLOW_LINE {
-        String::new()
+        if blank_unnamed_tname {
+            String::new()
+        } else {
+            "_".to_string()
+        }
     } else {
         name.to_string()
     }

@@ -162,7 +162,7 @@ impl FlowGenerator {
                 fields[13 + arg] = param(test.get(&key)?);
             }
         }
-        if let Some(flags) = self.wait_flags.get(&id) {
+        if let Some(flags) = self.model.wait_flags.get(&id) {
             for flag in flags {
                 let offset = match flag.to_ascii_lowercase().as_str() {
                     "a" => Some(0),

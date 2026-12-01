@@ -24,6 +24,9 @@ pub struct Config {
     smt8_keep_sub_flow_instance_case: RwLock<bool>,
     /// Render UltraFLEX flows as Basic flow tables, with their test instances inline
     ultraflex_basic_flow_tables: RwLock<bool>,
+    /// Leave TName blank for unnamed UltraFLEX flow lines; `None` follows
+    /// `ultraflex_basic_flow_tables`
+    ultraflex_blank_unnamed_tname: RwLock<Option<bool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +61,7 @@ impl Default for Config {
             smt8_o1_formatting: RwLock::new(false),
             smt8_keep_sub_flow_instance_case: RwLock::new(false),
             ultraflex_basic_flow_tables: RwLock::new(false),
+            ultraflex_blank_unnamed_tname: RwLock::new(None),
         }
     }
 }
@@ -213,6 +217,20 @@ impl Config {
     pub fn ultraflex_basic_flow_tables(&self) -> bool {
         *self.ultraflex_basic_flow_tables.read()
     }
+
+    /// Set whether unnamed UltraFLEX flow lines leave their TName column blank. When `None`
+    /// (the default), this follows `ultraflex_basic_flow_tables()` — blank in Basic flow tables,
+    /// and `"_"` in classic flow tables.
+    pub fn set_ultraflex_blank_unnamed_tname(&self, blank: Option<bool>) {
+        *self.ultraflex_blank_unnamed_tname.write() = blank;
+    }
+
+    /// Returns true if unnamed UltraFLEX flow lines leave their TName column blank
+    pub fn ultraflex_blank_unnamed_tname(&self) -> bool {
+        self.ultraflex_blank_unnamed_tname
+            .read()
+            .unwrap_or_else(|| self.ultraflex_basic_flow_tables())
+    }
 }
 
 #[cfg(test)]
@@ -235,5 +253,25 @@ mod tests {
         );
         config.set_test_template_load_path(vec![PathBuf::from("other")]);
         assert_eq!(config.test_template_load_path_revision().0, revision + 1);
+    }
+
+    #[test]
+    fn ultraflex_blank_unnamed_tname_follows_basic_mode_unless_overridden() {
+        let config = Config::default();
+        assert!(!config.ultraflex_basic_flow_tables());
+        assert!(!config.ultraflex_blank_unnamed_tname());
+
+        config.set_ultraflex_basic_flow_tables(true);
+        assert!(config.ultraflex_blank_unnamed_tname());
+
+        config.set_ultraflex_blank_unnamed_tname(Some(false));
+        assert!(!config.ultraflex_blank_unnamed_tname());
+
+        config.set_ultraflex_basic_flow_tables(false);
+        config.set_ultraflex_blank_unnamed_tname(Some(true));
+        assert!(config.ultraflex_blank_unnamed_tname());
+
+        config.set_ultraflex_blank_unnamed_tname(None);
+        assert!(!config.ultraflex_blank_unnamed_tname());
     }
 }

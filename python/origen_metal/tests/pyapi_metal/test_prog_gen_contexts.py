@@ -395,3 +395,112 @@ def test_smt8_keep_sub_flow_instance_case_option(tmp_path, keep_case):
     instance = "Vmin_800mV" if keep_case else "VMIN_800MV"
     assert f"flow {instance} calls flows.main.VMIN_800MV {{ }}" in main
     assert f"        {instance}.execute();\n" in main
+
+
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_basic_flow_tables_option(tmp_path, basic_flow_tables):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs1 = om.prog_gen.start_new_flow("flow1", None, None, None)
+    shared = igxl.functional("shared_func", pattern="pat_shared")
+    igxl.set_wait_flags(shared, "a")
+    interface.add_test(shared)
+    igxl.new_custom_test_instance(
+        "by_name_only",
+        "my_tml.LocalTest",
+        proc_type=".NET",
+        pin_levels="LEV_local",
+    )
+    interface.add_test("by_name_only")
+    interface.add_test("external_only")
+    igxl.new_job(
+        "prb1",
+        instances=["flow1_instances", "global_instances"],
+        flows="flow1_flow",
+    )
+    om.prog_gen.end_flow(refs1)
+
+    refs2 = om.prog_gen.start_new_flow("flow2", None, None, None)
+    interface.add_test(shared)
+    om.prog_gen.end_flow(refs2)
+
+    out_dir = tmp_path / ("basic" if basic_flow_tables else "classic")
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        files = om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    names = {str(f).replace("\\", "/").split("/")[-1] for f in files}
+    flow1_lines = [
+        line.split("\t")
+        for line in open(out_dir / "flow1_flow.txt").read().splitlines()
+    ]
+    flow2_lines = [
+        line.split("\t")
+        for line in open(out_dir / "flow2_flow.txt").read().splitlines()
+    ]
+    job_list = open(out_dir / "global.txt").read()
+
+    if basic_flow_tables:
+        assert "flow1_instances.txt" not in names
+        assert not (out_dir / "flow1_instances.txt").exists()
+        assert flow1_lines[0][0].startswith("DTFlowtableBasicSheet,version=2.0")
+        assert all(len(fields) == 181 for fields in flow1_lines)
+        assert all(len(fields) == 181 for fields in flow2_lines)
+
+        # Unnamed flow line leaves TName blank and preserves wait flag A across flows
+        row1 = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "shared_func")
+        row2 = next(r for r in flow2_lines[4:] if r[6] == "Test" and r[7] == "shared_func")
+        assert row1[8] == ""
+        assert row2[8] == ""
+        assert row1[77] == "-1"
+        assert row2[77] == "-1"
+
+        # Local instance called by name is inlined; external name passes through empty
+        local = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "by_name_only")
+        assert local[37] == ".NET"
+        assert local[38] == "my_tml.LocalTest"
+        assert local[46] == "LEV_local"
+        external = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "external_only")
+        assert all(field == "" for field in external[37:179])
+
+        # Omitted flow1_instances is removed from Job List while global_instances is kept
+        assert "\tglobal_instances\tflow1_flow\t" in job_list
+        assert "flow1_instances" not in job_list
+    else:
+        assert "flow1_instances.txt" in names
+        assert (out_dir / "flow1_instances.txt").exists()
+        assert flow1_lines[0][0].startswith("DTFlowtableSheet,version=2.2")
+        # Classic default preserves "_" for unnamed flow lines
+        row1 = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "shared_func")
+        assert row1[8] == "_"
+        assert "\tflow1_instances,global_instances\tflow1_flow\t" in job_list
+
+
+def test_ultraflex_blank_unnamed_tname_override(tmp_path):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("classic_opt_in", None, None, None)
+    inst = igxl.functional("func_a", pattern="pat_a")
+    interface.add_test(inst)
+    om.prog_gen.end_flow(refs)
+
+    out_dir = tmp_path / "classic_blank"
+    try:
+        om.prog_gen.set_ultraflex_options(
+            basic_flow_tables=False,
+            blank_unnamed_tname=True,
+        )
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    lines = [
+        line.split("\t")
+        for line in open(out_dir / "classic_opt_in_flow.txt").read().splitlines()
+    ]
+    row = next(r for r in lines[4:] if r[6] == "Test" and r[7] == "func_a")
+    assert row[8] == ""

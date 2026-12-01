@@ -11,7 +11,11 @@ use tempfile::tempdir;
 fn find_flow_row<'a>(flow: &'a str, opcode: &str, parameter: &str) -> Vec<&'a str> {
     flow.lines()
         .map(|line| line.split('\t').skip(1).collect::<Vec<_>>())
-        .find(|columns| columns.len() == 32 && columns[5] == opcode && columns[6] == parameter)
+        .find(|columns| {
+            (columns.len() == 32 || columns.len() == BASIC_FLOW_FIELDS - 1)
+                && columns[5] == opcode
+                && columns[6] == parameter
+        })
         .unwrap_or_else(|| panic!("expected flow row {} {}", opcode, parameter))
 }
 
@@ -555,29 +559,79 @@ fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
         node!(PGM::DefTest, 5, "named_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
         node!(PGM::DefTestInv, 6, "named".to_string(), SupportedTester::ULTRAFLEX),
         node!(PGM::AssignTestToInv, 6, 5),
+        node!(PGM::DefTest, 7, "literal_underscore_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::DefTestInv, 8, "_".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 8, 7),
         node!(PGM::Test, 2, FlowID::from_str("unnamed")),
         node!(PGM::Test, 4, FlowID::from_str("given")),
-        node!(PGM::Test, 6, FlowID::from_str("named"))
+        node!(PGM::Test, 6, FlowID::from_str("named")),
+        node!(PGM::Test, 8, FlowID::from_str("literal_underscore"))
     );
     let mut source = crate::ast::AST::new();
     source.start(flow);
-    let (ast, model) = process_flow(
-        &source,
-        Model::new(SupportedTester::ULTRAFLEX),
-        SupportedTester::ULTRAFLEX,
-        true,
-    )?;
-    let dir = tempdir()?;
-    render_flow_as(&ast, dir.path(), model, "tnames", false)?;
-    let flow = std::fs::read_to_string(dir.path().join("tnames_flow.txt"))?;
-    assert!(!flow.contains("\t_\t"), "{}", flow);
+    let render = |basic: bool, blank_unnamed_tname: bool| -> Result<String> {
+        let (ast, model) = process_flow(
+            &source,
+            Model::new(SupportedTester::ULTRAFLEX),
+            SupportedTester::ULTRAFLEX,
+            true,
+        )?;
+        let dir = tempdir()?;
+        render_flow_as(
+            &ast,
+            dir.path(),
+            model,
+            "tnames",
+            basic,
+            blank_unnamed_tname,
+        )?;
+        Ok(std::fs::read_to_string(dir.path().join("tnames_flow.txt"))?)
+    };
+
+    // Classic default preserves "_" for unnamed flow lines
+    let classic_default = render(false, false)?;
     assert_eq!(
-        find_flow_row(&flow, "Test-defer-limits", "unnamed_ins")[7],
-        ""
+        find_flow_row(&classic_default, "Test-defer-limits", "unnamed_ins")[7],
+        "_"
     );
-    assert_eq!(find_flow_row(&flow, "Use-Limit", "unnamed_ins")[7], "lim1");
-    assert_eq!(find_flow_row(&flow, "Test", "given_ins")[7], "given_tname");
-    assert_eq!(find_flow_row(&flow, "Test", "named_ins")[7], "named");
+    assert_eq!(
+        find_flow_row(&classic_default, "Use-Limit", "unnamed_ins")[7],
+        "lim1"
+    );
+    assert_eq!(
+        find_flow_row(&classic_default, "Test", "given_ins")[7],
+        "given_tname"
+    );
+    assert_eq!(
+        find_flow_row(&classic_default, "Test", "named_ins")[7],
+        "named"
+    );
+    assert_eq!(
+        find_flow_row(&classic_default, "Test", "literal_underscore_ins")[7],
+        "_"
+    );
+
+    // Classic opt-in and Basic mode leave unnamed TName blank while preserving literal "_"
+    for basic in [false, true] {
+        let rendered = render(basic, true)?;
+        assert_eq!(
+            find_flow_row(&rendered, "Test-defer-limits", "unnamed_ins")[7],
+            ""
+        );
+        assert_eq!(
+            find_flow_row(&rendered, "Use-Limit", "unnamed_ins")[7],
+            "lim1"
+        );
+        assert_eq!(
+            find_flow_row(&rendered, "Test", "given_ins")[7],
+            "given_tname"
+        );
+        assert_eq!(find_flow_row(&rendered, "Test", "named_ins")[7], "named");
+        assert_eq!(
+            find_flow_row(&rendered, "Test", "literal_underscore_ins")[7],
+            "_"
+        );
+    }
     Ok(())
 }
 
@@ -597,7 +651,7 @@ fn renders_a_basic_flow_table_with_its_test_instances_inline() -> Result<()> {
         node!(PGM::DefSubTest, 1, "lim1".to_string(), Some(1001), Some(volts(-1.0, LimitType::GTE)), Some(volts(1.0, LimitType::LTE))),
         node!(PGM::DefTest, 3, "dotnet_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
         node!(PGM::SetAttr, 3, "proc_type".to_string(), any(".NET"), false),
-        node!(PGM::SetAttr, 3, "proc_name".to_string(), any("ufp_tml.General.Shell.FlowWait"), false),
+        node!(PGM::SetAttr, 3, "proc_name".to_string(), any("my_tml.General.Shell.FlowWait"), false),
         node!(PGM::SetAttr, 3, "pin_levels".to_string(), any("LEV_shell"), false),
         node!(PGM::SetAttr, 3, "arg0".to_string(), any("paramRefName,waitTimeSec"), false),
         node!(PGM::SetAttr, 3, "arg1".to_string(), any("dotnet_ins"), false),
@@ -624,7 +678,7 @@ fn renders_a_basic_flow_table_with_its_test_instances_inline() -> Result<()> {
             true,
         )?;
         let dir = tempdir()?;
-        let (_, files, _, _) = render_flow_as(&ast, dir.path(), model, "basic", basic)?;
+        let (_, files, _, _) = render_flow_as(&ast, dir.path(), model, "basic", basic, basic)?;
         Ok((dir, files))
     };
     let (classic_dir, _) = render(false)?;
@@ -696,7 +750,7 @@ fn renders_a_basic_flow_table_with_its_test_instances_inline() -> Result<()> {
         .find(|row| row[6] == "Test" && row[7] == "dotnet_ins")
         .expect("the .NET test's row");
     assert_eq!(dotnet[37], ".NET");
-    assert_eq!(dotnet[38], "ufp_tml.General.Shell.FlowWait");
+    assert_eq!(dotnet[38], "my_tml.General.Shell.FlowWait");
     assert_eq!(dotnet[46], "LEV_shell");
     assert_eq!(
         &dotnet[49..52],
@@ -709,5 +763,167 @@ fn renders_a_basic_flow_table_with_its_test_instances_inline() -> Result<()> {
         .find(|row| row[6] == "Use-Limit")
         .expect("the Use-Limit row");
     assert!(limit[37..179].iter().all(|field| field.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn basic_flow_table_preserves_wait_flags_when_instance_is_reused_across_flows() -> Result<()> {
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+    let first_flow = node!(PGM::Flow, "flow1".to_string() =>
+        node!(PGM::DefTest, 1, "shared_func".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::SetAttr, 1, "pattern".to_string(), any("pat_shared"), false),
+        node!(PGM::IGXLSetWaitFlags, 1, vec!["a".to_string()]),
+        node!(PGM::DefTestInv, 2, "run1".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 2, 1),
+        node!(PGM::Test, 2, FlowID::from_str("run1"))
+    );
+    let second_flow = node!(PGM::Flow, "flow2".to_string() =>
+        node!(PGM::DefTestInv, 3, "run2".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 3, 1),
+        node!(PGM::Test, 3, FlowID::from_str("run2"))
+    );
+
+    let mut src1 = crate::ast::AST::new();
+    src1.start(first_flow);
+    let mut src2 = crate::ast::AST::new();
+    src2.start(second_flow);
+
+    let dir = tempdir()?;
+    let model = Model::new(SupportedTester::ULTRAFLEX);
+    let (ast1, model) = process_flow(&src1, model, SupportedTester::ULTRAFLEX, true)?;
+    let (model, _, _, _) = render_flow_as(&ast1, dir.path(), model, "flow1", true, true)?;
+    let (ast2, model) = process_flow(&src2, model, SupportedTester::ULTRAFLEX, true)?;
+    let (_, _, _, _) = render_flow_as(&ast2, dir.path(), model, "flow2", true, true)?;
+
+    for flow_name in ["flow1", "flow2"] {
+        let rendered = std::fs::read_to_string(dir.path().join(format!("{}_flow.txt", flow_name)))?;
+        let row = rendered
+            .lines()
+            .skip(4)
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .find(|fields| fields[6] == "Test" && fields[7] == "shared_func")
+            .expect("shared_func row");
+        // Arg0 is at index 49, so Arg28 (wait flag A) is at 49 + 28 = 77
+        assert_eq!(row[77], "-1", "{} should preserve wait flag A", flow_name);
+    }
+    Ok(())
+}
+
+#[test]
+fn basic_flow_table_inlines_local_instances_called_by_name_and_keeps_external_passthrough(
+) -> Result<()> {
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+    let flow = node!(PGM::Flow, "by_name_flow".to_string() =>
+        node!(PGM::DefTest, 1, "by_name_only".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+        node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+        node!(PGM::SetAttr, 1, "proc_name".to_string(), any("my_tml.LocalTest"), false),
+        node!(PGM::SetAttr, 1, "pin_levels".to_string(), any("LEV_local"), false),
+        node!(PGM::TestStr, "by_name_only".to_string(), FlowID::from_str("local"), None, None, Some(10)),
+        node!(PGM::TestStr, "external_only".to_string(), FlowID::from_str("ext"), None, None, Some(20))
+    );
+    let mut source = crate::ast::AST::new();
+    source.start(flow);
+    let (ast, model) = process_flow(
+        &source,
+        Model::new(SupportedTester::ULTRAFLEX),
+        SupportedTester::ULTRAFLEX,
+        true,
+    )?;
+    let dir = tempdir()?;
+    render_flow_as(&ast, dir.path(), model, "by_name_flow", true, true)?;
+
+    let rendered = std::fs::read_to_string(dir.path().join("by_name_flow_flow.txt"))?;
+    let rows: Vec<Vec<&str>> = rendered
+        .lines()
+        .skip(4)
+        .map(|line| line.split('\t').collect())
+        .collect();
+    let local = rows
+        .iter()
+        .find(|row| row[6] == "Test" && row[7] == "by_name_only")
+        .expect("by_name_only row");
+    assert_eq!(local[37], ".NET");
+    assert_eq!(local[38], "my_tml.LocalTest");
+    assert_eq!(local[46], "LEV_local");
+
+    let external = rows
+        .iter()
+        .find(|row| row[6] == "Test" && row[7] == "external_only")
+        .expect("external_only row");
+    assert!(external[37..179].iter().all(|field| field.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn basic_mode_omits_generated_instance_sheets_from_job_list_while_keeping_external_sheets(
+) -> Result<()> {
+    let make_rows = || {
+        vec![
+            ResourceRow {
+                sheet: "global".to_string(),
+                kind: IGXLResourceKind::Jobs,
+                name: "prb1".to_string(),
+                values: IndexMap::from([
+                    (
+                        "instances".to_string(),
+                        vec!["prb1_instances".to_string(), "global_instances".to_string()],
+                    ),
+                    ("flows".to_string(), vec!["prb1_flow".to_string()]),
+                ]),
+            },
+            ResourceRow {
+                sheet: "global".to_string(),
+                kind: IGXLResourceKind::Jobs,
+                name: "prb2".to_string(),
+                values: IndexMap::from([
+                    (
+                        "instances".to_string(),
+                        vec!["prb1_instances, external_instances".to_string()],
+                    ),
+                    ("flows".to_string(), vec!["prb1_flow".to_string()]),
+                ]),
+            },
+            ResourceRow {
+                sheet: "global".to_string(),
+                kind: IGXLResourceKind::Jobs,
+                name: "prb3".to_string(),
+                values: IndexMap::from([
+                    (
+                        "instances".to_string(),
+                        vec!["prb1_instances.txt".to_string()],
+                    ),
+                    ("flows".to_string(), vec!["prb1_flow".to_string()]),
+                ]),
+            },
+        ]
+    };
+
+    let mut basic_rows = make_rows();
+    let omitted = HashSet::from(["prb1_instances".to_string()]);
+    reconcile_basic_job_instances(&mut basic_rows, &omitted);
+    let dir = tempdir()?;
+    ResourceGenerator::new(basic_rows).render(dir.path())?;
+    let job_list = std::fs::read_to_string(dir.path().join("global.txt"))?;
+    let lines: Vec<Vec<&str>> = job_list
+        .lines()
+        .skip(4)
+        .map(|line| line.split('\t').skip(1).collect())
+        .collect();
+    // Columns: Job Name (0), Pin Map (1), Test Instances (2), Flow Table (3)
+    assert_eq!(lines[0][0], "prb1");
+    assert_eq!(lines[0][2], "global_instances");
+    assert_eq!(lines[0][3], "prb1_flow");
+    assert_eq!(lines[1][0], "prb2");
+    assert_eq!(lines[1][2], "external_instances");
+    assert_eq!(lines[2][0], "prb3");
+    assert_eq!(lines[2][2], "");
+
+    // Classic mode (no omitted sheets) leaves references untouched
+    let mut classic_rows = make_rows();
+    reconcile_basic_job_instances(&mut classic_rows, &HashSet::new());
+    let classic_dir = tempdir()?;
+    ResourceGenerator::new(classic_rows).render(classic_dir.path())?;
+    let classic_job_list = std::fs::read_to_string(classic_dir.path().join("global.txt"))?;
+    assert!(classic_job_list.contains("\tprb1_instances,global_instances\t"));
     Ok(())
 }

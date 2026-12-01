@@ -109,6 +109,10 @@ impl Processor<PGM> for ExtractToModel {
                     );
                     Return::None
                 }
+                PGM::IGXLSetWaitFlags(id, flags) => {
+                    self.model.wait_flags.insert(*id, flags.clone());
+                    Return::Unmodified
+                }
                 _ => Return::ProcessChildren,
             })
         } else {
