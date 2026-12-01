@@ -492,7 +492,7 @@ impl Processor<PGM> for FlowGenerator {
                 self.resources = original;
                 Return::None
             }
-            PGM::Test(id, flow_id) | PGM::RepeatTest(id, flow_id) => {
+            PGM::Test(id, flow_id) => {
                 let (pass, mut fail) = Self::result_flags(node);
                 fail |= !self.group_results.is_empty();
                 self.test_row(*id, "Test", None, flow_id, pass, fail)?;
@@ -508,8 +508,7 @@ impl Processor<PGM> for FlowGenerator {
                 self.update_group_results(flow_id)?;
                 Return::None
             }
-            PGM::TestStr(name, flow_id, bin, softbin, number)
-            | PGM::RepeatTestStr(name, flow_id, bin, softbin, number) => {
+            PGM::TestStr(name, flow_id, bin, softbin, number) => {
                 let (pass, mut fail) = Self::result_flags(node);
                 fail |= !self.group_results.is_empty();
                 self.string_test_row(name, *bin, *softbin, *number, flow_id, pass, fail);

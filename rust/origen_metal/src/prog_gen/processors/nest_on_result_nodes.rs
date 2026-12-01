@@ -65,11 +65,7 @@ impl Processor<PGM> for NestOnResultNodes {
                     Ok(Return::ProcessChildren)
                 }
             }
-            PGM::Test(_, fid)
-            | PGM::RepeatTest(_, fid)
-            | PGM::TestStr(_, fid, _, _, _)
-            | PGM::RepeatTestStr(_, fid, _, _, _)
-            | PGM::Cz(_, _, fid) => {
+            PGM::Test(_, fid) | PGM::TestStr(_, fid, _, _, _) | PGM::Cz(_, _, fid) => {
                 if self.pass == 1 && self.nodes.contains_key(fid) {
                     let mut nodes = vec![];
                     for n in self.nodes.shift_remove(fid).unwrap() {

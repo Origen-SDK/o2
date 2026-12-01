@@ -47,19 +47,10 @@ pub enum PGM {
     DefSubTest(usize, String, Option<usize>, Option<Limit>, Option<Limit>),
     /// Execute a test (or invocation) from the flow
     Test(usize, FlowID),
-    /// Re-execute an already-declared test (or invocation) in the current flow without
-    /// emitting a duplicate test suite declaration on testers with flow-scoped suite blocks
-    /// (e.g. V93K SMT8). On other testers, executes the test normally.
-    RepeatTest(usize, FlowID),
     /// Execute a test (or invocation) from the flow, where the test is simply a string to be inserted
     /// into the flow
     ///                     Bin            Softbin        Number
     TestStr(String, FlowID, Option<usize>, Option<usize>, Option<usize>),
-    /// Re-execute an already-declared test suite by name in the current flow without
-    /// emitting a duplicate suite declaration on testers with flow-scoped suite blocks
-    /// (e.g. V93K SMT8). On other testers, executes the test string normally.
-    ///                           Bin            Softbin        Number
-    RepeatTestStr(String, FlowID, Option<usize>, Option<usize>, Option<usize>),
     /// Defines a new pattern group, also used to model IG-XL pattern sets
     PatternGroup(usize, String, SupportedTester, Option<PatternGroupType>),
     /// Push a pattern to the given pattern group ID
@@ -261,5 +252,89 @@ impl std::fmt::Display for PGM {
         match &self {
             _ => write!(f, "{}", format!("{:?}", self)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PGM;
+
+    /// Compile-time exhaustive match guard ensuring `PGM` does not add variants that break
+    /// downstream exhaustive matches.
+    #[test]
+    fn pgm_exhaustive_match_compatibility() {
+        fn tag(node: &PGM) -> &'static str {
+            match node {
+                PGM::Nil => "Nil",
+                PGM::TesterEq(_) => "TesterEq",
+                PGM::TesterNeq(_) => "TesterNeq",
+                PGM::Flow(_) => "Flow",
+                PGM::SubFlow(_, _) => "SubFlow",
+                PGM::DefTest(_, _, _, _, _) => "DefTest",
+                PGM::DefTestInv(_, _, _) => "DefTestInv",
+                PGM::AssignTestToInv(_, _) => "AssignTestToInv",
+                PGM::DefTestCollectionItem(_, _, _, _, _) => "DefTestCollectionItem",
+                PGM::SetAttr(_, _, _, _) => "SetAttr",
+                PGM::SetLimit(_, _, _, _) => "SetLimit",
+                PGM::DefSubTest(_, _, _, _, _) => "DefSubTest",
+                PGM::Test(_, _) => "Test",
+                PGM::TestStr(_, _, _, _, _) => "TestStr",
+                PGM::PatternGroup(_, _, _, _) => "PatternGroup",
+                PGM::PushPattern(_, _, _) => "PushPattern",
+                PGM::Render(_) => "Render",
+                PGM::Log(_) => "Log",
+                PGM::Group(_, _, _, _) => "Group",
+                PGM::Condition(_) => "Condition",
+                PGM::Cz(_, _, _) => "Cz",
+                PGM::DefBin(_, _, _, _, _) => "DefBin",
+                PGM::Bin(_, _, _) => "Bin",
+                PGM::OnFailed(_) => "OnFailed",
+                PGM::OnPassed(_) => "OnPassed",
+                PGM::Resources => "Resources",
+                PGM::ResourcesKeepFlows => "ResourcesKeepFlows",
+                PGM::FlowDataOnly => "FlowDataOnly",
+                PGM::Volatile(_) => "Volatile",
+                PGM::SetFlag(_, _, _) => "SetFlag",
+                PGM::SetDefaultFlagState(_, _) => "SetDefaultFlagState",
+                PGM::Continue => "Continue",
+                PGM::Delayed => "Delayed",
+                PGM::Else => "Else",
+                PGM::Whenever => "Whenever",
+                PGM::WheneverAny => "WheneverAny",
+                PGM::WheneverAll => "WheneverAll",
+                PGM::Enable(_) => "Enable",
+                PGM::Disable(_) => "Disable",
+                PGM::ResourcesFilename(_, _) => "ResourcesFilename",
+                PGM::BypassSubFlows => "BypassSubFlows",
+                PGM::FlowDescription(_) => "FlowDescription",
+                PGM::FlowNameOverride(_) => "FlowNameOverride",
+                PGM::Namespace(_) => "Namespace",
+                PGM::Uniqueness(_) => "Uniqueness",
+                PGM::IGXLSetWaitFlags(_, _) => "IGXLSetWaitFlags",
+                PGM::IGXLResource(_) => "IGXLResource",
+                PGM::IGXLResourcesFilename(_, _) => "IGXLResourcesFilename",
+                PGM::FlowData(_) => "FlowData",
+                PGM::Variable(_, _, _) => "Variable",
+                PGM::Unknown(_, _) => "Unknown",
+                PGM::Comment(_) => "Comment",
+                PGM::Wait(_) => "Wait",
+                PGM::SetVariable(_, _) => "SetVariable",
+                PGM::OutputVariable(_) => "OutputVariable",
+                PGM::InputVariable(_) => "InputVariable",
+                PGM::LocalFlag(_) => "LocalFlag",
+                PGM::LocalVariable(_) => "LocalVariable",
+                PGM::Parameter(_, _, _) => "Parameter",
+                PGM::Synchronize => "Synchronize",
+                PGM::Label(_) => "Label",
+                PGM::Goto(_) => "Goto",
+                PGM::OnError(_) => "OnError",
+                PGM::Call(_, _) => "Call",
+                PGM::Loop(_, _, _, _) => "Loop",
+                PGM::Report(_, _) => "Report",
+                PGM::Assertion(_, _) => "Assertion",
+                PGM::Callback(_, _) => "Callback",
+            }
+        }
+        assert_eq!(tag(&PGM::Nil), "Nil");
     }
 }

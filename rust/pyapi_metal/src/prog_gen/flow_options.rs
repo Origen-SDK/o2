@@ -27,7 +27,6 @@ pub fn is_flow_option(key: &str) -> bool {
         "unless_flag" => true,
         "if_expr" => true,
         "unless_expr" => true,
-        "repeat" => true,
         _ => false,
     }
 }
@@ -291,25 +290,6 @@ pub fn get_number(kwargs: Option<&PyDict>) -> Result<Option<usize>> {
     Ok(None)
 }
 
-pub fn get_repeat(kwargs: Option<&PyDict>) -> Result<bool> {
-    if let Some(kwargs) = kwargs {
-        if let Some(repeat) = kwargs.get_item("repeat")? {
-            if repeat.is_none() {
-                return Ok(false);
-            }
-            if let Ok(v) = repeat.extract::<bool>() {
-                return Ok(v);
-            } else {
-                bail!(
-                    "Illegal 'repeat' value, expected a Boolean, got: '{}'",
-                    repeat
-                );
-            }
-        }
-    }
-    Ok(false)
-}
-
 pub fn on_fail(fid: &FlowID, kwargs: Option<&PyDict>) -> Result<()> {
     if let Some(kwargs) = kwargs {
         let cont = kwargs.get_item("continue")?.is_some()
@@ -363,7 +343,7 @@ pub fn on_fail(fid: &FlowID, kwargs: Option<&PyDict>) -> Result<()> {
 pub fn on_pass(fid: &FlowID, kwargs: Option<&PyDict>) -> Result<()> {
     if let Some(kwargs) = kwargs {
         if let Some(on_pass) = kwargs.get_item("on_pass")? {
-            let ref_id = flow_api::start_on_passed(fid.to_owned(), None)?;
+            let ref_id = flow_api::start_on_failed(fid.to_owned(), None)?;
             if let Ok(on_pass) = on_pass.downcast::<PyDict>() {
                 for (k, v) in on_pass {
                     if let Ok(k) = k.extract::<String>() {

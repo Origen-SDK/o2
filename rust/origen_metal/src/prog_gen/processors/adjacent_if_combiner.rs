@@ -378,18 +378,16 @@ impl<'a> Processor<PGM> for ExecutesOneOf<'a> {
             return Ok(Return::None);
         }
         match &node.attrs {
-            PGM::Test(id, _) | PGM::RepeatTest(id, _) | PGM::Cz(id, _, _) => {
-                match self.test_names.get(id) {
-                    Some(name) => {
-                        if self.may_be_a_suite(name) {
-                            self.found = true;
-                        }
+            PGM::Test(id, _) | PGM::Cz(id, _, _) => match self.test_names.get(id) {
+                Some(name) => {
+                    if self.may_be_a_suite(name) {
+                        self.found = true;
                     }
-                    // A test whose name is not known may be any test
-                    None => self.found = true,
                 }
-            }
-            PGM::TestStr(name, _, _, _, _) | PGM::RepeatTestStr(name, _, _, _, _) => {
+                // A test whose name is not known may be any test
+                None => self.found = true,
+            },
+            PGM::TestStr(name, _, _, _, _) => {
                 if self.may_be_a_suite(name) {
                     self.found = true;
                 }
@@ -514,10 +512,7 @@ impl ContainsATest {
 impl Processor<PGM> for ContainsATest {
     fn on_node(&mut self, node: &Node<PGM>) -> crate::Result<Return<PGM>> {
         Ok(match &node.attrs {
-            PGM::Test(_, _)
-            | PGM::RepeatTest(_, _)
-            | PGM::TestStr(_, _, _, _, _)
-            | PGM::RepeatTestStr(_, _, _, _, _) => {
+            PGM::Test(_, _) | PGM::TestStr(_, _, _, _, _) => {
                 self.test_found = true;
                 Return::None
             }

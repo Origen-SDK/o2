@@ -159,10 +159,7 @@ impl<'a> GraphBuilder<'a> {
             };
         }
 
-        if matches!(
-            node.attrs,
-            PGM::Test(_, _) | PGM::RepeatTest(_, _) | PGM::Cz(_, _, _)
-        ) {
+        if matches!(node.attrs, PGM::Test(_, _) | PGM::Cz(_, _, _)) {
             let mut exits = vec![id.clone()];
             for child in &node.children {
                 if let Some(branch_kind) = result_handler_kind(&child.attrs) {
@@ -429,7 +426,7 @@ fn describe_node(attrs: &PGM, model: &Model) -> Option<(&'static str, String, Op
         | PGM::LocalVariable(_) => return None,
         PGM::Flow(name) => ("flow", name.clone(), None),
         PGM::SubFlow(name, _) => ("subflow", format!("Subflow: {}", name), None),
-        PGM::Test(id, flow_id) | PGM::RepeatTest(id, flow_id) => {
+        PGM::Test(id, flow_id) => {
             let name = model
                 .test_invocations
                 .get(id)
@@ -438,7 +435,7 @@ fn describe_node(attrs: &PGM, model: &Model) -> Option<(&'static str, String, Op
                 .unwrap_or_else(|| format!("Test {}", id));
             ("test", format!("{}\n{}", name, flow_id.to_str()), Some(*id))
         }
-        PGM::TestStr(name, flow_id, _, _, _) | PGM::RepeatTestStr(name, flow_id, _, _, _) => {
+        PGM::TestStr(name, flow_id, _, _, _) => {
             ("test", format!("{}\n{}", name, flow_id.to_str()), None)
         }
         PGM::Cz(id, setup, flow_id) => {

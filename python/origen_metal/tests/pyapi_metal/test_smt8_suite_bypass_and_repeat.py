@@ -1,6 +1,7 @@
 """End-to-end tests for native SMT8 suite bypass and repeated-suite execution."""
 
 import json
+import pickle
 from pathlib import Path
 import pytest
 import origen_metal._origen_metal as om
@@ -11,6 +12,8 @@ def reset_program_generator(tmp_path):
     """Reset global program-generation state and load a temporary SMT8 test template."""
     template_dir = tmp_path / "templates" / "v93ksmt8" / "sample_lib"
     template_dir.mkdir(parents=True)
+    smt7_template_dir = tmp_path / "templates" / "v93ksmt7" / "sample_lib"
+    smt7_template_dir.mkdir(parents=True)
     (template_dir / "sample_test.json").write_text(
         json.dumps(
             {
@@ -28,6 +31,29 @@ def reset_program_generator(tmp_path):
             {
                 "class_name": "sample_lib.EmptyTest",
                 "parameter_list": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (template_dir / "repeat_param_test.json").write_text(
+        json.dumps(
+            {
+                "class_name": "sample_lib.RepeatParamTest",
+                "parameter_list": {
+                    "repeat": "Int",
+                    "pinList": "String",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (smt7_template_dir / "sample_test.json").write_text(
+        json.dumps(
+            {
+                "class_name": "sample_lib.SampleTest",
+                "parameter_list": {
+                    "pinList": "String",
+                },
             }
         ),
         encoding="utf-8",
@@ -53,6 +79,20 @@ def _render_smt8(tmp_path, build_fn, out_name="out", create_limits_file=False, o
         om.prog_gen.end_flow(refs)
     out_dir = tmp_path / out_name
     files = om.prog_gen.render_program_for("V93KSMT8", str(out_dir))
+    return {Path(p).name: Path(p).read_text(encoding="utf-8") for p in files}
+
+
+def _render_smt7(tmp_path, build_fn, out_name="out_smt7"):
+    om.prog_gen.reset()
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(7)
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    try:
+        build_fn(interface, v93k)
+    finally:
+        om.prog_gen.end_flow(refs)
+    out_dir = tmp_path / out_name
+    files = om.prog_gen.render_program_for("V93KSMT7", str(out_dir))
     return {Path(p).name: Path(p).read_text(encoding="utf-8") for p in files}
 
 
@@ -127,19 +167,41 @@ def test_default_duplicate_suites_remain_unchanged_without_repeat(tmp_path):
         interface.add_test(ts1, id="t1")
         interface.add_test(ts2, id="t2")
 
-    def build_explicit_false(interface, v93k):
-        ts1 = _new_suite(v93k, "probe")
-        ts2 = _new_suite(v93k, "probe")
-        interface.add_test(ts1, id="t1", repeat=False)
-        interface.add_test(ts2, id="t2", repeat=None)
-
     default_main = _render_smt8(tmp_path, build_default, "default")["MAIN.flow"]
-    explicit_false_main = _render_smt8(tmp_path, build_explicit_false, "explicit_false")["MAIN.flow"]
 
-    assert explicit_false_main == default_main
     assert "suite probe calls sample_lib.SampleTest {" in default_main
     assert "suite probe_1 calls sample_lib.SampleTest {" in default_main
     assert "        probe.execute();\n        probe_1.execute();\n" in default_main
+
+
+def test_template_repeat_param_and_existing_add_test_kwargs_preserved(tmp_path):
+    def build_template_repeat(interface, v93k):
+        tm = v93k.new_test_method("repeat_param_test", "sample_lib", repeat=5, pinList="VDD")
+        ts = v93k.new_test_suite("repeat_param_suite")
+        ts.test_method = tm
+        interface.add_test(ts, id="t_repeat_param", repeat=1)
+        # Unused repeat kwarg on string add_test continues to be accepted
+        interface.add_test("probe_str", id="t_str", repeat=1)
+
+    main = _render_smt8(tmp_path, build_template_repeat, "template_repeat")["MAIN.flow"]
+    assert "            repeat = 5;\n" in main
+    assert "            pinList = \"VDD\";\n" in main
+    assert "        repeat_param_suite.execute();\n" in main
+    assert "        probe_str.execute();\n" in main
+
+
+def test_existing_add_test_on_pass_preserves_legacy_branch(tmp_path):
+    def build(interface, v93k):
+        ts = _new_suite(v93k, "probe")
+        interface.add_test(ts, id="p1", on_pass={"set_flag": "PASSED"})
+
+    main = _render_smt8(tmp_path, build, "legacy_on_pass")["MAIN.flow"]
+    assert (
+        "        probe.execute();\n"
+        "        if (!probe.pass) {\n"
+        "            PASSED = 1;\n"
+        "        }\n"
+    ) in main
 
 
 def test_repeated_suite_deduplication_same_object_new_object_and_name(tmp_path):
@@ -148,12 +210,12 @@ def test_repeated_suite_deduplication_same_object_new_object_and_name(tmp_path):
         ts2 = _new_suite(v93k, "probe")
         ts3 = _new_suite(v93k, "probe")
         interface.add_test(ts1, id="t1")
-        interface.add_test(ts1, id="t2", repeat=True)
-        interface.add_test(ts2, id="t3", repeat=True)
-        interface.add_test("probe", id="t4", repeat=True)
+        interface.repeat_test(ts1, id="t2")
+        interface.repeat_test(ts2, id="t3")
+        interface.repeat_test("probe", id="t4")
         # Non-repeat after repeats gets probe_1 with no skipped index, and repeating ts3 runs probe_1
         interface.add_test(ts3, id="t5")
-        interface.add_test(ts3, id="t6", repeat=True)
+        interface.repeat_test(ts3, id="t6")
 
     main = _render_smt8(tmp_path, build, "dedup")["MAIN.flow"]
     assert main.count("suite probe calls ") == 1
@@ -174,21 +236,21 @@ def test_repeated_suite_preserves_conditions_on_pass_on_fail_and_bins(tmp_path):
         ts1 = _new_suite(v93k, "continuity")
         ts2 = _new_suite(v93k, "continuity")
         interface.add_test(ts1, id="first", continue_on_fail=True, bin=5, softbin=50)
-        interface.add_test(
+        interface.repeat_test(
             ts2,
             id="retry",
-            repeat=True,
             if_failed="first",
             if_enable="RETRY_EN",
             bin=10,
             softbin=100,
             continue_on_fail=True,
-            on_pass={"set_flag": "RETRY_PASSED"},
             on_fail={"set_flag": "RETRY_FAILED"},
         )
+        with interface.if_passed("retry"):
+            interface.set_flag("RETRY_OK", True)
         with interface.if_flag("RETRY_FAILED"):
-            interface.add_test(
-                "continuity", id="third", repeat=True, bin=10, softbin=100
+            interface.repeat_test(
+                "continuity", id="third", bin=10, softbin=100
             )
 
     files = _render_smt8(tmp_path, build, "wrappers", create_limits_file=True)
@@ -212,20 +274,24 @@ def test_repeated_suite_preserves_conditions_on_pass_on_fail_and_bins(tmp_path):
         "            }\n"
         "        } else {\n"
         "        }\n"
+        "        if (RETRY_PASSED == 1) {\n"
+        "            RETRY_OK = 1;\n"
+        "        } else {\n"
+        "        }\n"
         "        if (RETRY_FAILED == 1) {\n"
         "            continuity.execute();\n"
         "        } else {\n"
         "        }\n"
     ) in main
     limits = files["Main.MAIN_Tests.csv"]
-    assert "continuity,continuity,,continuity,0,0,,100" in limits
+    assert "continuity,continuity,,continuity,,,,100" in limits
     assert "continuity_1" not in limits
 
     # Direct if_failed retry without outer if_enable inlines into if (!continuity.pass)
     def build_inline_retry(interface, v93k):
         ts1 = _new_suite(v93k, "continuity")
         interface.add_test(ts1, id="first", continue_on_fail=True)
-        interface.add_test(ts1, id="retry", repeat=True, if_failed="first")
+        interface.repeat_test(ts1, id="retry", if_failed="first")
 
     inline_main = _render_smt8(tmp_path, build_inline_retry, "inline_retry")["MAIN.flow"]
     assert inline_main.count("suite continuity calls ") == 1
@@ -237,20 +303,137 @@ def test_repeated_suite_preserves_conditions_on_pass_on_fail_and_bins(tmp_path):
     ) in inline_main
 
 
+def test_repeated_suite_raw_ast_preserves_existing_test_tags(tmp_path):
+    om.prog_gen.reset()
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(8)
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    try:
+        ts = _new_suite(v93k, "probe")
+        interface.add_test(ts, id="t1")
+        interface.repeat_test(ts, id="t2")
+        interface.repeat_test("probe", id="t3")
+    finally:
+        om.prog_gen.end_flow(refs)
+    raw_ast = pickle.loads(bytes(om.prog_gen.ast()))
+
+    tags = []
+
+    def walk(node):
+        assert set(node.keys()) == {"attrs", "info", "meta", "children"}
+        attrs = node["attrs"]
+        if isinstance(attrs, tuple) and attrs:
+            tags.append(attrs[0])
+        elif isinstance(attrs, str):
+            tags.append(attrs)
+        for child in node.get("children", []):
+            walk(child)
+
+    walk(raw_ast)
+    assert tags.count("Test") == 2
+    assert tags.count("TestStr") == 1
+    assert "RepeatTest" not in tags
+    assert "RepeatTestStr" not in tags
+
+
+def test_repeated_suite_limits_match_for_name_and_object_and_reject_conflicts(tmp_path):
+    def build(interface, v93k):
+        ts = _new_suite(v93k, "probe")
+        ts.pattern = "pat_a"
+        ts.set_lo_limit(2)
+        ts.set_hi_limit(10)
+        interface.add_test(ts, id="t1")
+        interface.repeat_test(ts, id="t_obj", bin=5)
+        interface.repeat_test("probe", id="t_name", bin=5)
+
+    files = _render_smt8(tmp_path, build, "limits_parity", create_limits_file=True)
+    limits_lines = files["Main.MAIN_Tests.csv"].splitlines()
+    assert limits_lines[2] == "probe,probe,,probe,2,10,,"
+    assert limits_lines[3] == "probe,probe,,probe,2,10,,5"
+    assert limits_lines[4] == "probe,probe,,probe,2,10,,5"
+
+    # Conflicting pattern on a separate same-name object is rejected
+    def build_bad_pattern(interface, v93k):
+        ts1 = _new_suite(v93k, "probe")
+        ts1.pattern = "pat_a"
+        ts1.set_lo_limit(2)
+        ts1.set_hi_limit(10)
+        ts2 = _new_suite(v93k, "probe")
+        ts2.pattern = "pat_b"
+        ts2.set_lo_limit(2)
+        ts2.set_hi_limit(10)
+        interface.add_test(ts1, id="t1")
+        interface.repeat_test(ts2, id="t2")
+
+    with pytest.raises(RuntimeError, match="sets pattern = 'pat_b'.*conflicts"):
+        _render_smt8(tmp_path, build_bad_pattern, "bad_pattern", create_limits_file=True)
+
+    # Conflicting limits on a separate same-name object is rejected
+    def build_bad_limits(interface, v93k):
+        ts1 = _new_suite(v93k, "probe")
+        ts1.set_lo_limit(2)
+        ts1.set_hi_limit(10)
+        ts2 = _new_suite(v93k, "probe")
+        ts2.set_lo_limit(3)
+        ts2.set_hi_limit(10)
+        interface.add_test(ts1, id="t1")
+        interface.repeat_test(ts2, id="t2")
+
+    with pytest.raises(RuntimeError, match="low limit that conflicts"):
+        _render_smt8(tmp_path, build_bad_limits, "bad_limits", create_limits_file=True)
+
+    # Conflicting test-method parameter on a separate same-name object is rejected
+    def build_bad_tm_param(interface, v93k):
+        ts1 = _new_suite(v93k, "probe", pin_list="VDD")
+        ts2 = _new_suite(v93k, "probe", pin_list="VSS")
+        interface.add_test(ts1, id="t1")
+        interface.repeat_test(ts2, id="t2")
+
+    with pytest.raises(RuntimeError, match="test method parameters that conflict"):
+        _render_smt8(tmp_path, build_bad_tm_param, "bad_tm_param")
+
+
+def test_smt7_resources_same_name_repeat_preserves_both_suites(tmp_path):
+    def build_normal(interface, v93k):
+        ts1 = _new_suite(v93k, "probe")
+        ts1.pattern = "pat_a"
+        ts2 = _new_suite(v93k, "probe")
+        ts2.pattern = "pat_b"
+        with interface.resources():
+            interface.add_test(ts1, id="r1")
+            interface.add_test(ts2, id="r2")
+
+    def build_repeat(interface, v93k):
+        ts1 = _new_suite(v93k, "probe")
+        ts1.pattern = "pat_a"
+        ts2 = _new_suite(v93k, "probe")
+        ts2.pattern = "pat_b"
+        with interface.resources():
+            interface.add_test(ts1, id="r1")
+            interface.repeat_test(ts2, id="r2")
+
+    normal_files = _render_smt7(tmp_path, build_normal, "smt7_normal")
+    repeat_files = _render_smt7(tmp_path, build_repeat, "smt7_repeat")
+    normal_tf = normal_files["main.tf"]
+    repeat_tf = repeat_files["main.tf"]
+    assert "pat_a" in normal_tf and "pat_b" in normal_tf
+    assert repeat_tf == normal_tf
+
+
 def test_repeated_suite_in_subflow_vs_parent_flow_and_resources(tmp_path):
     # Cross-flow repeat (declared in main, repeated in sub-flow) raises an error
     def build_cross_flow(interface, v93k):
         ts = _new_suite(v93k, "shared")
         interface.add_test(ts, id="in_main")
         with interface.group("sub"):
-            interface.add_test(ts, id="in_sub", repeat=True)
+            interface.repeat_test(ts, id="in_sub")
 
     with pytest.raises(RuntimeError, match="SMT8 flow 'SUB'.*cannot repeat test suite 'shared'"):
         _render_smt8(tmp_path, build_cross_flow, "cross")
 
     # Undeclared repeat by string name raises an error
     def build_undeclared_str(interface, v93k):
-        interface.add_test("never_declared", id="r1", repeat=True)
+        interface.repeat_test("never_declared", id="r1")
 
     with pytest.raises(RuntimeError, match="cannot repeat test suite 'never_declared'"):
         _render_smt8(tmp_path, build_undeclared_str, "undeclared_str")
@@ -261,11 +444,11 @@ def test_repeated_suite_in_subflow_vs_parent_flow_and_resources(tmp_path):
         with interface.resources():
             interface.add_test(ts_main, id="res_decl")
         with interface.loop(2, "idx"):
-            interface.add_test(ts_main, id="loop_exec", repeat=True)
+            interface.repeat_test(ts_main, id="loop_exec")
         with interface.group("sub"):
             ts_sub = _new_suite(v93k, "shared")
             interface.add_test(ts_sub, id="sub_first")
-            interface.add_test(ts_sub, id="sub_second", repeat=True)
+            interface.repeat_test(ts_sub, id="sub_second")
 
     files = _render_smt8(tmp_path, build_scoped, "scoped")
     main = files["MAIN.flow"]
@@ -283,7 +466,7 @@ def test_repeated_suite_bypass_conflict_and_invalid_repeat_arg(tmp_path):
         ts1 = _new_suite(v93k, "probe", bypass=True)
         ts2 = _new_suite(v93k, "probe", bypass=False)
         interface.add_test(ts1, id="t1")
-        interface.add_test(ts2, id="t2", repeat=True)
+        interface.repeat_test(ts2, id="t2")
 
     with pytest.raises(RuntimeError, match="conflicts with the already-declared suite"):
         _render_smt8(tmp_path, build_conflict, "conflict")
@@ -292,10 +475,8 @@ def test_repeated_suite_bypass_conflict_and_invalid_repeat_arg(tmp_path):
     interface = om.interface.PyInterface()
     refs = om.prog_gen.start_new_flow("main", None, None, None)
     try:
-        with pytest.raises(RuntimeError, match="Illegal 'repeat' value, expected a Boolean"):
-            interface.add_test("probe", repeat="yes")
-        with pytest.raises(RuntimeError, match="Illegal 'repeat' value, expected a Boolean"):
-            interface.add_test("probe", repeat=1)
+        with pytest.raises(RuntimeError, match="repeat_test must be given a valid test object, or a String"):
+            interface.repeat_test(123)
     finally:
         om.prog_gen.end_flow(refs)
 
@@ -306,8 +487,8 @@ def test_deterministic_output_across_repeated_renders(tmp_path):
         ts_b = _new_suite(v93k, "suite_b")
         interface.add_test(ts_a, id="a1")
         interface.add_test(ts_b, id="b1")
-        interface.add_test(ts_a, id="a2", repeat=True)
-        interface.add_test(ts_b, id="b2", repeat=True)
+        interface.repeat_test(ts_a, id="a2")
+        interface.repeat_test(ts_b, id="b2")
 
     first = _render_smt8(tmp_path, build, "det_1")["MAIN.flow"]
     second = _render_smt8(tmp_path, build, "det_2")["MAIN.flow"]

@@ -588,7 +588,7 @@ impl Processor<PGM> for FlowGenerator {
                 self.push_body(&format!("print_dl(\"{}\");", msg));
                 Return::None
             }
-            PGM::Test(id, _flow_id) | PGM::RepeatTest(id, _flow_id) => {
+            PGM::Test(id, _flow_id) => {
                 let (test_name, pattern) = {
                     let test = &self.model.test_invocations[id];
                     (
@@ -639,8 +639,7 @@ impl Processor<PGM> for FlowGenerator {
                 }
                 Return::ProcessChildren
             }
-            PGM::TestStr(name, _flow_id, _bin, _softbin, _number)
-            | PGM::RepeatTestStr(name, _flow_id, _bin, _softbin, _number) => {
+            PGM::TestStr(name, _flow_id, _bin, _softbin, _number) => {
                 if node
                     .children
                     .iter()

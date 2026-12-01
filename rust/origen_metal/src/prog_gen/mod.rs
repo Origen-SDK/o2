@@ -223,6 +223,9 @@ pub fn process_flow(
 
     //ast.to_file("unprocesed_ast.txt")?;
     log_debug!("Processing flow for tester {:?}", tester);
+    if tester != SupportedTester::V93KSMT8 {
+        ast = clear_repeat_flags(&ast)?;
+    }
     // Only SMT8 writes each flow to a file of its own, a flow within a block of resources which
     // keeps flows is flattened like the content of other resources blocks on other testers
     ast = processors::clean_resources::run(&ast, tester == SupportedTester::V93KSMT8)?;
@@ -268,6 +271,23 @@ pub fn process_flow(
 
     // Do a final model extract for things which may have been optimized away if done earlier, e.g. flag variables
     Ok(processors::final_model_extract::run(&ast, m)?)
+}
+
+/// Clears repeat metadata for testers without flow-scoped suite reuse so shared passes and
+/// non-SMT8 backends treat repeated calls identically to standard test execution nodes.
+fn clear_repeat_flags(node: &Node<PGM>) -> crate::Result<Node<PGM>> {
+    struct ClearRepeat;
+    impl crate::ast::Processor<PGM> for ClearRepeat {
+        fn on_node(&mut self, node: &Node<PGM>) -> crate::Result<crate::ast::Return<PGM>> {
+            if node.repeat() {
+                let updated = node.process_and_update_children(self)?.with_repeat(false);
+                Ok(crate::ast::Return::Replace(updated))
+            } else {
+                Ok(crate::ast::Return::ProcessChildren)
+            }
+        }
+    }
+    Ok(node.process(&mut ClearRepeat)?.unwrap())
 }
 
 #[cfg(test)]

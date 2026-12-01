@@ -232,10 +232,7 @@ impl Processor<PGM> for Collector {
                 }
                 return Ok(Return::Replace(node.replace_children(children)));
             }
-            PGM::Test(_, _)
-            | PGM::RepeatTest(_, _)
-            | PGM::TestStr(_, _, _, _, _)
-            | PGM::RepeatTestStr(_, _, _, _, _) => {
+            PGM::Test(_, _) | PGM::TestStr(_, _, _, _, _) => {
                 let orig = self.processing_subflow;
                 self.processing_subflow = false;
                 let n = node.process_and_update_children(self)?;

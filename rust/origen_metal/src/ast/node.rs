@@ -17,6 +17,10 @@ pub struct Node<T> {
     /// a renderer may format differently from a single value, see list_form()
     #[serde(skip)]
     list_form: bool,
+    /// True when a test execution node repeats an already-declared test suite rather than
+    /// declaring a new one (e.g. on V93K SMT8), see repeat()
+    #[serde(skip)]
+    repeat: bool,
     pub meta: Option<Meta>,
     pub children: Vec<Box<Node<T>>>,
 }
@@ -63,6 +67,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            repeat: false,
             children: Vec::new(),
             meta: None,
         }
@@ -73,6 +78,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            repeat: false,
             children: Vec::new(),
             meta: meta,
         }
@@ -83,6 +89,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            repeat: false,
             children: children.into_iter().map(|n| Box::new(n)).collect(),
             meta: None,
         }
@@ -106,6 +113,20 @@ impl<T: Attrs> Node<T> {
     /// list_form()
     pub fn with_list_form(mut self, list_form: bool) -> Node<T> {
         self.list_form = list_form;
+        self
+    }
+
+    /// Returns true if the node marks a repeated execution of an already-declared test suite,
+    /// e.g. on V93K SMT8. It is false by default, it is kept by the methods which copy a node,
+    /// e.g. updated(), and not by those which make a new one.
+    pub fn repeat(&self) -> bool {
+        self.repeat
+    }
+
+    /// Returns a copy of the node, marked as repeating an already-declared test suite or not,
+    /// see repeat()
+    pub fn with_repeat(mut self, repeat: bool) -> Node<T> {
+        self.repeat = repeat;
         self
     }
 
@@ -375,6 +396,7 @@ impl<T: Attrs> Node<T> {
             attrs: example_attrs,
             info: info,
             list_form: false,
+            repeat: false,
             meta: None,
             children: nodes,
         }
@@ -578,6 +600,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            repeat: self.repeat,
             meta: self.meta.clone(),
             children: nodes,
         };
@@ -591,6 +614,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            repeat: self.repeat,
             meta: self.meta.clone(),
             children: nodes.into_iter().map(|n| Box::new(n)).collect(),
         };
@@ -604,6 +628,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: self.info,
             list_form: self.list_form,
+            repeat: self.repeat,
             meta: self.meta.clone(),
             children: self.children.clone(),
         };
@@ -633,6 +658,7 @@ impl<T: Attrs> Node<T> {
             },
             info: self.info,
             list_form: self.list_form,
+            repeat: self.repeat,
             children: match children {
                 Some(x) => x,
                 None => self.children.clone(),

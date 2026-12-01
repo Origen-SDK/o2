@@ -132,7 +132,7 @@ pub fn execute_test(id: usize, flow_id: FlowID, meta: Option<Meta>) -> Result<()
 /// emitting a duplicate suite declaration on testers with flow-scoped suite blocks
 /// (e.g. V93K SMT8).
 pub fn repeat_test(id: usize, flow_id: FlowID, meta: Option<Meta>) -> Result<()> {
-    let n = node!(PGM::RepeatTest, id, flow_id; meta);
+    let n = node!(PGM::Test, id, flow_id; meta).with_repeat(true);
     FLOW.push(n)
 }
 
@@ -161,7 +161,7 @@ pub fn repeat_test_str(
     number: Option<usize>,
     meta: Option<Meta>,
 ) -> Result<()> {
-    let n = node!(PGM::RepeatTestStr, name, flow_id, bin, softbin, number; meta);
+    let n = node!(PGM::TestStr, name, flow_id, bin, softbin, number; meta).with_repeat(true);
     FLOW.push(n)
 }
 
