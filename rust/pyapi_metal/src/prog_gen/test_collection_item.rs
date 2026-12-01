@@ -1,5 +1,5 @@
-use super::src_caller_meta;
 use super::to_param_value;
+use super::{extract_attr_mapping, src_caller_meta};
 use origen_metal::prog_gen::{flow_api, ParamValue};
 use origen_metal::Result;
 use pyo3::prelude::*;
@@ -35,6 +35,14 @@ impl TestCollectionItem {
             None => None,
         };
         self.set_attr_value(name, value, allow_missing)?;
+        Ok(())
+    }
+
+    /// Sets multiple attributes from a mapping in a single call, matching `set_attr` semantics.
+    #[pyo3(signature=(attrs, allow_missing=false))]
+    pub fn set_attrs(&self, attrs: &PyAny, allow_missing: bool) -> PyResult<()> {
+        let entries = extract_attr_mapping(attrs)?;
+        flow_api::set_test_attrs(self.id, entries, allow_missing, src_caller_meta())?;
         Ok(())
     }
 

@@ -163,7 +163,7 @@ fn renders_flow_conditions_and_core_worksheets() -> Result<()> {
     let dir = tempdir()?;
     let (_model, mut files, rows, patterns) = render_flow(&ast, dir.path(), model, "prb1")?;
     files.append(&mut ResourceGenerator::new(rows).render(dir.path())?);
-    files.push(write_referenced_list(dir.path(), patterns)?.unwrap());
+    files.push(write_referenced_list(dir.path(), patterns)?.unwrap().0);
     assert_eq!(files.len(), 7);
     assert!(!dir.path().join(".origen_uflex_referenced.part").exists());
     let flow = std::fs::read_to_string(dir.path().join("prb1_flow.txt"))?;

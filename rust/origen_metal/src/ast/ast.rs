@@ -39,7 +39,9 @@ impl<T: Attrs> AST<T> {
     pub fn append(&mut self, nodes: &mut Vec<Node<T>>) {
         match self.nodes.last_mut() {
             Some(n) => {
-                n.add_children(nodes.to_vec());
+                for node in nodes.drain(..) {
+                    n.add_child(node);
+                }
             }
             None => self.nodes.append(nodes),
         }

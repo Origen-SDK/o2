@@ -67,6 +67,7 @@ pub fn define(py: Python, m: &PyModule) -> PyResult<()> {
     subm.add_wrapped(wrap_pyfunction!(end_flow))?;
     subm.add_wrapped(wrap_pyfunction!(reset))?;
     subm.add_wrapped(wrap_pyfunction!(render_program_for))?;
+    subm.add_wrapped(wrap_pyfunction!(render_program_for_with_digests))?;
     subm.add_wrapped(wrap_pyfunction!(start_eq_block))?;
     subm.add_wrapped(wrap_pyfunction!(end_eq_block))?;
     subm.add_wrapped(wrap_pyfunction!(start_neq_block))?;
@@ -166,6 +167,7 @@ fn reset() -> PyResult<()> {
 /// Render a tester program, optionally overriding flow visualization for this call.
 #[pyfunction(signature = (tester, output_dir, flow_visualization = None))]
 fn render_program_for(
+    py: Python<'_>,
     tester: &str,
     output_dir: &str,
     flow_visualization: Option<bool>,
@@ -180,18 +182,44 @@ fn render_program_for(
         }
     };
     let output_dir = Path::new(output_dir).to_path_buf();
-    let previous = origen_metal::PROG_GEN_CONFIG.flow_visualization_enabled();
-    if let Some(enabled) = flow_visualization {
-        origen_metal::PROG_GEN_CONFIG.set_flow_visualization_enabled(enabled);
-    }
-    let result = origen_metal::prog_gen::render_program(t, &output_dir);
-    if flow_visualization.is_some() {
-        origen_metal::PROG_GEN_CONFIG.set_flow_visualization_enabled(previous);
-    }
+    let result = py.allow_threads(|| {
+        origen_metal::prog_gen::render_program_with_options(t, &output_dir, flow_visualization)
+    });
     let (files, model) = result?;
     // Only the files are returned. Freeing a large program's model (every test, test invocation
     // and limit) takes a noticeable time, so it is freed on another thread while the caller
     // carries on with the files.
+    std::thread::spawn(move || drop(model));
+    Ok(files)
+}
+
+/// Render a tester program while releasing the Python GIL, hashing the exact bytes written to
+/// each output file in Rust and returning `(path, sha256_hex)` pairs sorted by path.
+#[pyfunction(signature = (tester, output_dir, flow_visualization = None))]
+fn render_program_for_with_digests(
+    py: Python<'_>,
+    tester: &str,
+    output_dir: &str,
+    flow_visualization: Option<bool>,
+) -> PyResult<Vec<(PathBuf, String)>> {
+    let t = match origen_metal::prog_gen::SupportedTester::from_str(tester) {
+        Ok(t) => t,
+        Err(e) => {
+            return Err(PyErr::from(Error::new(&format!(
+                "Failed to identify a supported tester type from '{}': {}",
+                tester, e
+            ))))
+        }
+    };
+    let output_dir = Path::new(output_dir).to_path_buf();
+    let result = py.allow_threads(|| {
+        origen_metal::prog_gen::render_program_with_digests_and_options(
+            t,
+            &output_dir,
+            flow_visualization,
+        )
+    });
+    let (files, model) = result?;
     std::thread::spawn(move || drop(model));
     Ok(files)
 }
@@ -477,6 +505,51 @@ pub fn to_param_value(value: &PyAny) -> Result<Option<ParamValue>> {
     } else {
         Some(ParamValue::Any(format!("{}", value.str()?)))
     })
+}
+
+pub(crate) fn extract_mapping_entries<'py>(
+    attrs: &'py PyAny,
+) -> PyResult<Vec<(String, &'py PyAny)>> {
+    if let Ok(dict) = attrs.downcast::<PyDict>() {
+        let mut entries = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let name: String = k.extract()?;
+            entries.push((name, v));
+        }
+        return Ok(entries);
+    }
+
+    if attrs.getattr("__getitem__").is_ok() {
+        if let Ok(items_fn) = attrs.getattr("items") {
+            let items = items_fn.call0()?;
+            let mut entries = Vec::new();
+            for entry in items.iter()? {
+                let (k, v): (&PyAny, &PyAny) = entry?.extract()?;
+                let name: String = k.extract()?;
+                entries.push((name, v));
+            }
+            return Ok(entries);
+        }
+    }
+
+    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        "Expected a mapping for attrs, got '{}'",
+        attrs.get_type().name()?
+    )))
+}
+
+pub(crate) fn extract_attr_mapping(attrs: &PyAny) -> PyResult<Vec<(String, Option<ParamValue>)>> {
+    let raw_entries = extract_mapping_entries(attrs)?;
+    let mut converted = Vec::with_capacity(raw_entries.len());
+    for (name, value) in raw_entries {
+        let param = if value.is_none() {
+            None
+        } else {
+            to_param_value(value)?
+        };
+        converted.push((name, param));
+    }
+    Ok(converted)
 }
 
 pub(crate) fn to_limit_param_value(value: &PyAny) -> Result<Option<ParamValue>> {

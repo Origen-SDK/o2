@@ -1,6 +1,7 @@
 use super::resources::PartFileGuard;
 use super::{write_sheet, FlowGenerator};
 use crate::prog_gen::PatternGroupType;
+use crate::utils::file::HashingWriter;
 use crate::Result;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ pub(super) struct Patset {
 pub(super) fn write_referenced_list(
     output_dir: &Path,
     mut patterns: Vec<String>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<(PathBuf, String)>> {
     patterns.sort();
     patterns.dedup();
     if patterns.is_empty() {
@@ -48,15 +49,16 @@ pub(super) fn write_referenced_list(
 
     cleanup.track(path.clone());
     let mut input = std::fs::File::open(&part)?;
-    let mut output = std::fs::File::create(&path)?;
+    let mut output = HashingWriter::new(std::fs::File::create(&path)?);
     std::io::copy(&mut input, &mut output)?;
+    let digest = output.finish()?;
     std::fs::remove_file(part)?;
     cleanup.keep(&path);
-    Ok(Some(path))
+    Ok(Some((path, digest)))
 }
 
 impl FlowGenerator {
-    pub(super) fn write_patsets(&self, path: &Path) -> Result<()> {
+    pub(super) fn write_patsets(&self, path: &Path) -> Result<String> {
         let mut rows = vec![];
         for patset in self.patsets.values() {
             if patset.kind != PatternGroupType::Patset {
@@ -74,16 +76,16 @@ impl FlowGenerator {
         write_sheet(path, &PATSET_HEADER, &rows)
     }
 
-    pub(super) fn write_patgroups(&self, path: &Path) -> Result<bool> {
+    pub(super) fn write_patgroups(&self, path: &Path) -> Result<Option<String>> {
         let groups = self
             .patsets
             .values()
             .filter(|g| g.kind == PatternGroupType::Patgroup)
             .collect::<Vec<_>>();
         if groups.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut file = std::fs::File::create(path)?;
+        let mut file = HashingWriter::new(std::fs::File::create(path)?);
         writeln!(file, "DFF 1.0\tPattern Groups")?;
         writeln!(file, "ULTRAFLEX DOES NOT SUPPORT PATTERN GROUP SHEETS!!")?;
         writeln!(file)?;
@@ -93,19 +95,19 @@ impl FlowGenerator {
                 writeln!(file, "\t{}\t{}\t", group.name, pattern.path)?;
             }
         }
-        Ok(true)
+        Ok(Some(file.finish()?))
     }
 
-    pub(super) fn write_patsubrs(&self, path: &Path) -> Result<bool> {
+    pub(super) fn write_patsubrs(&self, path: &Path) -> Result<Option<String>> {
         let groups = self
             .patsets
             .values()
             .filter(|g| g.kind == PatternGroupType::Patsubr)
             .collect::<Vec<_>>();
         if groups.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut file = std::fs::File::create(path)?;
+        let mut file = HashingWriter::new(std::fs::File::create(path)?);
         writeln!(file, "DTPatternSubroutineSheet,version=2.0:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1\tPattern Subroutine")?;
         writeln!(file)?;
         writeln!(file, "\tPattern Filename\tComment")?;
@@ -114,6 +116,6 @@ impl FlowGenerator {
                 writeln!(file, "\t{}\t", pattern.path)?;
             }
         }
-        Ok(true)
+        Ok(Some(file.finish()?))
     }
 }

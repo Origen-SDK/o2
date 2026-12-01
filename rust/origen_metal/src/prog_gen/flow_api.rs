@@ -62,6 +62,33 @@ pub fn set_test_attr(
     Ok(())
 }
 
+/// Set multiple attributes of a test, test invocation, or collection item in a single AST append.
+pub fn set_test_attrs(
+    id: usize,
+    attrs: Vec<(String, Option<ParamValue>)>,
+    allow_missing: bool,
+    meta: Option<Meta>,
+) -> Result<()> {
+    if attrs.is_empty() {
+        return Ok(());
+    }
+    let mut nodes: Vec<crate::ast::Node<PGM>> = attrs
+        .into_iter()
+        .map(|(name, value)| node!(PGM::SetAttr, id, name, value, allow_missing; meta.clone()))
+        .collect();
+    FLOW.append(&mut nodes)?;
+    Ok(())
+}
+
+/// Push a pre-built batch of AST nodes into the current flow in a single lock acquisition.
+pub fn push_nodes(mut nodes: Vec<crate::ast::Node<PGM>>) -> Result<()> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    FLOW.append(&mut nodes)?;
+    Ok(())
+}
+
 pub fn set_test_limit(
     test_id: Option<usize>,
     inv_id: Option<usize>,

@@ -2130,6 +2130,7 @@ dependencies = [
  "serde",
  "serde-pickle",
  "serde_json",
+ "sha2 0.10.8",
  "shellexpand",
  "strum",
  "strum_macros",

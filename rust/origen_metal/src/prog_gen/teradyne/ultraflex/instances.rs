@@ -1,5 +1,6 @@
 use super::FlowGenerator;
 use crate::prog_gen::{Model, ParamValue};
+use crate::utils::file::HashingWriter;
 use crate::Result;
 use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, HashSet};
@@ -63,8 +64,8 @@ pub(super) fn build_instance_names(model: &Model) -> HashMap<usize, String> {
 }
 
 impl FlowGenerator {
-    pub(super) fn write_instances(&self, path: &Path, flow_name: &str) -> Result<()> {
-        let mut file = std::fs::File::create(path)?;
+    pub(super) fn write_instances(&self, path: &Path, flow_name: &str) -> Result<String> {
+        let mut file = HashingWriter::new(std::fs::File::create(path)?);
         for (index, line) in INSTANCE_PREFIX.iter().enumerate() {
             if index == 3 {
                 let mut columns = vec![
@@ -162,6 +163,6 @@ impl FlowGenerator {
                 writeln!(file, "\t{}", fields.join("\t"))?;
             }
         }
-        Ok(())
+        Ok(file.finish()?)
     }
 }

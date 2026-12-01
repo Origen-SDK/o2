@@ -1,5 +1,9 @@
-use crate::{Context, Result};
+use crate::{Context, Error, Result};
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashSet};
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 cfg_if! {
@@ -236,5 +240,271 @@ impl FilePermissions {
                 }
             }
         }
+    }
+}
+
+/// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    encode_hex_lower(&digest)
+}
+
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Writer wrapper that hashes every byte written to the underlying writer with SHA-256.
+pub(crate) struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> HashingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> std::io::Result<String> {
+        self.inner.flush()?;
+        Ok(encode_hex_lower(&self.hasher.finalize()))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Normalizes a path lexically for duplicate-destination detection.
+pub(crate) fn normalize_dest_path_key(path: &Path) -> String {
+    let normalized: PathBuf = path.components().collect();
+    let key = normalized.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        key.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        key
+    }
+}
+
+/// Creates parent directories for the given paths if they do not already exist.
+/// Directories are deduplicated and processed in sorted order for deterministic error reporting.
+pub(crate) fn create_parent_dirs<'a, I>(paths: I) -> Result<()>
+where
+    I: IntoIterator<Item = &'a Path>,
+{
+    let mut dirs = BTreeSet::new();
+    for path in paths {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in dirs {
+        if !dir.is_dir() {
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                Error::new(&format!(
+                    "Failed to create directory '{}': {}",
+                    dir.display(),
+                    e
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes files in parallel using Rayon, creating parent directories as needed.
+///
+/// Preserves the input order of `items`. When `compute_digests` is true, hashes the exact bytes
+/// written to each file with SHA-256 in the same worker task.
+pub(crate) fn write_files_parallel(
+    items: Vec<(PathBuf, Vec<u8>)>,
+    compute_digests: bool,
+) -> Result<Vec<(PathBuf, Option<String>)>> {
+    if items.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut seen = HashSet::with_capacity(items.len());
+    for (path, _) in &items {
+        if path.as_os_str().is_empty() {
+            bail!("Destination path must not be empty");
+        }
+        let key = normalize_dest_path_key(path);
+        if !seen.insert(key) {
+            bail!("Duplicate destination path '{}'", path.display());
+        }
+    }
+
+    create_parent_dirs(items.iter().map(|(path, _)| path.as_path()))?;
+
+    let outcomes: Vec<Result<(PathBuf, Option<String>)>> = items
+        .into_par_iter()
+        .map(|(path, bytes)| {
+            std::fs::write(&path, &bytes).map_err(|e| {
+                Error::new(&format!("Failed to write file '{}': {}", path.display(), e))
+            })?;
+            let digest = if compute_digests {
+                Some(sha256_hex(&bytes))
+            } else {
+                None
+            };
+            Ok((path, digest))
+        })
+        .collect();
+
+    let mut results = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        results.push(outcome?);
+    }
+    Ok(results)
+}
+
+/// Writes `(dest_path, content)` items in parallel using Rayon, creating parent directories as
+/// needed, and returns `(dest_path, sha256_hex)` pairs in the same order as `items`.
+pub fn write_files_with_digests(items: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<(PathBuf, String)>> {
+    let results = write_files_parallel(items, true)?;
+    Ok(results
+        .into_iter()
+        .map(|(path, digest)| (path, digest.expect("digest computed when requested")))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sha256_hex_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(&[0x00, 0xff, 0x10, 0xab]),
+            "3aa8386c7c29825083f8fdb9d16dbe1720b26a53d6cdcc792f2cb7abbb793428"
+        );
+    }
+
+    #[test]
+    fn hashing_writer_matches_sha256_hex() -> Result<()> {
+        let mut buf = Vec::new();
+        let mut writer = HashingWriter::new(&mut buf);
+        writer.write_all(b"hel")?;
+        writer.write_all(b"lo")?;
+        let digest = writer.finish()?;
+        assert_eq!(buf, b"hello");
+        assert_eq!(digest, sha256_hex(b"hello"));
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_writes_in_parallel_and_preserves_order() -> Result<()> {
+        let dir = tempdir()?;
+        let items: Vec<(PathBuf, Vec<u8>)> = (0..32)
+            .rev()
+            .map(|i| {
+                let path = dir
+                    .path()
+                    .join(format!("group_{}", i % 4))
+                    .join(format!("nested_{}", i % 3))
+                    .join(format!("file_{:02}.txt", i));
+                let content = format!("content for file {}\n", i).into_bytes();
+                (path, content)
+            })
+            .collect();
+
+        let expected_paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let expected_digests: Vec<String> = items.iter().map(|(_, b)| sha256_hex(b)).collect();
+
+        let result = write_files_with_digests(items)?;
+        assert_eq!(result.len(), 32);
+        for (idx, (path, digest)) in result.iter().enumerate() {
+            assert_eq!(path, &expected_paths[idx]);
+            assert_eq!(digest, &expected_digests[idx]);
+            let on_disk = std::fs::read(path)?;
+            assert_eq!(sha256_hex(&on_disk), *digest);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_handles_empty_input() -> Result<()> {
+        assert!(write_files_with_digests(vec![])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_rejects_duplicate_and_empty_paths() -> Result<()> {
+        let dir = tempdir()?;
+        let dup_err = write_files_with_digests(vec![
+            (dir.path().join("a.txt"), b"1".to_vec()),
+            (dir.path().join(".").join("a.txt"), b"2".to_vec()),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            dup_err.contains("Duplicate destination path"),
+            "{}",
+            dup_err
+        );
+
+        let empty_err = write_files_with_digests(vec![(PathBuf::new(), b"1".to_vec())])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            empty_err.contains("Destination path must not be empty"),
+            "{}",
+            empty_err
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_reports_directory_and_write_errors() -> Result<()> {
+        let dir = tempdir()?;
+        let blocking_file = dir.path().join("not_a_dir");
+        std::fs::write(&blocking_file, b"x")?;
+        let err = write_files_with_digests(vec![(blocking_file.join("out.txt"), b"data".to_vec())])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Failed to create directory"), "{}", err);
+
+        let subdir = dir.path().join("existing_dir");
+        std::fs::create_dir(&subdir)?;
+        let err = write_files_with_digests(vec![(subdir, b"data".to_vec())])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Failed to write file"), "{}", err);
+        Ok(())
     }
 }

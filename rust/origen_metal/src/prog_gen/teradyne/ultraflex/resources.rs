@@ -1,4 +1,5 @@
 use crate::prog_gen::IGXLResourceKind;
+use crate::utils::file::HashingWriter;
 use crate::Result;
 use indexmap::{IndexMap, IndexSet};
 use std::io::Write;
@@ -59,7 +60,16 @@ impl Drop for PartFileGuard {
 }
 
 impl ResourceGenerator {
+    #[cfg(test)]
     pub(super) fn render(self, output_dir: &Path) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .render_with_digests(output_dir)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect())
+    }
+
+    pub(super) fn render_with_digests(self, output_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
         let all_resource_rows = self.rows;
         let mut files = vec![];
         let mut resource_sheets = vec![];
@@ -129,14 +139,15 @@ impl ResourceGenerator {
                     std::fs::create_dir_all(parent)?;
                 }
                 parts.track(sheet_path.clone());
-                let mut output = std::fs::File::create(&sheet_path)?;
+                let mut output = HashingWriter::new(std::fs::File::create(&sheet_path)?);
                 for part in parts.created() {
                     let mut input = std::fs::File::open(part)?;
                     std::io::copy(&mut input, &mut output)?;
                     std::fs::remove_file(part)?;
                 }
+                let digest = output.finish()?;
                 parts.keep(&sheet_path);
-                files.push(sheet_path);
+                files.push((sheet_path, digest));
             }
         }
         Ok(files)

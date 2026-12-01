@@ -628,23 +628,43 @@ pub fn render_flow_visualization(
     model: &Model,
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
-    let graph = FlowGraph::from_processed_ast(name, tester, ast, model);
+    let files = build_flow_visualization_files(name, tester, ast, model, output_dir)?;
     let directory = output_dir.join("flow_visualizations");
     fs::create_dir_all(&directory)?;
+    let mut paths = Vec::with_capacity(files.len());
+    for (path, bytes) in files {
+        fs::write(&path, &bytes)?;
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+pub(crate) fn build_flow_visualization_files(
+    name: &str,
+    tester: SupportedTester,
+    ast: &Node<PGM>,
+    model: &Model,
+    output_dir: &Path,
+) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let graph = FlowGraph::from_processed_ast(name, tester, ast, model);
+    let directory = output_dir.join("flow_visualizations");
     let stem = safe_filename(name);
     let json_path = directory.join(format!("{}.flow.json", stem));
     let html_path = directory.join(format!("{}.flow.html", stem));
     let json = serde_json::to_string_pretty(&graph).map_err(|error| {
         crate::Error::new(&format!("Failed to serialize flow graph: {}", error))
     })?;
-    fs::write(&json_path, &json)?;
-    fs::write(
-        &html_path,
-        FLOW_HTML
-            .replace("__FLOW_TITLE__", &escape_html(name))
-            .replace("__FLOW_DATA__", &json.replace("</", "<\\/")),
-    )?;
-    Ok(vec![json_path, html_path])
+    let html = FLOW_HTML
+        .replace("__FLOW_TITLE__", &escape_html(name))
+        .replace("__FLOW_DATA__", &json.replace("</", "<\\/"));
+    Ok(vec![
+        (json_path, json.into_bytes()),
+        (html_path, html.into_bytes()),
+    ])
+}
+
+pub(crate) fn safe_visualization_stem(name: &str) -> String {
+    safe_filename(name)
 }
 
 fn safe_filename(name: &str) -> String {

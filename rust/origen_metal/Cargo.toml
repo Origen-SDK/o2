@@ -70,6 +70,7 @@ tera = "1"
 minijinja = "2.4.0"
 anyhow = "^1"
 md-5 = "0.9"
+sha2 = "0.10"
 strum_macros = "0.20"
 strum = { version = "0.20", features = ["derive"] }
 phf = { version = "0.8.0", features = ["macros"] }

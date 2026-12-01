@@ -1,8 +1,9 @@
-use super::src_caller_meta;
 use super::Test;
+use super::{extract_mapping_entries, src_caller_meta};
 use super::{to_limit_param_value, to_param_value};
 use crate::prog_gen::flow_options;
-use origen_metal::prog_gen::{flow_api, Limit, LimitSelector, ParamValue, SupportedTester};
+use origen_metal::ast::Node;
+use origen_metal::prog_gen::{flow_api, Limit, LimitSelector, ParamValue, SupportedTester, PGM};
 use origen_metal::Result;
 use pyo3::exceptions::PyAttributeError;
 use pyo3::prelude::*;
@@ -73,20 +74,84 @@ impl TestInvocation {
 
     fn __setattr__(&mut self, name: &str, value: &PyAny) -> PyResult<()> {
         // Specials for platform specific attributes
-        if name == "test_method"
-            && (self.tester == SupportedTester::V93KSMT7
-                || self.tester == SupportedTester::V93KSMT8
-                || self.tester == SupportedTester::V93K)
-        {
+        if name == "test_method" && self.is_v93k() {
             let test = value.extract::<Test>()?;
             return self.set_test_obj(test);
         }
-        self.set_attr(name, to_param_value(value)?, false)?;
+        self._set_attr(name, to_param_value(value)?, false)?;
+        Ok(())
+    }
+
+    #[pyo3(signature=(name, value=None, allow_missing=false))]
+    pub fn set_attr(
+        &mut self,
+        name: &str,
+        value: Option<&PyAny>,
+        allow_missing: bool,
+    ) -> PyResult<()> {
+        if name == "test_method" && self.is_v93k() {
+            if let Some(v) = value {
+                if let Ok(test) = v.extract::<Test>() {
+                    return self.set_test_obj(test);
+                }
+            }
+        }
+        let value = match value {
+            Some(x) if !x.is_none() => to_param_value(x)?,
+            _ => None,
+        };
+        flow_api::set_test_attr(self.id, name, value, allow_missing, src_caller_meta())?;
+        Ok(())
+    }
+
+    /// Sets multiple attributes from a mapping in a single call, matching `set_attr` semantics.
+    #[pyo3(signature=(attrs, allow_missing=false))]
+    pub fn set_attrs(&mut self, attrs: &PyAny, allow_missing: bool) -> PyResult<()> {
+        let entries = extract_mapping_entries(attrs)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let meta = src_caller_meta();
+        let mut nodes: Vec<Node<PGM>> = Vec::with_capacity(entries.len());
+        for (name, value) in entries {
+            if name == "test_method" && self.is_v93k() {
+                if let Ok(test) = value.extract::<Test>() {
+                    if !test.tester.is_compatible_with(&self.tester) {
+                        return Err(PyAttributeError::new_err(format!(
+                            "Attempted to associate a test for '{}' with an invocation for '{}'",
+                            test.tester, self.tester
+                        )));
+                    }
+                    nodes.push(Node::new_with_meta(
+                        PGM::AssignTestToInv(self.id, test.id),
+                        meta.clone(),
+                    ));
+                    continue;
+                }
+            }
+            let param = if value.is_none() {
+                None
+            } else {
+                to_param_value(value)?
+            };
+            nodes.push(Node::new_with_meta(
+                PGM::SetAttr(self.id, name, param, allow_missing),
+                meta.clone(),
+            ));
+        }
+        flow_api::push_nodes(nodes)?;
         Ok(())
     }
 }
 
 impl TestInvocation {
+    fn is_v93k(&self) -> bool {
+        matches!(
+            self.tester,
+            SupportedTester::V93KSMT7 | SupportedTester::V93KSMT8 | SupportedTester::V93K
+        )
+    }
+
     pub fn new(
         name: String,
         tester: SupportedTester,
@@ -110,7 +175,7 @@ impl TestInvocation {
                         } else if name == "hi_limit" {
                             t.set_hi_limit(v)?;
                         } else {
-                            t.set_attr(&name, to_param_value(v)?, allow_missing)?;
+                            t._set_attr(&name, to_param_value(v)?, allow_missing)?;
                         }
                     }
                 } else {
@@ -121,7 +186,7 @@ impl TestInvocation {
         Ok(t)
     }
 
-    pub fn set_attr(
+    pub fn _set_attr(
         &self,
         name: &str,
         value: Option<ParamValue>,

@@ -1,15 +1,45 @@
 pub(crate) mod processors;
 
 use crate::prog_gen::supported_testers::SupportedTester;
-use crate::prog_gen::visualization::render_flow_visualization;
+use crate::prog_gen::visualization::build_flow_visualization_files;
 use crate::prog_gen::{process_flow, Model, PatternReferenceType, PatternType, VariableType};
+use crate::utils::file::write_files_parallel;
 use crate::{Result, FLOW, PROG_GEN_CONFIG};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Main entry point to render the current test program, paths to all files generated are returned
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
-    let mut files = vec![];
+    let (files, model) = render_internal(
+        output_dir,
+        PROG_GEN_CONFIG.flow_visualization_enabled(),
+        false,
+    )?;
+    Ok((files.into_iter().map(|(p, _)| p).collect(), model))
+}
+
+/// Renders the current test program and returns `(path, sha256_hex)` pairs sorted by path.
+pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
+    let (files, model) = render_internal(
+        output_dir,
+        PROG_GEN_CONFIG.flow_visualization_enabled(),
+        true,
+    )?;
+    Ok((
+        files
+            .into_iter()
+            .map(|(p, d)| (p, d.expect("digest computed when requested")))
+            .collect(),
+        model,
+    ))
+}
+
+pub(crate) fn render_internal(
+    output_dir: &Path,
+    flow_visualization: bool,
+    compute_digests: bool,
+) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
+    let mut pending_files: Vec<(PathBuf, Vec<u8>)> = vec![];
 
     let testflow_dir = output_dir.join("testflow");
     if !testflow_dir.exists() {
@@ -30,8 +60,8 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
         for (name, flow) in flows {
             log_debug!("Rendering flow '{}' for V93k SMT7", name);
             let (ast, m) = process_flow(flow, model, SupportedTester::V93KSMT7, true)?;
-            if PROG_GEN_CONFIG.flow_visualization_enabled() {
-                files.append(&mut render_flow_visualization(
+            if flow_visualization {
+                pending_files.append(&mut build_flow_visualization_files(
                     name,
                     SupportedTester::V93KSMT7,
                     &ast,
@@ -43,9 +73,10 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
             // Generate the main flow file
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
-            let (m, mut new_files) = processors::flow_generator::run(&ast, &testflow_dir, m)?;
+            let (m, mut new_files) =
+                processors::flow_generator::run_buffered(&ast, &testflow_dir, m)?;
             model = m;
-            files.append(&mut new_files);
+            pending_files.append(&mut new_files);
         }
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -54,8 +85,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
         for (name, pat_ids) in &model.pattern_collections {
             if !pat_ids.is_empty() {
                 let pmfl = vectors_dir.join(&format!("{}.pmfl", name));
-                let mut f = std::fs::File::create(&pmfl)?;
-                files.push(pmfl);
+                let mut f: Vec<u8> = Vec::new();
                 writeln!(&mut f, "hp93000,pattern_master_file,0.1")?;
                 writeln!(&mut f, "")?;
                 writeln!(&mut f, "path:")?;
@@ -68,6 +98,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
                     }
                 }
                 writeln!(&mut f, "")?;
+                pending_files.push((pmfl, f));
             }
         }
 
@@ -77,8 +108,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
         for (name, pat_ids) in &model.pattern_collections {
             if !pat_ids.is_empty() {
                 let aiv = output_dir.join(&format!("{}.aiv", name));
-                let mut f = std::fs::File::create(&aiv)?;
-                files.push(aiv);
+                let mut f: Vec<u8> = Vec::new();
                 writeln!(&mut f, "AI_DIR_FILE")?;
                 writeln!(&mut f, "tmp_dir                         ./tmp")?;
                 writeln!(&mut f, "tmf_dir                         ./")?;
@@ -115,6 +145,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
                         writeln!(&mut f, "{} {}.tmf{}", p.path, dut_name, port)?;
                     }
                 }
+                pending_files.push((aiv, f));
                 //% if $tester.multiport
                 //%   patterns.each do |pattern|
                 //
@@ -133,8 +164,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
         for (name, flow) in &model.flows {
             if !flow.variables.is_empty() {
                 let tf = testflow_setup_dir.join(&format!("{}_vars.tf", name));
-                let mut f = std::fs::File::create(&tf)?;
-                files.push(tf);
+                let mut f: Vec<u8> = Vec::new();
                 let vars = model.variables_from_ids(&flow.variables, true, true);
                 writeln!(&mut f, "hp93000,testflow,0.1")?;
                 writeln!(&mut f, "language_revision = 1;")?;
@@ -213,11 +243,14 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
                     &mut f,
                     "-----------------------------------------------------------------"
                 )?;
+                pending_files.push((tf, f));
             }
         }
 
         Ok(model)
     })?;
 
+    let mut files = write_files_parallel(pending_files, compute_digests)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((files, model))
 }

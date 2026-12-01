@@ -144,4 +144,19 @@ mod tests {
             Ok(())
         })
     }
+
+    #[test]
+    fn exposes_new_batch_and_digest_functions_on_module() -> PyResult<()> {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "_origen_metal")?;
+            _origen_metal(py, module)?;
+            let prog_gen = module.getattr("prog_gen")?;
+            assert!(prog_gen.hasattr("render_program_for")?);
+            assert!(prog_gen.hasattr("render_program_for_with_digests")?);
+            let utils = module.getattr("utils")?;
+            assert!(utils.hasattr("write_files_with_digests")?);
+            Ok(())
+        })
+    }
 }

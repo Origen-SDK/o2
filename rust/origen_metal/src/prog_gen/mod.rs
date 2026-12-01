@@ -121,12 +121,70 @@ pub fn render_program(
     tester: SupportedTester,
     output_dir: &Path,
 ) -> crate::Result<(Vec<PathBuf>, Model)> {
-    match tester {
-        SupportedTester::V93KSMT7 => advantest::smt7::render(output_dir),
-        SupportedTester::V93KSMT8 => advantest::smt8::render(output_dir),
-        SupportedTester::ULTRAFLEX => teradyne::ultraflex::render(output_dir),
-        _ => Ok((vec![], Model::new(tester))),
-    }
+    render_program_with_options(tester, output_dir, None)
+}
+
+/// Renders the current test program for `tester` into `output_dir`, returning `(path, sha256_hex)`
+/// pairs sorted by path alongside the extracted `Model`.
+pub fn render_program_with_digests(
+    tester: SupportedTester,
+    output_dir: &Path,
+) -> crate::Result<(Vec<(PathBuf, String)>, Model)> {
+    render_program_with_digests_and_options(tester, output_dir, None)
+}
+
+/// Renders the current test program with an optional per-call override for flow visualization,
+/// avoiding mutation of global configuration while rendering.
+pub fn render_program_with_options(
+    tester: SupportedTester,
+    output_dir: &Path,
+    flow_visualization: Option<bool>,
+) -> crate::Result<(Vec<PathBuf>, Model)> {
+    let flow_visualization =
+        flow_visualization.unwrap_or_else(|| crate::PROG_GEN_CONFIG.flow_visualization_enabled());
+    let (files, model) = match tester {
+        SupportedTester::V93KSMT7 => {
+            advantest::smt7::render_internal(output_dir, flow_visualization, false)?
+        }
+        SupportedTester::V93KSMT8 => {
+            advantest::smt8::render_internal(output_dir, flow_visualization, false)?
+        }
+        SupportedTester::ULTRAFLEX => {
+            teradyne::ultraflex::render_internal(output_dir, flow_visualization, false)?
+        }
+        _ => (vec![], Model::new(tester)),
+    };
+    Ok((files.into_iter().map(|(p, _)| p).collect(), model))
+}
+
+/// Renders the current test program with an optional per-call override for flow visualization,
+/// hashing the exact written bytes in Rust and returning `(path, sha256_hex)` pairs sorted by path.
+pub fn render_program_with_digests_and_options(
+    tester: SupportedTester,
+    output_dir: &Path,
+    flow_visualization: Option<bool>,
+) -> crate::Result<(Vec<(PathBuf, String)>, Model)> {
+    let flow_visualization =
+        flow_visualization.unwrap_or_else(|| crate::PROG_GEN_CONFIG.flow_visualization_enabled());
+    let (files, model) = match tester {
+        SupportedTester::V93KSMT7 => {
+            advantest::smt7::render_internal(output_dir, flow_visualization, true)?
+        }
+        SupportedTester::V93KSMT8 => {
+            advantest::smt8::render_internal(output_dir, flow_visualization, true)?
+        }
+        SupportedTester::ULTRAFLEX => {
+            teradyne::ultraflex::render_internal(output_dir, flow_visualization, true)?
+        }
+        _ => (vec![], Model::new(tester)),
+    };
+    Ok((
+        files
+            .into_iter()
+            .map(|(p, d)| (p, d.expect("digest computed when requested")))
+            .collect(),
+        model,
+    ))
 }
 
 /// Returns a list of accepted test invocation options for the given tester, for example on V93KSMT7 this

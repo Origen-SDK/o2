@@ -16,6 +16,7 @@ pub struct FlowGenerator {
     bypass_sub_flows: bool,
     output_dir: PathBuf,
     generated_files: Vec<PathBuf>,
+    pending_files: Vec<(PathBuf, Vec<u8>)>,
     flow_header: Vec<String>,
     flow_body: Vec<String>,
     flow_footer: Vec<String>,
@@ -33,7 +34,22 @@ pub struct FlowGenerator {
     options: SMT7Config,
 }
 
+#[cfg(test)]
 pub fn run(ast: &Node<PGM>, output_dir: &Path, model: Model) -> Result<(Model, Vec<PathBuf>)> {
+    let (model, files) = run_buffered(ast, output_dir, model)?;
+    let mut paths = Vec::with_capacity(files.len());
+    for (path, bytes) in files {
+        std::fs::write(&path, &bytes)?;
+        paths.push(path);
+    }
+    Ok((model, paths))
+}
+
+pub(crate) fn run_buffered(
+    ast: &Node<PGM>,
+    output_dir: &Path,
+    model: Model,
+) -> Result<(Model, Vec<(PathBuf, Vec<u8>)>)> {
     let mut p = FlowGenerator {
         name: "".to_string(),
         description: None,
@@ -42,6 +58,7 @@ pub fn run(ast: &Node<PGM>, output_dir: &Path, model: Model) -> Result<(Model, V
         bypass_sub_flows: false,
         output_dir: output_dir.to_owned(),
         generated_files: vec![],
+        pending_files: vec![],
         flow_header: vec![],
         flow_body: vec![],
         flow_footer: vec![],
@@ -72,7 +89,7 @@ pub fn run(ast: &Node<PGM>, output_dir: &Path, model: Model) -> Result<(Model, V
             .insert(t.get("name")?.unwrap().to_string(), t.id);
     }
     ast.process(&mut p)?;
-    Ok((p.model, p.generated_files))
+    Ok((p.model, p.pending_files))
 }
 
 impl FlowGenerator {
@@ -260,8 +277,8 @@ impl Processor<PGM> for FlowGenerator {
 
                     // Now render the file
                     let flow_file = self.output_dir.join(&format!("{}.tf", name));
-                    let mut f = std::fs::File::create(&flow_file)?;
-                    self.generated_files.push(flow_file);
+                    let mut f: Vec<u8> = Vec::new();
+                    self.generated_files.push(flow_file.clone());
 
                     writeln!(&mut f, "hp93000,testflow,0.1")?;
                     writeln!(&mut f, "language_revision = 1;")?;
@@ -515,6 +532,7 @@ impl Processor<PGM> for FlowGenerator {
                         &mut f,
                         "-----------------------------------------------------------------"
                     )?;
+                    self.pending_files.push((flow_file, f));
                 }
                 Return::None
             }

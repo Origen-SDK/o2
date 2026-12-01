@@ -3,85 +3,32 @@ use crate::prog_gen::advantest::smt8::processors::create_flow_data::FlowData;
 use crate::prog_gen::config::SMT8Config;
 use crate::prog_gen::model::TestCollectionItem;
 use crate::prog_gen::{BinType, FlowCondition, GroupType, LoopCount, Model, ParamValue, PGM};
-use crate::Result;
+use crate::utils::file::{create_parent_dirs, sha256_hex};
+use crate::{Error, Result};
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::thread::JoinHandle;
 
-/// Writes the flow files on another thread while the flows are generated, creating their
-/// directories: file system operations, creating a directory in particular, can be slow
-/// compared to generating a file's contents. The queue of files is bounded, so a slow file
-/// system holds up the generation instead of the files accumulating in memory. When dropped
-/// without finish(), e.g. when the generation panics, it still waits for the queued files, so
-/// none is written after the generation has returned.
-struct FileWriter {
-    sender: Option<mpsc::SyncSender<(PathBuf, Vec<u8>)>>,
-    thread: Option<JoinHandle<std::io::Result<()>>>,
+/// Lightweight summary returned by `close_flow_file` so the parent flow can emit
+/// its declaration and call while the full `FlowFile` is queued for parallel rendering.
+struct FlowSummary {
+    name: String,
+    instance: String,
+    flow_data: FlowData,
 }
 
-impl FileWriter {
-    /// The number of files which can be waiting to be written
-    const QUEUE_LENGTH: usize = 64;
-
-    fn new() -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<(PathBuf, Vec<u8>)>(Self::QUEUE_LENGTH);
-        let thread = std::thread::spawn(move || -> std::io::Result<()> {
-            let mut directories: HashSet<PathBuf> = HashSet::new();
-            for (path, contents) in receiver {
-                if let Some(directory) = path.parent() {
-                    if !directories.contains(directory) {
-                        if !directory.exists() {
-                            std::fs::create_dir_all(directory)?;
-                        }
-                        directories.insert(directory.to_owned());
-                    }
-                }
-                std::fs::write(&path, &contents)?;
-            }
-            Ok(())
-        });
-        FileWriter {
-            sender: Some(sender),
-            thread: Some(thread),
-        }
-    }
-
-    /// Write a file, creating its directory if needed. Any error is returned by `finish()`.
-    fn write(&self, path: PathBuf, contents: Vec<u8>) {
-        if let Some(sender) = &self.sender {
-            // The thread only stops receiving after an error, which finish() returns
-            let _ = sender.send((path, contents));
-        }
-    }
-
-    /// Wait for every file to be written, returning the first error
-    fn finish(&mut self) -> Result<()> {
-        self.sender = None;
-        if let Some(thread) = self.thread.take() {
-            match thread.join() {
-                Ok(written) => written?,
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        Ok(())
-    }
+/// Read-only rendering context shared across Rayon worker threads when formatting `.flow` files.
+struct FlowRenderContext<'a> {
+    model: &'a Model,
+    output_dir: &'a Path,
+    options: &'a SMT8Config,
+    o1_formatting: bool,
 }
 
-impl Drop for FileWriter {
-    fn drop(&mut self) {
-        self.sender = None;
-        if let Some(thread) = self.thread.take() {
-            // Only reached without finish(), which returns the outcome
-            let _ = thread.join();
-        }
-    }
-}
-
-/// Does the final writing of the flow AST to a SMT7 flow file
+/// Does the final writing of the flow AST to SMT8 flow and limits files
 struct FlowGenerator {
     #[allow(dead_code)]
     name: String,
@@ -90,14 +37,14 @@ struct FlowGenerator {
     sub_flow_open: bool,
     bypass_sub_flows: bool,
     output_dir: PathBuf,
-    generated_files: Vec<PathBuf>,
     model: Model,
     test_methods: BTreeMap<String, usize>,
     test_suites: BTreeMap<String, usize>,
     test_method_names: HashMap<usize, String>,
     resources_block: bool,
     flow_stack: Vec<FlowFile>,
-    limits_file: Option<BufWriter<std::fs::File>>,
+    completed_flows: Vec<(FlowFile, Option<String>)>,
+    limits_buffer: Option<(PathBuf, Vec<u8>)>,
     namespaces: Vec<String>,
     options: SMT8Config,
     /// Render an else branch which has no content, see Config::set_smt8_empty_else
@@ -106,7 +53,6 @@ struct FlowGenerator {
     o1_formatting: bool,
     /// Keep the case of sub-flow instance names, see Config::set_smt8_keep_sub_flow_instance_case
     keep_sub_flow_instance_case: bool,
-    writer: FileWriter,
 }
 
 /// Contains the data for a .flow file
@@ -188,8 +134,26 @@ impl FlowFile {
     }
 }
 
+#[cfg(test)]
 pub fn run(ast: &Node<PGM>, output_dir: &Path, model: Model) -> Result<(Model, Vec<PathBuf>)> {
-    run_with_options(ast, output_dir, model, &Options::from_config())
+    let (model, files) =
+        run_with_options_internal(ast, output_dir, model, &Options::from_config(), false)?;
+    Ok((model, files.into_iter().map(|(path, _)| path).collect()))
+}
+
+pub(crate) fn run_with_digests(
+    ast: &Node<PGM>,
+    output_dir: &Path,
+    model: Model,
+    compute_digests: bool,
+) -> Result<(Model, Vec<(PathBuf, Option<String>)>)> {
+    run_with_options_internal(
+        ast,
+        output_dir,
+        model,
+        &Options::from_config(),
+        compute_digests,
+    )
 }
 
 /// The rendering options which are taken from the config
@@ -239,12 +203,24 @@ fn run_with_empty_else(
 }
 
 /// As run, with the options given, rather than taken from the config
+#[cfg(test)]
 fn run_with_options(
     ast: &Node<PGM>,
     output_dir: &Path,
     model: Model,
     options: &Options,
 ) -> Result<(Model, Vec<PathBuf>)> {
+    let (model, files) = run_with_options_internal(ast, output_dir, model, options, false)?;
+    Ok((model, files.into_iter().map(|(path, _)| path).collect()))
+}
+
+fn run_with_options_internal(
+    ast: &Node<PGM>,
+    output_dir: &Path,
+    model: Model,
+    options: &Options,
+    compute_digests: bool,
+) -> Result<(Model, Vec<(PathBuf, Option<String>)>)> {
     // For debugging
     //ast.to_file("smt8_flow.txt")?;
 
@@ -262,15 +238,85 @@ fn run_with_options(
         p.test_suites
             .insert(t.get("name")?.unwrap().to_string(), t.id);
     }
-    let generated = ast.process(&mut p);
-    // The files are complete once all of them have been written
-    let written = p.writer.finish();
-    generated?;
-    written?;
-    if let Some(limits_file) = p.limits_file.as_mut() {
-        limits_file.flush()?;
+    ast.process(&mut p)?;
+
+    let FlowGenerator {
+        model,
+        output_dir,
+        completed_flows,
+        limits_buffer,
+        options,
+        o1_formatting,
+        ..
+    } = p;
+
+    let mut all_paths: Vec<&Path> = completed_flows
+        .iter()
+        .map(|(flow_file, _)| flow_file.path.as_path())
+        .collect();
+    if let Some((limits_path, _)) = &limits_buffer {
+        all_paths.push(limits_path.as_path());
     }
-    Ok((p.model, p.generated_files))
+    create_parent_dirs(all_paths)?;
+
+    let ctx = FlowRenderContext {
+        model: &model,
+        output_dir: &output_dir,
+        options: &options,
+        o1_formatting,
+    };
+
+    let (flow_outcomes, limits_outcome) = rayon::join(
+        || -> Vec<Result<(PathBuf, Option<String>)>> {
+            completed_flows
+                .into_par_iter()
+                .map(|(flow_file, namespace)| {
+                    let bytes = ctx.render_flow_file_bytes(&flow_file, namespace.as_deref())?;
+                    std::fs::write(&flow_file.path, &bytes).map_err(|e| {
+                        Error::new(&format!(
+                            "Failed to write file '{}': {}",
+                            flow_file.path.display(),
+                            e
+                        ))
+                    })?;
+                    let digest = if compute_digests {
+                        Some(sha256_hex(&bytes))
+                    } else {
+                        None
+                    };
+                    Ok((flow_file.path, digest))
+                })
+                .collect()
+        },
+        || -> Option<Result<(PathBuf, Option<String>)>> {
+            limits_buffer.map(|(limits_path, limits_bytes)| {
+                std::fs::write(&limits_path, &limits_bytes).map_err(|e| {
+                    Error::new(&format!(
+                        "Failed to write file '{}': {}",
+                        limits_path.display(),
+                        e
+                    ))
+                })?;
+                let digest = if compute_digests {
+                    Some(sha256_hex(&limits_bytes))
+                } else {
+                    None
+                };
+                Ok((limits_path, digest))
+            })
+        },
+    );
+
+    let mut generated_files =
+        Vec::with_capacity(flow_outcomes.len() + usize::from(limits_outcome.is_some()));
+    if let Some(outcome) = limits_outcome {
+        generated_files.push(outcome?);
+    }
+    for outcome in flow_outcomes {
+        generated_files.push(outcome?);
+    }
+    generated_files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((model, generated_files))
 }
 
 impl FlowGenerator {
@@ -282,20 +328,19 @@ impl FlowGenerator {
             sub_flow_open: false,
             bypass_sub_flows: false,
             output_dir: output_dir.to_owned(),
-            generated_files: vec![],
             model: model,
             test_methods: BTreeMap::new(),
             test_suites: BTreeMap::new(),
             test_method_names: HashMap::new(),
             resources_block: false,
             flow_stack: vec![],
-            limits_file: None,
+            completed_flows: vec![],
+            limits_buffer: None,
             namespaces: vec![],
             options: crate::PROG_GEN_CONFIG.smt8_options(),
             empty_else: options.empty_else,
             o1_formatting: options.o1_formatting,
             keep_sub_flow_instance_case: options.keep_sub_flow_instance_case,
-            writer: FileWriter::new(),
         }
     }
 
@@ -448,7 +493,7 @@ impl FlowGenerator {
     /// Renders the content of the given flow-type group or sub-flow node into the flow file which
     /// has just been opened for it, and closes it. A flow kept within a resources block is a flow
     /// definition, its content is rendered as it is outside of resources.
-    fn render_flow_content(&mut self, node: &Node<PGM>) -> Result<FlowFile> {
+    fn render_flow_content(&mut self, node: &Node<PGM>) -> Result<FlowSummary> {
         let orig_resources_block = self.resources_block;
         self.resources_block = false;
         // Bypass applies to the call of this flow, not to the flows that it calls
@@ -464,7 +509,7 @@ impl FlowGenerator {
     /// Declares the given flow, which has just been rendered, in the current flow and executes it
     /// there, passing its inputs in and its outputs back. A flow kept within a resources block is
     /// declared but not executed. Returns true if the flow is executed.
-    fn call_flow(&mut self, flow: &FlowFile) -> bool {
+    fn call_flow(&mut self, flow: &FlowSummary) -> bool {
         let executed = !self.resources_block;
         let o1_formatting = self.o1_formatting;
         let current_flow = self.flow_stack.last_mut().unwrap();
@@ -680,6 +725,101 @@ impl FlowGenerator {
         })
     }
 
+    fn current_flow_path(&self) -> Option<String> {
+        if self.flow_stack.is_empty() || self.flow_stack.len() == 1 {
+            None
+        } else {
+            let mut p = "".to_string();
+            for f in &self.flow_stack[1..self.flow_stack.len()] {
+                if p.is_empty() {
+                    p = f.instance.to_string();
+                } else {
+                    p = format!("{}.{}", p, f.instance);
+                }
+            }
+            Some(p)
+        }
+    }
+
+    fn open_flow_file(&mut self, name: &str, flow_data: FlowData) -> Result<()> {
+        // Create a clean name where each run of spaces is an underscore, keeping any underscores
+        // of the name itself, e.g. a MAIN__RETEST sub-flow. The flow's name is upper case, its
+        // instance name keeps its case when asked.
+        let mut instance = name.split_whitespace().collect::<Vec<_>>().join("_");
+        let mut name = instance.to_uppercase();
+        if !self.keep_sub_flow_instance_case {
+            instance = name.clone();
+        }
+        if let Some(current_flow) = self.flow_stack.last_mut() {
+            if current_flow.existing_flow_counter.contains_key(&name) {
+                let count = current_flow.existing_flow_counter.get(&name).unwrap() + 1;
+                current_flow
+                    .existing_flow_counter
+                    .insert(name.to_owned(), count);
+                name = format!("{}_{}", name, count);
+                instance = format!("{}_{}", instance, count);
+            } else {
+                current_flow
+                    .existing_flow_counter
+                    .insert(name.to_owned(), 0);
+            }
+        }
+        let flow_path = match self.flow_stack.last() {
+            // Directories are created before the parallel write stage
+            Some(f) => f
+                .path
+                .parent()
+                .unwrap()
+                .join(f.name.to_lowercase())
+                .join(format!("{}.flow", name)),
+            None => self.output_dir.join(format!("{}.flow", name)),
+        };
+        self.flow_stack.push(FlowFile {
+            name: name.to_string(),
+            instance,
+            path: flow_path,
+            render_bins: true,
+            flow_data,
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    fn close_flow_file(&mut self, namespace: Option<String>) -> Result<FlowSummary> {
+        let flow_file = self.flow_stack.pop().unwrap();
+        if self.keep_sub_flow_instance_case {
+            flow_file.check_instance_names()?;
+        }
+        let summary = FlowSummary {
+            name: flow_file.name.clone(),
+            instance: flow_file.instance.clone(),
+            flow_data: flow_file.flow_data.clone(),
+        };
+        self.completed_flows.push((flow_file, namespace));
+        Ok(summary)
+    }
+
+    #[cfg(test)]
+    fn render_sorted_contents<W: Write>(
+        &self,
+        f: &mut W,
+        indent: usize,
+        item: Option<&TestCollectionItem>,
+        values: &IndexMap<String, ParamValue>,
+        default_values: &IndexMap<String, ParamValue>,
+        collections: &IndexMap<String, Vec<usize>>,
+    ) -> Result<()> {
+        let ctx = FlowRenderContext {
+            model: &self.model,
+            output_dir: &self.output_dir,
+            options: &self.options,
+            o1_formatting: self.o1_formatting,
+        };
+        ctx.render_sorted_contents(f, indent, item, values, default_values, collections)
+    }
+}
+
+impl<'a> FlowRenderContext<'a> {
     /// Renders the parameters of a test suite, or of the given collection item within it
     fn render_sorted_contents<W: Write>(
         &self,
@@ -737,10 +877,10 @@ impl FlowGenerator {
                 names.sort_by(|a, b| {
                     position(a)
                         .cmp(&position(b))
-                        .then_with(|| Self::alpha_cmp(a, b))
+                        .then_with(|| FlowGenerator::alpha_cmp(a, b))
                 });
             }
-            (false, _) => names.sort_by(|a, b| Self::alpha_cmp(a, b)),
+            (false, _) => names.sort_by(|a, b| FlowGenerator::alpha_cmp(a, b)),
         }
         names.dedup();
 
@@ -753,7 +893,7 @@ impl FlowGenerator {
                 {
                     continue;
                 }
-                Self::write_param_value(f, indent, &name, value)?;
+                FlowGenerator::write_param_value(f, indent, &name, value)?;
                 continue;
             }
 
@@ -763,7 +903,7 @@ impl FlowGenerator {
                     .filter_map(|id| self.model.test_collection_items.get(id))
                     .filter(|item| item.available)
                     .collect::<Vec<_>>();
-                items.sort_by(|a, b| Self::natural_cmp(&a.instance_id, &b.instance_id));
+                items.sort_by(|a, b| FlowGenerator::natural_cmp(&a.instance_id, &b.instance_id));
                 for item in items {
                     let indent_str = "    ".repeat(indent);
                     writeln!(
@@ -786,80 +926,18 @@ impl FlowGenerator {
         Ok(())
     }
 
-    fn current_flow_path(&self) -> Option<String> {
-        if self.flow_stack.is_empty() || self.flow_stack.len() == 1 {
-            None
-        } else {
-            let mut p = "".to_string();
-            for f in &self.flow_stack[1..self.flow_stack.len()] {
-                if p.is_empty() {
-                    p = f.instance.to_string();
-                } else {
-                    p = format!("{}.{}", p, f.instance);
-                }
-            }
-            Some(p)
-        }
-    }
-
-    fn open_flow_file(&mut self, name: &str, flow_data: FlowData) -> Result<()> {
-        // Create a clean name where each run of spaces is an underscore, keeping any underscores
-        // of the name itself, e.g. a MAIN__RETEST sub-flow. The flow's name is upper case, its
-        // instance name keeps its case when asked.
-        let mut instance = name.split_whitespace().collect::<Vec<_>>().join("_");
-        let mut name = instance.to_uppercase();
-        if !self.keep_sub_flow_instance_case {
-            instance = name.clone();
-        }
-        if let Some(current_flow) = self.flow_stack.last_mut() {
-            if current_flow.existing_flow_counter.contains_key(&name) {
-                let count = current_flow.existing_flow_counter.get(&name).unwrap() + 1;
-                current_flow
-                    .existing_flow_counter
-                    .insert(name.to_owned(), count);
-                name = format!("{}_{}", name, count);
-                instance = format!("{}_{}", instance, count);
-            } else {
-                current_flow
-                    .existing_flow_counter
-                    .insert(name.to_owned(), 0);
-            }
-        }
-        let flow_path = match self.flow_stack.last() {
-            // The directory is created when the file is written, see FileWriter
-            Some(f) => f
-                .path
-                .parent()
-                .unwrap()
-                .join(f.name.to_lowercase())
-                .join(format!("{}.flow", name)),
-            None => self.output_dir.join(format!("{}.flow", name)),
-        };
-        self.flow_stack.push(FlowFile {
-            name: name.to_string(),
-            instance,
-            path: flow_path,
-            render_bins: true,
-            flow_data,
-            ..Default::default()
-        });
-        Ok(())
-    }
-
-    fn close_flow_file(&mut self, namespace: Option<String>) -> Result<FlowFile> {
-        let flow_file = self.flow_stack.pop().unwrap();
-        if self.keep_sub_flow_instance_case {
-            flow_file.check_instance_names()?;
-        }
+    fn render_flow_file_bytes(
+        &self,
+        flow_file: &FlowFile,
+        namespace: Option<&str>,
+    ) -> Result<Vec<u8>> {
         let namespace = {
             match namespace {
                 Some(n) => format!("{}.", n),
                 None => "".to_string(),
             }
         };
-        // Written by self.writer once complete
         let mut f: Vec<u8> = Vec::new();
-        self.generated_files.push(flow_file.path.clone());
 
         writeln!(&mut f, "flow {} {{", flow_file.name)?;
         // Remove any vars from input_vars that are also in output_vars
@@ -1000,8 +1078,7 @@ impl FlowGenerator {
         }
         writeln!(&mut f, "    }}")?;
         writeln!(&mut f, "}}")?;
-        self.writer.write(flow_file.path.clone(), f);
-        Ok(flow_file)
+        Ok(f)
     }
 }
 
@@ -1021,23 +1098,18 @@ impl Processor<PGM> for FlowGenerator {
 
                 if self.options.create_limits_file {
                     let limits_dir = self.output_dir.parent().unwrap().join("limits");
-                    if !limits_dir.exists() {
-                        std::fs::create_dir_all(&limits_dir)?;
-                    }
                     let limits_file = limits_dir.join(format!(
                         "Main.{}_Tests.csv",
                         name.replace(" ", "_").to_uppercase()
                     ));
 
-                    let file = std::fs::File::create(&limits_file)?;
-                    let mut f = BufWriter::new(file);
-                    self.generated_files.push(limits_file.clone());
+                    let mut f: Vec<u8> = Vec::new();
                     writeln!(
                         &mut f,
                         "Test Suite,Test,Test Number,Test Text,Low Limit,High Limit,Unit,Soft Bin"
                     )?;
                     writeln!(&mut f, ",,,,default,default")?;
-                    self.limits_file = Some(f);
+                    self.limits_buffer = Some((limits_file, f));
                 }
 
                 self.name = name.to_owned();
@@ -1186,7 +1258,7 @@ impl Processor<PGM> for FlowGenerator {
                         test_name.clone()
                     };
                     writeln!(
-                        self.limits_file.as_mut().unwrap(),
+                        &mut self.limits_buffer.as_mut().unwrap().1,
                         "{},{},{},{},{},{},,{}",
                         test_path,
                         &tname.as_ref().unwrap_or(&test_name),
@@ -1217,7 +1289,7 @@ impl Processor<PGM> for FlowGenerator {
                         None => name.clone(),
                     };
                     writeln!(
-                        self.limits_file.as_mut().unwrap(),
+                        &mut self.limits_buffer.as_mut().unwrap().1,
                         "{},{},{},{},0,0,,{}",
                         test_path,
                         &name,
@@ -1419,106 +1491,82 @@ impl Processor<PGM> for FlowGenerator {
 
 #[cfg(test)]
 mod tests {
-    use super::{run, run_with_empty_else, run_with_options, FileWriter, FlowGenerator, Options};
+    use super::{
+        run, run_with_digests, run_with_empty_else, run_with_options, FlowGenerator, Options,
+    };
     use crate::prog_gen::{
         process_flow, FlowCondition, FlowID, GroupType, LoopCount, Model, ParamValue,
         SupportedTester, PGM,
     };
+    use crate::utils::file::sha256_hex;
     use std::cmp::Ordering;
     use std::fs;
+    use std::path::PathBuf;
     use tempfile::tempdir;
 
     #[test]
-    fn files_are_written_with_their_directories() -> crate::Result<()> {
+    fn parallel_render_creates_nested_directories_and_deterministic_digests() -> crate::Result<()> {
+        let mut children = Vec::new();
+        for i in (0..12).rev() {
+            children.push(flow_group(
+                &format!("grp_{:02}", i),
+                vec![node!(
+                    PGM::TestStr,
+                    format!("t_{:02}", i),
+                    FlowID::from_str(&format!("t_{:02}", i)),
+                    None,
+                    None,
+                    Some(i + 1)
+                )],
+            ));
+        }
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(crate::ast::Node::new_with_children(
+            PGM::Flow("main".to_string()),
+            children,
+        ));
+        let (ast, model) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
         let dir = tempdir()?;
-        let mut writer = FileWriter::new();
-        let first = dir.path().join("a").join("b").join("FIRST.flow");
-        let second = dir.path().join("a").join("SECOND.flow");
-        writer.write(first.clone(), b"first\n".to_vec());
-        writer.write(second.clone(), b"second\n".to_vec());
-        // The last write of a file wins, as when written in order
-        writer.write(second.clone(), b"second again\n".to_vec());
-        writer.finish()?;
-        assert_eq!(fs::read_to_string(&first)?, "first\n");
-        assert_eq!(fs::read_to_string(&second)?, "second again\n");
+        let flows_dir = dir.path().join("flows");
+        fs::create_dir_all(&flows_dir)?;
+        let (_model, files_with_digests) = run_with_digests(&ast, &flows_dir, model, true)?;
+        assert!(files_with_digests.len() >= 13);
+        let paths: Vec<PathBuf> = files_with_digests.iter().map(|(p, _)| p.clone()).collect();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted);
+        for (path, digest) in &files_with_digests {
+            let disk_bytes = fs::read(path)?;
+            assert_eq!(digest.as_deref(), Some(sha256_hex(&disk_bytes).as_str()));
+        }
         Ok(())
     }
 
     #[test]
-    fn file_write_errors_are_returned_when_finished() -> crate::Result<()> {
+    fn parallel_render_reports_directory_creation_errors() -> crate::Result<()> {
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(crate::ast::Node::new_with_children(
+            PGM::Flow("blocked".to_string()),
+            vec![flow_group("child", vec![node!(PGM::Log, "hi".to_string())])],
+        ));
+        let (ast, model) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
         let dir = tempdir()?;
-        let blocking_file = dir.path().join("not_a_directory");
-        fs::write(&blocking_file, "")?;
-        let mut writer = FileWriter::new();
-        writer.write(blocking_file.join("FLOW.flow"), b"flow\n".to_vec());
-        // Writes after an error are not made
-        writer.write(dir.path().join("LATER.flow"), b"later\n".to_vec());
-        assert!(writer.finish().is_err());
-        assert!(!dir.path().join("LATER.flow").exists());
-        // Finishing again is fine
-        writer.finish()?;
-        Ok(())
-    }
-
-    /// Makes a FIFO, a write to it is held up until it is read
-    #[cfg(unix)]
-    fn fifo(path: &std::path::Path) {
-        assert!(std::process::Command::new("mkfifo")
-            .arg(path)
-            .status()
-            .unwrap()
-            .success());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_held_up_file_system_holds_up_the_generation() -> crate::Result<()> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let dir = tempdir()?;
-        let gate = dir.path().join("GATE.flow");
-        fifo(&gate);
-        let queued = AtomicBool::new(false);
-        std::thread::scope(|scope| -> crate::Result<()> {
-            let generation = scope.spawn(|| -> crate::Result<()> {
-                let mut writer = FileWriter::new();
-                writer.write(gate.clone(), b"gate\n".to_vec());
-                for i in 0..FileWriter::QUEUE_LENGTH + 2 {
-                    writer.write(dir.path().join(format!("{}.flow", i)), vec![]);
-                }
-                queued.store(true, Ordering::SeqCst);
-                writer.finish()
-            });
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let queued_while_held_up = queued.load(Ordering::SeqCst);
-            assert_eq!(fs::read_to_string(&gate)?, "gate\n");
-            generation.join().unwrap()?;
-            assert!(!queued_while_held_up);
-            assert!(queued.load(Ordering::SeqCst));
-            Ok(())
-        })
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_files_are_written_before_an_unfinished_writer_is_dropped() -> crate::Result<()> {
-        let dir = tempdir()?;
-        let gate = dir.path().join("GATE.flow");
-        fifo(&gate);
-        let late = dir.path().join("LATE.flow");
-        let reader = {
-            let gate = gate.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                fs::read(&gate).unwrap()
-            })
-        };
-        let writer = FileWriter::new();
-        writer.write(gate.clone(), b"gate\n".to_vec());
-        writer.write(late.clone(), b"late\n".to_vec());
-        // As when the generation panics
-        drop(writer);
-        assert!(late.exists());
-        assert_eq!(reader.join().unwrap(), b"gate\n");
+        let flows_dir = dir.path().join("flows");
+        fs::create_dir_all(&flows_dir)?;
+        // Block the sub-flow directory `flows/blocked` with a regular file
+        fs::write(flows_dir.join("blocked"), "")?;
+        let err = run(&ast, &flows_dir, model).unwrap_err().to_string();
+        assert!(err.contains("Failed to create directory"), "{}", err);
         Ok(())
     }
 

@@ -598,4 +598,133 @@ impl Model {
         self.test_collection_items.insert(item_id, item);
         Ok(())
     }
+
+    /// Merges another single-flow model into `self`, remapping vector-backed indices
+    /// (`sub_tests`, `patterns`, `variables`) so that merged flows remain self-consistent.
+    pub(crate) fn merge(&mut self, other: Model) -> Result<()> {
+        let sub_test_offset = self.sub_tests.len();
+        let pattern_offset = self.patterns.len();
+        let variable_offset = self.variables.len();
+
+        self.sub_tests.extend(other.sub_tests);
+        self.patterns.extend(other.patterns);
+        self.variables.extend(other.variables);
+
+        for (id, mut test) in other.tests {
+            for st_id in &mut test.sub_tests {
+                *st_id += sub_test_offset;
+            }
+            if self.tests.contains_key(&id) {
+                bail!(
+                    "Something has gone wrong, two tests have been generated with the same internal ID '{}'",
+                    id
+                );
+            }
+            self.tests.insert(id, test);
+        }
+
+        for (id, mut inv) in other.test_invocations {
+            for st_id in &mut inv.sub_tests {
+                *st_id += sub_test_offset;
+            }
+            if self.test_invocations.contains_key(&id) {
+                bail!(
+                    "Something has gone wrong, two test invocations have been generated with the same internal ID '{}'",
+                    id
+                );
+            }
+            self.test_invocations.insert(id, inv);
+        }
+
+        for (group, ids) in other.test_instance_groups {
+            self.test_instance_groups
+                .entry(group)
+                .or_default()
+                .extend(ids);
+        }
+
+        for (id, item) in other.test_collection_items {
+            if self.test_collection_items.contains_key(&id) {
+                bail!(
+                    "Something has gone wrong, two collection items have been generated with the same internal ID '{}'",
+                    id
+                );
+            }
+            self.test_collection_items.insert(id, item);
+        }
+
+        for (name, mut flow) in other.flows {
+            for pid in &mut flow.patterns {
+                *pid += pattern_offset;
+            }
+            for vid in &mut flow.variables {
+                *vid += variable_offset;
+            }
+            self.current_flow = name.clone();
+            self.flows.insert(name, flow);
+        }
+
+        for (name, ids) in other.pattern_collections {
+            self.pattern_collections
+                .entry(name)
+                .or_default()
+                .extend(ids.into_iter().map(|id| id + pattern_offset));
+        }
+
+        for (name, ids) in other.variable_collections {
+            self.variable_collections
+                .entry(name)
+                .or_default()
+                .extend(ids.into_iter().map(|id| id + variable_offset));
+        }
+
+        self.custom_data.extend(other.custom_data);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_remaps_pattern_variable_and_sub_test_indices() -> Result<()> {
+        let mut m1 = Model::new(SupportedTester::V93KSMT8);
+        m1.create_flow("f1")?;
+        m1.tests
+            .insert(1, Test::new("t1", 1, SupportedTester::V93KSMT8));
+        m1.add_sub_test(1, "s1".to_string(), Some(10), None, None)?;
+        m1.record_pattern_reference("p1".to_string(), None, None);
+        m1.record_variable_reference("v1".to_string(), VariableType::Flag, VariableOperation::Set);
+
+        let mut m2 = Model::new(SupportedTester::V93KSMT8);
+        m2.create_flow("f2")?;
+        m2.tests
+            .insert(2, Test::new("t2", 2, SupportedTester::V93KSMT8));
+        m2.add_sub_test(2, "s2".to_string(), Some(20), None, None)?;
+        m2.record_pattern_reference("p2".to_string(), None, None);
+        m2.record_variable_reference(
+            "v2".to_string(),
+            VariableType::Enable,
+            VariableOperation::Reference,
+        );
+
+        m1.merge(m2)?;
+        assert_eq!(m1.sub_tests.len(), 2);
+        assert_eq!(m1.tests[&1].sub_tests, vec![0]);
+        assert_eq!(m1.tests[&2].sub_tests, vec![1]);
+        assert_eq!(
+            m1.sub_tests[m1.tests[&2].sub_tests[0]].name.as_deref(),
+            Some("s2")
+        );
+        assert_eq!(m1.flows["f1"].patterns, vec![0]);
+        assert_eq!(m1.flows["f2"].patterns, vec![1]);
+        assert_eq!(m1.patterns[m1.flows["f2"].patterns[0]].path, "p2");
+        assert_eq!(m1.flows["f1"].variables, vec![0]);
+        assert_eq!(m1.flows["f2"].variables, vec![1]);
+        assert_eq!(m1.variables[m1.flows["f2"].variables[0]].name, "v2");
+        assert_eq!(m1.pattern_collections["global"], vec![0, 1]);
+        assert_eq!(m1.variable_collections["global"], vec![0, 1]);
+        Ok(())
+    }
 }
