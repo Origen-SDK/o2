@@ -531,6 +531,14 @@ impl PyInterface {
         let bin = flow_options::get_bin(kwargs)?;
         let softbin = flow_options::get_softbin(kwargs)?;
         let number = flow_options::get_number(kwargs)?;
+        // Validate repeat result payloads before entering condition wrappers or mutating the flow
+        // AST so an invalid dict never leaves an open block behind.
+        let repeat_on_pass_flags = if repeat {
+            let _ = parse_repeat_result_dict(kwargs, "on_fail")?;
+            parse_repeat_result_dict(kwargs, "on_pass")?
+        } else {
+            None
+        };
 
         Ok(flow_options::wrap_in_conditions(kwargs, false, || {
             if let Ok(t) = test_obj.extract::<TestInvocation>() {
@@ -620,7 +628,13 @@ impl PyInterface {
             }
             flow_options::on_fail(&id, kwargs)?;
             if repeat {
-                repeat_on_pass(&id, kwargs)?;
+                if let Some(set_flags) = repeat_on_pass_flags {
+                    let ref_id = flow_api::start_on_passed(id.clone(), None)?;
+                    for flag in set_flags {
+                        flow_api::set_flag(flag, true, src_caller_meta())?;
+                    }
+                    flow_api::end_block(ref_id)?;
+                }
             } else {
                 flow_options::on_pass(&id, kwargs)?;
             }
@@ -630,17 +644,20 @@ impl PyInterface {
     }
 }
 
-fn repeat_on_pass(fid: &FlowID, kwargs: Option<&PyDict>) -> origen_metal::Result<()> {
+fn parse_repeat_result_dict(
+    kwargs: Option<&PyDict>,
+    option_name: &str,
+) -> origen_metal::Result<Option<Vec<String>>> {
     if let Some(kwargs) = kwargs {
-        if let Some(on_pass) = kwargs.get_item("on_pass")? {
-            let ref_id = flow_api::start_on_passed(fid.to_owned(), None)?;
-            if let Ok(on_pass) = on_pass.downcast::<PyDict>() {
-                for (k, v) in on_pass {
+        if let Some(actions) = kwargs.get_item(option_name)? {
+            if let Ok(actions) = actions.downcast::<PyDict>() {
+                let mut set_flags = vec![];
+                for (k, v) in actions {
                     if let Ok(k) = k.extract::<String>() {
                         match k.as_str() {
                             "set_flag" => {
                                 if let Ok(v) = v.extract::<String>() {
-                                    flow_api::set_flag(v, true, src_caller_meta())?;
+                                    set_flags.push(v);
                                 } else {
                                     bail!(
                                         "Illegal value for set_flag, expected a String, got: '{}'",
@@ -649,26 +666,28 @@ fn repeat_on_pass(fid: &FlowID, kwargs: Option<&PyDict>) -> origen_metal::Result
                                 }
                             }
                             _ => {
-                                bail!("Illegal key in 'on_pass' Dict '{}'", k);
+                                bail!("Illegal key in '{}' Dict '{}'", option_name, k);
                             }
                         }
                     } else {
                         bail!(
-                            "Illegal key in 'on_pass' Dict, expected a String, got: '{}'",
+                            "Illegal key in '{}' Dict, expected a String, got: '{}'",
+                            option_name,
                             k
                         );
                     }
                 }
+                return Ok(Some(set_flags));
             } else {
                 bail!(
-                    "Illegal 'on_pass' value, expected a Dict, got: '{}'",
-                    on_pass
+                    "Illegal '{}' value, expected a Dict, got: '{}'",
+                    option_name,
+                    actions
                 );
             }
-            flow_api::end_block(ref_id)?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Returns the count of a loop given as a number, or as the name of a flow variable

@@ -553,3 +553,87 @@ def test_deterministic_output_across_repeated_renders(tmp_path):
     first = _render_smt8(tmp_path, build, "det_1")["MAIN.flow"]
     second = _render_smt8(tmp_path, build, "det_2")["MAIN.flow"]
     assert first == second
+
+
+@pytest.mark.parametrize("use_name", [False, True])
+@pytest.mark.parametrize("guard_kw", ["if_expr", "unless_expr"])
+def test_matching_suite_result_guards_reevaluated_after_repeat(tmp_path, use_name, guard_kw):
+    def build(interface, v93k):
+        probe = _new_suite(v93k, "probe")
+        later = _new_suite(v93k, "later")
+        interface.add_test(probe, id="p1")
+        target = "probe" if use_name else probe
+        repeat_kwargs = {"id": "p2", "continue_on_fail": True, guard_kw: "probe.pass"}
+        later_kwargs = {"id": "l1", guard_kw: "probe.pass"}
+        interface.repeat_test(target, **repeat_kwargs)
+        interface.add_test(later, **later_kwargs)
+
+    label = "name_{}".format(guard_kw) if use_name else "obj_{}".format(guard_kw)
+    flow = _render_smt8(tmp_path, build, "match_guard_{}".format(label))["MAIN.flow"]
+    assert flow.count("suite probe calls ") == 1
+    assert flow.count("suite later calls ") == 1
+    guard_marker = "if (probe.pass) {"
+    assert flow.count(guard_marker) == 2
+    first_guard = flow.index(guard_marker)
+    second_guard = flow.index(guard_marker, first_guard + len(guard_marker))
+    first_body = flow[first_guard:second_guard]
+    second_body = flow[second_guard:]
+    assert "probe.execute();" in first_body
+    assert "later.execute();" not in first_body
+    assert "later.execute();" in second_body
+    if guard_kw == "unless_expr":
+        assert "} else {\n            probe.execute();" in first_body
+        assert "} else {\n            later.execute();" in second_body
+    else:
+        assert "if (probe.pass) {\n            probe.execute();" in first_body
+        assert "if (probe.pass) {\n            later.execute();" in second_body
+
+
+def test_matching_suite_result_guards_still_combine_for_unrelated_suites(tmp_path):
+    def build(interface, v93k):
+        probe = _new_suite(v93k, "probe")
+        other = _new_suite(v93k, "other")
+        later = _new_suite(v93k, "later")
+        interface.add_test(probe, id="p1")
+        interface.add_test(other, id="o1", if_expr="probe.pass")
+        interface.add_test(later, id="l1", if_expr="probe.pass")
+
+    flow = _render_smt8(tmp_path, build, "match_guard_unrelated")["MAIN.flow"]
+    assert flow.count("if (probe.pass) {") == 1
+    guard = flow[flow.index("if (probe.pass) {"):]
+    assert "other.execute();" in guard
+    assert "later.execute();" in guard
+
+
+@pytest.mark.parametrize("use_name", [False, True])
+@pytest.mark.parametrize("bad_kwargs,err_pattern", [
+    ({"on_pass": {"unknown": "VALUE"}}, "Illegal key in 'on_pass' Dict 'unknown'"),
+    ({"on_pass": "NOT_A_DICT"}, "Illegal 'on_pass' value, expected a Dict"),
+    ({"on_pass": {1: "VALUE"}}, "Illegal key in 'on_pass' Dict, expected a String"),
+    ({"on_pass": {"set_flag": 123}}, "Illegal value for set_flag, expected a String"),
+    (
+        {"if_expr": "probe.pass", "on_pass": {"unknown": "VALUE"}},
+        "Illegal key in 'on_pass' Dict 'unknown'",
+    ),
+    ({"on_fail": {"unknown": "VALUE"}}, "Illegal key in 'on_fail' Dict 'unknown'"),
+])
+def test_invalid_repeat_result_payload_leaves_flow_ast_clean(
+    tmp_path, use_name, bad_kwargs, err_pattern
+):
+    def build(interface, v93k):
+        probe = _new_suite(v93k, "probe")
+        later = _new_suite(v93k, "later")
+        interface.add_test(probe, id="p1")
+        target = "probe" if use_name else probe
+        with pytest.raises(RuntimeError, match=err_pattern):
+            interface.repeat_test(target, id="bad_rep", **bad_kwargs)
+        interface.add_test(later, id="l1")
+
+    flow = _render_smt8(tmp_path, build, "invalid_repeat_payload")["MAIN.flow"]
+    assert flow.count("suite probe calls ") == 1
+    assert flow.count("suite later calls ") == 1
+    assert flow.count("probe.execute();") == 1
+    assert flow.count("later.execute();") == 1
+    assert "if (probe.pass)" not in flow
+    assert "if (!probe.pass)" not in flow
+    assert "        probe.execute();\n        later.execute();\n" in flow

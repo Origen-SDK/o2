@@ -231,17 +231,8 @@ pub fn process_flow(
     ast = processors::clean_resources::run(&ast, tester == SupportedTester::V93KSMT8)?;
     ast = processors::nest_on_result_nodes::run(&ast)?;
     ast = processors::relationship::run(&ast)?;
-    ast = processors::condition::run(&ast)?;
-    ast = processors::continue_implementer::run(&ast)?;
-    // A condition given as a list isn't inlined into its test when SMT8 flows are formatted as
-    // Origen 1 writes them, which keeps such conditions
-    ast = processors::flag_optimizer::run_keeping_list_guards(
-        &ast,
-        None,
-        tester == SupportedTester::V93KSMT8 && crate::PROG_GEN_CONFIG.smt8_o1_formatting(),
-    )?;
     // The names of the test invocations, to tell which tests a condition runs
-    let test_names = m
+    let test_names: std::collections::HashMap<usize, String> = m
         .test_invocations
         .iter()
         .filter_map(|(id, t)| match t.get("name") {
@@ -250,10 +241,20 @@ pub fn process_flow(
         })
         .collect();
     // On SMT8 each flow group and sub-flow is a flow of its own, with its own suite names
+    let flows_have_own_scope = tester == SupportedTester::V93KSMT8;
+    ast = processors::condition::run_with_test_names(&ast, &test_names, flows_have_own_scope)?;
+    ast = processors::continue_implementer::run(&ast)?;
+    // A condition given as a list isn't inlined into its test when SMT8 flows are formatted as
+    // Origen 1 writes them, which keeps such conditions
+    ast = processors::flag_optimizer::run_keeping_list_guards(
+        &ast,
+        None,
+        flows_have_own_scope && crate::PROG_GEN_CONFIG.smt8_o1_formatting(),
+    )?;
     ast = processors::adjacent_if_combiner::run_with_test_names(
         &ast,
         test_names,
-        tester == SupportedTester::V93KSMT8,
+        flows_have_own_scope,
     )?;
 
     // Any tester-specific processing

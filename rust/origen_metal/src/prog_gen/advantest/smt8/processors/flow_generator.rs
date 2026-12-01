@@ -4876,9 +4876,11 @@ mod tests {
         flow_ast.start(flow);
         let (ast, model) = process_flow(&flow_ast, model, SupportedTester::V93KSMT8, true)?;
         let output_dir = tempdir()?;
+        let flows_dir = output_dir.path().join("flows");
+        fs::create_dir_all(&flows_dir)?;
         let mut options = o1(o1_formatting);
         options.create_limits_file = Some(create_limits_file);
-        let (_model, files) = run_with_options(&ast, output_dir.path(), model, &options)?;
+        let (_model, files) = run_with_options(&ast, &flows_dir, model, &options)?;
         let mut rendered = std::collections::HashMap::new();
         for path in files {
             let name = path.file_name().unwrap().to_str().unwrap().to_string();
