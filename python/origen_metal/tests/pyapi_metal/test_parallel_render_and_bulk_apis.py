@@ -120,11 +120,15 @@ def test_render_program_for_and_with_digests_are_deterministic_and_identical(tmp
     plain_rel = [Path(p).relative_to(out_plain) for p in plain_files]
     digest_rel = [Path(p).relative_to(out_digests) for p in digest_paths]
     assert plain_rel == expected_plain_rel
-    assert plain_rel != sorted(plain_rel)
-    assert sorted(plain_rel) == digest_rel
+    # Rust sorts PathBuf components case-sensitively on all platforms, whereas
+    # Python's WindowsPath compares components case-insensitively.
+    assert plain_rel != sorted(plain_rel, key=lambda p: p.parts)
+    assert sorted(plain_rel, key=lambda p: p.parts) == digest_rel
     assert len(plain_rel) == 3 * (1 + 6 + 1)  # 3 flows * (top + 6 groups + limits csv)
 
-    for p_plain, (p_dig, digest) in zip(sorted(plain_files), digest_pairs):
+    for p_plain, (p_dig, digest) in zip(
+        sorted(plain_files, key=lambda p: Path(p).parts), digest_pairs
+    ):
         bytes_plain = Path(p_plain).read_bytes()
         bytes_dig = Path(p_dig).read_bytes()
         assert bytes_plain == bytes_dig
