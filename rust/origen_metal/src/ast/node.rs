@@ -17,8 +17,24 @@ pub struct Node<T> {
     /// a renderer may format differently from a single value, see list_form()
     #[serde(skip)]
     list_form: bool,
+    /// Optional non-serialized flow-call kind (external flow call or repeated sub-flow),
+    /// kept by node-copying methods such as updated() and replace_children()
+    #[serde(skip)]
+    flow_call: Option<Box<FlowCallKind>>,
     pub meta: Option<Meta>,
     pub children: Vec<Box<Node<T>>>,
+}
+
+/// Non-serialized flow-call metadata attached to a flow node (e.g. `PGM::SubFlow`),
+/// allowing native external flow calls and repeated sub-flow executions without adding
+/// new variants to public exhaustive AST enums or changing serialized ASTs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FlowCallKind {
+    External {
+        path: String,
+        params: Vec<(String, String)>,
+    },
+    Repeat,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -63,6 +79,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            flow_call: None,
             children: Vec::new(),
             meta: None,
         }
@@ -73,6 +90,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            flow_call: None,
             children: Vec::new(),
             meta: meta,
         }
@@ -83,6 +101,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            flow_call: None,
             children: children.into_iter().map(|n| Box::new(n)).collect(),
             meta: None,
         }
@@ -106,6 +125,55 @@ impl<T: Attrs> Node<T> {
     /// list_form()
     pub fn with_list_form(mut self, list_form: bool) -> Node<T> {
         self.list_form = list_form;
+        self
+    }
+
+    /// Returns true if this node represents a call to an external flow (no child flow file
+    /// is generated for it).
+    pub fn is_external_flow(&self) -> bool {
+        matches!(
+            self.flow_call.as_deref(),
+            Some(FlowCallKind::External { .. })
+        )
+    }
+
+    /// Returns the qualified target path when this node is an external flow call.
+    pub fn external_flow_path(&self) -> Option<&str> {
+        match self.flow_call.as_deref() {
+            Some(FlowCallKind::External { path, .. }) => Some(path.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the ordered `(param_name, value_expr)` assignments when this node is an external
+    /// flow call.
+    pub fn external_flow_params(&self) -> Option<&[(String, String)]> {
+        match self.flow_call.as_deref() {
+            Some(FlowCallKind::External { params, .. }) => Some(params.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns true if this node represents re-executing an already-declared sub-flow instance
+    /// in the same enclosing flow.
+    pub fn is_repeated_flow(&self) -> bool {
+        matches!(self.flow_call.as_deref(), Some(FlowCallKind::Repeat))
+    }
+
+    /// Marks a node as an external flow call with its qualified target path and call-site
+    /// parameter assignments.
+    pub(crate) fn with_external_flow(
+        mut self,
+        path: String,
+        params: Vec<(String, String)>,
+    ) -> Node<T> {
+        self.flow_call = Some(Box::new(FlowCallKind::External { path, params }));
+        self
+    }
+
+    /// Marks a node as a repeated execution of an already-declared sub-flow.
+    pub(crate) fn with_repeated_flow(mut self) -> Node<T> {
+        self.flow_call = Some(Box::new(FlowCallKind::Repeat));
         self
     }
 
@@ -375,6 +443,7 @@ impl<T: Attrs> Node<T> {
             attrs: example_attrs,
             info: info,
             list_form: false,
+            flow_call: None,
             meta: None,
             children: nodes,
         }
@@ -578,6 +647,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            flow_call: self.flow_call.clone(),
             meta: self.meta.clone(),
             children: nodes,
         };
@@ -591,6 +661,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            flow_call: self.flow_call.clone(),
             meta: self.meta.clone(),
             children: nodes.into_iter().map(|n| Box::new(n)).collect(),
         };
@@ -604,6 +675,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: self.info,
             list_form: self.list_form,
+            flow_call: self.flow_call.clone(),
             meta: self.meta.clone(),
             children: self.children.clone(),
         };
@@ -633,6 +705,7 @@ impl<T: Attrs> Node<T> {
             },
             info: self.info,
             list_form: self.list_form,
+            flow_call: self.flow_call.clone(),
             children: match children {
                 Some(x) => x,
                 None => self.children.clone(),

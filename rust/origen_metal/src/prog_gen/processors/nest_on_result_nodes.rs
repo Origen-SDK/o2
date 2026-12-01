@@ -77,7 +77,7 @@ impl Processor<PGM> for NestOnResultNodes {
                     Ok(Return::ProcessChildren)
                 }
             }
-            PGM::Group(_, _, _, fid) => {
+            PGM::Group(_, _, _, fid) | PGM::SubFlow(_, fid) => {
                 if let Some(fid) = fid {
                     if self.pass == 1 && self.nodes.contains_key(fid) {
                         let mut nodes = vec![];

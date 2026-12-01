@@ -68,7 +68,7 @@ impl Processor<PGM> for MissingIDs {
                 self.ids.insert(id.to_owned(), node.without_children());
                 Return::ProcessChildren
             }
-            PGM::Group(_, _, _, id) => {
+            PGM::Group(_, _, _, id) | PGM::SubFlow(_, id) => {
                 if let Some(id) = id {
                     self.ids.insert(id.to_owned(), node.without_children());
                 }

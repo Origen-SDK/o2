@@ -48,7 +48,7 @@ impl Processor<PGM> for DuplicateIDs {
                 self.validate_id(id, node)?;
                 Return::ProcessChildren
             }
-            PGM::Group(_, _, _, id) => {
+            PGM::Group(_, _, _, id) | PGM::SubFlow(_, id) => {
                 if let Some(id) = id {
                     self.validate_id(id, node)?;
                 }

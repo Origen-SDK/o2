@@ -156,6 +156,13 @@ fn process_test_results(
                         PGM::Test(_, _) | PGM::TestStr(_, _, _, _, _) => {
                             return Ok(Return::Inline(vec![node, set_flag]));
                         }
+                        // External flow calls and repeated sub-flows have no child flow file of
+                        // their own, so set the ran flag right after execution in the calling flow
+                        PGM::SubFlow(_, _)
+                            if node.is_external_flow() || node.is_repeated_flow() =>
+                        {
+                            return Ok(Return::Inline(vec![node, set_flag]));
+                        }
                         // For a group, set a flag immediately upon entry to the group to signal that
                         // it ran to later tests, this is better than doing it immediately after the group
                         // in case it was bypassed

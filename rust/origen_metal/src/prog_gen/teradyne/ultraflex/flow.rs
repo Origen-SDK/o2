@@ -694,7 +694,21 @@ impl Processor<PGM> for FlowGenerator {
                     Return::None
                 }
             }
-            PGM::SubFlow(_, _) => Return::ProcessChildren,
+            PGM::SubFlow(name, _) => {
+                if node.is_external_flow() {
+                    bail!(
+                        "External flow call '{}' is only supported for V93KSMT8 flows",
+                        name
+                    );
+                }
+                if node.is_repeated_flow() {
+                    bail!(
+                        "Repeated sub-flow '{}' is only supported for V93KSMT8 flows",
+                        name
+                    );
+                }
+                Return::ProcessChildren
+            }
             PGM::OnFailed(_) | PGM::OnPassed(_) => Return::ProcessChildren,
             PGM::Continue | PGM::Delayed => Return::None,
             PGM::Unknown(kind, _) | PGM::Variable(_, kind, _) | PGM::Parameter(_, kind, _) => {

@@ -125,19 +125,48 @@ struct FlowFile {
     test_ids: Vec<(String, usize)>,
     existing_test_counter: HashMap<String, usize>,
     existing_flow_counter: HashMap<String, usize>,
-    /// The sub-flows which this flow calls, (instance name, flow name)
-    sub_flows: Vec<(String, String)>,
+    /// The sub-flows which this flow calls, (instance name, local or external target)
+    sub_flows: Vec<(String, SubFlowTarget)>,
+    /// External flows already declared in this flow: instance name -> (qualified path, bypassed)
+    declared_external_flows: HashMap<String, (String, bool)>,
+    /// Declared sub-flows (and external flows) available for re-execution in this flow
+    declared_sub_flows: Vec<DeclaredSubFlow>,
+    /// Exact instance name -> index in `declared_sub_flows`
+    declared_sub_flows_by_instance: HashMap<String, usize>,
+    /// Normalized uppercase flow name -> index in `declared_sub_flows`
+    declared_sub_flows_by_name: HashMap<String, usize>,
     /// Sub-flows which are called with bypass enabled
     bypassed_sub_flows: HashSet<String>,
     flow_data: FlowData,
 }
 
+enum SubFlowTarget {
+    /// A generated child sub-flow in the current flow's subdirectory (uppercase flow name)
+    Local(String),
+    /// An external SMT8 flow referenced by its exact qualified package path
+    External(String),
+}
+
+#[derive(Clone)]
+struct DeclaredSubFlow {
+    instance: String,
+    flow_data: FlowData,
+    /// Auto-generated OnPassed/OnFailed SetFlag branches from the original declaration
+    auto_result_branches: Vec<Box<Node<PGM>>>,
+    /// Ordered, deduplicated auto-generated result flags to reset before repeating
+    auto_result_flags: Vec<String>,
+}
+
 impl FlowFile {
     /// Returns an error if a sub-flow instance has the same name as a test suite of this flow,
     /// both are declared and executed by their names. Sub-flow instances are upper case unless
-    /// their case is kept, which can make one the same as a suite.
-    fn check_instance_names(&self) -> Result<()> {
-        for (instance, _) in &self.sub_flows {
+    /// their case is kept (or the flow is external, whose instance name keeps its case), which
+    /// can make one the same as a suite.
+    fn check_instance_names(&self, keep_sub_flow_instance_case: bool) -> Result<()> {
+        for (instance, target) in &self.sub_flows {
+            if !keep_sub_flow_instance_case && matches!(target, SubFlowTarget::Local(_)) {
+                continue;
+            }
             if self
                 .test_ids
                 .iter()
@@ -153,6 +182,16 @@ impl FlowFile {
             }
         }
         Ok(())
+    }
+
+    fn record_declared_sub_flow(&mut self, normalized_name: String, declared: DeclaredSubFlow) {
+        let idx = self.declared_sub_flows.len();
+        let instance = declared.instance.clone();
+        self.declared_sub_flows.push(declared);
+        self.declared_sub_flows_by_instance.insert(instance, idx);
+        self.declared_sub_flows_by_name
+            .entry(normalized_name)
+            .or_insert(idx);
     }
 
     /// Adds a line to the execute section of the flow file, automatically
@@ -461,16 +500,13 @@ impl FlowGenerator {
         self.close_flow_file(self.namespaces.last().cloned())
     }
 
-    /// Declares the given flow, which has just been rendered, in the current flow and executes it
-    /// there, passing its inputs in and its outputs back. A flow kept within a resources block is
-    /// declared but not executed. Returns true if the flow is executed.
-    fn call_flow(&mut self, flow: &FlowFile) -> bool {
-        let executed = !self.resources_block;
+    /// Emits input variable assignments, `<instance>.execute();`, and output variable readbacks
+    /// for executing a sub-flow instance in the current flow.
+    fn emit_sub_flow_execution(&mut self, instance: &str, flow_data: &FlowData) {
         let o1_formatting = self.o1_formatting;
         let current_flow = self.flow_stack.last_mut().unwrap();
-        let inputs = flow.flow_data.sorted_input_vars();
-        let outputs: Vec<String> = flow
-            .flow_data
+        let inputs = flow_data.sorted_input_vars();
+        let outputs: Vec<String> = flow_data
             .sorted_output_flags()
             .into_iter()
             .filter(|v| {
@@ -481,7 +517,7 @@ impl FlowGenerator {
             .collect();
         // Origen 1 groups the assignments of each kind in a block headed by a comment
         let open_block = |current_flow: &mut FlowFile, kind: &str| {
-            current_flow.execute_line(format!("// {} sub-flow {} variables", flow.instance, kind));
+            current_flow.execute_line(format!("// {} sub-flow {} variables", instance, kind));
             current_flow.execute_line("{".to_string());
             current_flow.indent += 1;
         };
@@ -489,40 +525,269 @@ impl FlowGenerator {
             current_flow.indent -= 1;
             current_flow.execute_line("}".to_string());
         };
-        if executed {
-            let grouped = o1_formatting && !inputs.is_empty();
-            if grouped {
-                open_block(current_flow, "input");
-            }
-            for v in &inputs {
-                current_flow.execute_line(format!("{}.{} = {};", flow.instance, v, v));
-            }
-            if grouped {
-                close_block(current_flow);
-            }
-            current_flow.execute_line(format!("{}.execute();", flow.instance));
+        let grouped = o1_formatting && !inputs.is_empty();
+        if grouped {
+            open_block(current_flow, "input");
         }
-        current_flow
-            .sub_flows
-            .push((flow.instance.clone(), flow.name.clone()));
-        if self.bypass_sub_flows {
-            current_flow
-                .bypassed_sub_flows
-                .insert(flow.instance.clone());
+        for v in &inputs {
+            current_flow.execute_line(format!("{}.{} = {};", instance, v, v));
+        }
+        if grouped {
+            close_block(current_flow);
+        }
+        current_flow.execute_line(format!("{}.execute();", instance));
+        let grouped = o1_formatting && !outputs.is_empty();
+        if grouped {
+            open_block(current_flow, "output");
+        }
+        for v in &outputs {
+            current_flow.execute_line(format!("{} = {}.{};", v, instance, v));
+        }
+        if grouped {
+            close_block(current_flow);
+        }
+    }
+
+    /// Declares the given flow, which has just been rendered, in the current flow and executes it
+    /// there, passing its inputs in and its outputs back. A flow kept within a resources block is
+    /// declared but not executed. Returns true if the flow is executed.
+    fn call_flow(&mut self, flow: &FlowFile, node_children: &[Box<Node<PGM>>]) -> bool {
+        let executed = !self.resources_block;
+        let (auto_result_branches, auto_result_flags) =
+            Self::extract_auto_result_branches(node_children);
+        {
+            let current_flow = self.flow_stack.last_mut().unwrap();
+            current_flow.sub_flows.push((
+                flow.instance.clone(),
+                SubFlowTarget::Local(flow.name.clone()),
+            ));
+            if self.bypass_sub_flows {
+                current_flow
+                    .bypassed_sub_flows
+                    .insert(flow.instance.clone());
+            }
+            current_flow.record_declared_sub_flow(
+                flow.name.clone(),
+                DeclaredSubFlow {
+                    instance: flow.instance.clone(),
+                    flow_data: flow.flow_data.clone(),
+                    auto_result_branches,
+                    auto_result_flags,
+                },
+            );
         }
         if executed {
-            let grouped = o1_formatting && !outputs.is_empty();
-            if grouped {
-                open_block(current_flow, "output");
-            }
-            for v in &outputs {
-                current_flow.execute_line(format!("{} = {}.{};", v, flow.instance, v));
-            }
-            if grouped {
-                close_block(current_flow);
-            }
+            self.emit_sub_flow_execution(&flow.instance, &flow.flow_data);
         }
         executed
+    }
+
+    /// Extracts auto-generated `SetFlag(..., true, true)` result branches (`OnPassed` first, then
+    /// `OnFailed`) and their ordered, deduplicated upper-case flag names from a flow node's
+    /// children.
+    fn extract_auto_result_branches(
+        children: &[Box<Node<PGM>>],
+    ) -> (Vec<Box<Node<PGM>>>, Vec<String>) {
+        let mut passed_branches: Vec<Box<Node<PGM>>> = vec![];
+        let mut failed_branches: Vec<Box<Node<PGM>>> = vec![];
+        let mut passed_flags: Vec<String> = vec![];
+        let mut failed_flags: Vec<String> = vec![];
+        for child in children {
+            let (target_branches, target_flags) = match &child.attrs {
+                PGM::OnPassed(_) => (&mut passed_branches, &mut passed_flags),
+                PGM::OnFailed(_) => (&mut failed_branches, &mut failed_flags),
+                _ => continue,
+            };
+            let mut auto_children: Vec<Box<Node<PGM>>> = vec![];
+            for item in &child.children {
+                if let PGM::SetFlag(flag, true, true) = &item.attrs {
+                    let upper = flag.to_uppercase();
+                    if !target_flags.contains(&upper) {
+                        target_flags.push(upper);
+                    }
+                    auto_children.push(item.clone());
+                }
+            }
+            if !auto_children.is_empty() {
+                target_branches.push(Box::new(child.replace_children(auto_children)));
+            }
+        }
+        passed_branches.extend(failed_branches);
+        for f in failed_flags {
+            if !passed_flags.contains(&f) {
+                passed_flags.push(f);
+            }
+        }
+        (passed_branches, passed_flags)
+    }
+
+    fn has_result_branches(children: &[Box<Node<PGM>>]) -> bool {
+        children
+            .iter()
+            .any(|c| matches!(c.attrs, PGM::OnPassed(_) | PGM::OnFailed(_)))
+    }
+
+    fn validate_call_only_children(children: &[Box<Node<PGM>>], label: &str) -> Result<()> {
+        for child in children {
+            if !matches!(child.attrs, PGM::OnPassed(_) | PGM::OnFailed(_)) {
+                bail!(
+                    "{} cannot contain tests, sub-flows, or other flow statements",
+                    label
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn render_external_flow_call(&mut self, instance_name: &str, node: &Node<PGM>) -> Result<()> {
+        Self::validate_call_only_children(
+            &node.children,
+            &format!("External flow call '{}'", instance_name),
+        )?;
+        let external_path = node
+            .external_flow_path()
+            .ok_or_else(|| crate::Error::new("Missing external flow path metadata"))?
+            .to_owned();
+        let params = node.external_flow_params().unwrap_or(&[]).to_vec();
+        let bypassed = self.bypass_sub_flows;
+        let (auto_result_branches, auto_result_flags) =
+            Self::extract_auto_result_branches(&node.children);
+        {
+            let current_flow = self.flow_stack.last_mut().unwrap();
+            if current_flow.sub_flows.iter().any(|(inst, target)| {
+                inst == instance_name && matches!(target, SubFlowTarget::Local(_))
+            }) {
+                bail!(
+                    "In SMT8 flow '{}', the external flow '{}' has the same instance name as a \
+                     sub-flow (or flow group); rename one of them",
+                    current_flow.name,
+                    instance_name
+                );
+            }
+            if let Some((existing_path, existing_bypassed)) =
+                current_flow.declared_external_flows.get(instance_name)
+            {
+                if existing_path != &external_path {
+                    bail!(
+                        "In SMT8 flow '{}', the external flows '{}' and '{}' are both called \
+                         '{}'; give one a different instance name",
+                        current_flow.name,
+                        existing_path,
+                        external_path,
+                        instance_name
+                    );
+                }
+                if *existing_bypassed != bypassed {
+                    bail!(
+                        "In SMT8 flow '{}', the external flow '{}' is called both with and \
+                         without bypass; use consistent bypass settings or distinct instance names",
+                        current_flow.name,
+                        instance_name
+                    );
+                }
+            } else {
+                current_flow
+                    .declared_external_flows
+                    .insert(instance_name.to_owned(), (external_path.clone(), bypassed));
+                current_flow.sub_flows.push((
+                    instance_name.to_owned(),
+                    SubFlowTarget::External(external_path),
+                ));
+                if bypassed {
+                    current_flow
+                        .bypassed_sub_flows
+                        .insert(instance_name.to_owned());
+                }
+                let normalized = instance_name
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join("_")
+                    .to_uppercase();
+                current_flow.record_declared_sub_flow(
+                    normalized,
+                    DeclaredSubFlow {
+                        instance: instance_name.to_owned(),
+                        flow_data: FlowData::default(),
+                        auto_result_branches,
+                        auto_result_flags,
+                    },
+                );
+            }
+        }
+        if !self.resources_block {
+            {
+                let current_flow = self.flow_stack.last_mut().unwrap();
+                for (key, value) in &params {
+                    current_flow.execute_line(format!("{}.{} = {};", instance_name, key, value));
+                }
+                current_flow.execute_line(format!("{}.execute();", instance_name));
+            }
+            self.render_result_branches(&node.children, instance_name, false)?;
+        }
+        Ok(())
+    }
+
+    fn render_repeated_sub_flow(&mut self, target_name: &str, node: &Node<PGM>) -> Result<()> {
+        Self::validate_call_only_children(
+            &node.children,
+            &format!("A repeated sub-flow '{}'", target_name),
+        )?;
+        if self.resources_block {
+            return Ok(());
+        }
+        let normalized = target_name
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_")
+            .to_uppercase();
+        let declared = {
+            let current_flow = self.flow_stack.last().unwrap();
+            let is_exact_external = current_flow
+                .declared_external_flows
+                .contains_key(target_name);
+            if !is_exact_external {
+                if let Some(&count) = current_flow.existing_flow_counter.get(&normalized) {
+                    if count > 0 {
+                        bail!(
+                            "In SMT8 flow '{}', cannot repeat sub-flow '{}' because {} sub-flows \
+                             with that name have been declared; give them distinct names or repeat \
+                             the numbered instance name",
+                            current_flow.name,
+                            target_name,
+                            count + 1
+                        );
+                    }
+                }
+            }
+            let idx = current_flow
+                .declared_sub_flows_by_instance
+                .get(target_name)
+                .or_else(|| current_flow.declared_sub_flows_by_name.get(&normalized))
+                .copied();
+            match idx {
+                Some(idx) => current_flow.declared_sub_flows[idx].clone(),
+                None => bail!(
+                    "In SMT8 flow '{}', cannot repeat sub-flow '{}' because no sub-flow or flow \
+                     group with that name has been declared in this flow",
+                    current_flow.name,
+                    target_name
+                ),
+            }
+        };
+        let has_own_results = Self::has_result_branches(&node.children);
+        if !has_own_results && !declared.auto_result_flags.is_empty() {
+            let current_flow = self.flow_stack.last_mut().unwrap();
+            for flag in &declared.auto_result_flags {
+                current_flow.execute_line(format!("{} = -1;", flag));
+            }
+        }
+        self.emit_sub_flow_execution(&declared.instance, &declared.flow_data);
+        if has_own_results {
+            self.render_result_branches(&node.children, &declared.instance, false)?;
+        } else if !declared.auto_result_branches.is_empty() {
+            self.render_result_branches(&declared.auto_result_branches, &declared.instance, false)?;
+        }
+        Ok(())
     }
 
     /// Renders the content of a test's OnPassed or OnFailed branch into a buffer
@@ -824,6 +1089,14 @@ impl FlowGenerator {
                     .existing_flow_counter
                     .insert(name.to_owned(), 0);
             }
+            if current_flow.declared_external_flows.contains_key(&instance) {
+                bail!(
+                    "In SMT8 flow '{}', the sub-flow (or flow group) '{}' has the same instance \
+                     name as an external flow; rename one of them",
+                    current_flow.name,
+                    instance
+                );
+            }
         }
         let flow_path = match self.flow_stack.last() {
             // The directory is created when the file is written, see FileWriter
@@ -848,9 +1121,7 @@ impl FlowGenerator {
 
     fn close_flow_file(&mut self, namespace: Option<String>) -> Result<FlowFile> {
         let flow_file = self.flow_stack.pop().unwrap();
-        if self.keep_sub_flow_instance_case {
-            flow_file.check_instance_names()?;
-        }
+        flow_file.check_instance_names(self.keep_sub_flow_instance_case)?;
         let namespace = {
             match namespace {
                 Some(n) => format!("{}.", n),
@@ -929,25 +1200,32 @@ impl FlowGenerator {
             }
             writeln!(&mut f, "")?;
         }
-        for (instance, sub_flow) in &flow_file.sub_flows {
-            let relative_path = flow_file
-                .path
-                .strip_prefix(&self.output_dir)
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join(flow_file.name.to_lowercase());
-            let call = format!(
-                "        flow {} calls {}flows.{}.{} {{",
-                instance,
-                &namespace,
-                relative_path
-                    .to_str()
-                    .unwrap()
-                    .replace("\\", ".")
-                    .replace("/", "."),
-                sub_flow
-            );
+        for (instance, target) in &flow_file.sub_flows {
+            let call = match target {
+                SubFlowTarget::Local(sub_flow) => {
+                    let relative_path = flow_file
+                        .path
+                        .strip_prefix(&self.output_dir)
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join(flow_file.name.to_lowercase());
+                    format!(
+                        "        flow {} calls {}flows.{}.{} {{",
+                        instance,
+                        &namespace,
+                        relative_path
+                            .to_str()
+                            .unwrap()
+                            .replace("\\", ".")
+                            .replace("/", "."),
+                        sub_flow
+                    )
+                }
+                SubFlowTarget::External(external_path) => {
+                    format!("        flow {} calls {} {{", instance, external_path)
+                }
+            };
             if flow_file.bypassed_sub_flows.contains(instance) {
                 writeln!(&mut f, "{}", call)?;
                 writeln!(&mut f, "            bypass = true;")?;
@@ -1073,6 +1351,16 @@ impl Processor<PGM> for FlowGenerator {
                 Return::None
             }
             PGM::SubFlow(name, _fid) => {
+                if node.is_external_flow() {
+                    log_debug!("Rendering external flow call '{}'", name);
+                    self.render_external_flow_call(name, node)?;
+                    return Ok(Return::None);
+                }
+                if node.is_repeated_flow() {
+                    log_debug!("Rendering repeated sub-flow '{}'", name);
+                    self.render_repeated_sub_flow(name, node)?;
+                    return Ok(Return::None);
+                }
                 log_debug!("Rendering sub-flow '{}'", name);
                 let flow_data = if let PGM::FlowData(fdata) = &node.children[0].attrs {
                     (**fdata).clone()
@@ -1084,7 +1372,9 @@ impl Processor<PGM> for FlowGenerator {
                 self.sub_flow_open = true;
                 let flow = self.render_flow_content(node)?;
                 self.sub_flow_open = orig;
-                self.call_flow(&flow);
+                if self.call_flow(&flow, &node.children) {
+                    self.render_result_branches(&node.children, &flow.instance, false)?;
+                }
                 Return::None
             }
             PGM::Group(name, _, kind, _) => {
@@ -1097,7 +1387,7 @@ impl Processor<PGM> for FlowGenerator {
                     };
                     self.open_flow_file(name, flow_data)?;
                     let flow = self.render_flow_content(node)?;
-                    if self.call_flow(&flow) {
+                    if self.call_flow(&flow, &node.children) {
                         self.render_result_branches(&node.children, &flow.instance, false)?;
                     }
                 } else {
@@ -3977,12 +4267,16 @@ mod tests {
             ..Default::default()
         };
         flow.test_ids.push(("Vmin".to_string(), 1));
-        flow.sub_flows
-            .push(("VMIN".to_string(), "VMIN".to_string()));
-        assert!(flow.check_instance_names().is_ok());
-        flow.sub_flows
-            .push(("Vmin".to_string(), "VMIN_1".to_string()));
-        let error = flow.check_instance_names().unwrap_err().to_string();
+        flow.sub_flows.push((
+            "VMIN".to_string(),
+            super::SubFlowTarget::Local("VMIN".to_string()),
+        ));
+        assert!(flow.check_instance_names(true).is_ok());
+        flow.sub_flows.push((
+            "Vmin".to_string(),
+            super::SubFlowTarget::Local("VMIN_1".to_string()),
+        ));
+        let error = flow.check_instance_names(true).unwrap_err().to_string();
         assert!(
             error
                 .contains("the test suite 'Vmin' and the sub-flow (or flow group) instance 'Vmin'"),
@@ -4451,6 +4745,392 @@ mod tests {
         );
         let outer = &flows["OUTER.flow"];
         assert!(!outer.contains("INNER.CHECK_RAN"), "{}", outer);
+        Ok(())
+    }
+
+    #[test]
+    fn external_flow_calls_render_without_child_files_and_deduplicate_declarations(
+    ) -> crate::Result<()> {
+        use crate::prog_gen::flow_api::external_flow_node;
+
+        let mut ext_with_results = external_flow_node(
+            "pkg.flows.CHILD",
+            Some("EXT_CHILD"),
+            vec![
+                ("input.value".to_string(), "\"literal\"".to_string()),
+                ("if_enabled".to_string(), "RUN_FLAG".to_string()),
+            ],
+            Some(FlowID::from_str("ext_child")),
+            None,
+        )?;
+        ext_with_results.add_child(node!(PGM::OnPassed, FlowID::from_str("ext_child") =>
+            node!(PGM::SetFlag, "CHILD_OK".to_string(), true, false),
+        ));
+        ext_with_results.add_child(node!(PGM::OnFailed, FlowID::from_str("ext_child") =>
+            node!(PGM::Bin, 10, Some(105), crate::prog_gen::BinType::Bad),
+        ));
+
+        let flow = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Namespace, "local_ns".to_string()),
+            node!(PGM::Group, "local_sub".to_string(), None, GroupType::Flow, Some(FlowID::from_str("local_sub")) =>
+                node!(PGM::Log, "in local".to_string()),
+            ),
+            external_flow_node(
+                "common.flows.POWERDOWN",
+                None,
+                vec![
+                    ("$ALARM".to_string(), "$ALARM".to_string()),
+                    ("timeout_ms".to_string(), "10".to_string()),
+                    ("enabled".to_string(), "true".to_string()),
+                    ("mode".to_string(), "FAST_MODE".to_string()),
+                ],
+                None,
+                None,
+            )?,
+            ext_with_results,
+            node!(PGM::Condition, FlowCondition::IfEnable(vec!["run_pd".to_string()]) =>
+                external_flow_node("common.flows.POWERDOWN", None, vec![], None, None)?,
+            ),
+            node!(PGM::BypassSubFlows =>
+                external_flow_node("common.flows.SKIP_EXT", None, vec![], None, None)?,
+            ),
+        );
+
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(flow);
+        let (ast, model) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
+        let output_root = tempdir()?;
+        let flows_dir = output_root.path().join("flows");
+        fs::create_dir_all(&flows_dir)?;
+        let (_model, files) = run(&ast, &flows_dir, model)?;
+        let mut rel_files: Vec<String> = files
+            .iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("flow"))
+            .map(|p| {
+                p.strip_prefix(&flows_dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        rel_files.sort();
+        // Only MAIN.flow and the local sub-flow are emitted; no files for external flows
+        assert_eq!(rel_files, vec!["MAIN.flow", "main/LOCAL_SUB.flow"]);
+
+        let main_flow = fs::read_to_string(flows_dir.join("MAIN.flow"))?;
+        assert!(main_flow.contains("flow LOCAL_SUB calls local_ns.flows.main.LOCAL_SUB { }"));
+        assert_eq!(
+            main_flow
+                .matches("flow POWERDOWN calls common.flows.POWERDOWN { }")
+                .count(),
+            1
+        );
+        assert!(main_flow.contains("flow EXT_CHILD calls pkg.flows.CHILD { }"));
+        assert!(main_flow.contains(
+            "        flow SKIP_EXT calls common.flows.SKIP_EXT {\n            bypass = true;\n        }"
+        ));
+        assert!(main_flow.contains("        POWERDOWN.$ALARM = $ALARM;\n"));
+        assert!(main_flow.contains("        POWERDOWN.timeout_ms = 10;\n"));
+        assert!(main_flow.contains("        POWERDOWN.enabled = true;\n"));
+        assert!(main_flow.contains("        POWERDOWN.mode = FAST_MODE;\n"));
+        assert_eq!(main_flow.matches("POWERDOWN.execute();").count(), 2);
+        assert!(main_flow.contains("        EXT_CHILD.input.value = \"literal\";\n"));
+        assert!(main_flow.contains("        EXT_CHILD.if_enabled = RUN_FLAG;\n"));
+        assert!(main_flow.contains(
+            "        EXT_CHILD.execute();\n        if (EXT_CHILD.pass) {\n            CHILD_OK = 1;\n        } else {\n            addBin(105);\n        }\n"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn external_flow_errors_on_conflicting_paths_bypass_or_collisions() -> crate::Result<()> {
+        use crate::prog_gen::flow_api::external_flow_node;
+
+        // Conflicting paths for same instance name
+        let conflict_paths = node!(PGM::Flow, "main".to_string() =>
+            external_flow_node("pkg.a.POWERDOWN", None, vec![], None, None)?,
+            external_flow_node("pkg.b.POWERDOWN", None, vec![], None, None)?,
+        );
+        let err = render_flow_file(conflict_paths, "MAIN.flow")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("both called 'POWERDOWN'"), "{}", err);
+
+        // Conflicting bypass setting for same external flow
+        let conflict_bypass = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::BypassSubFlows =>
+                external_flow_node("pkg.a.POWERDOWN", None, vec![], None, None)?,
+            ),
+            external_flow_node("pkg.a.POWERDOWN", None, vec![], None, None)?,
+        );
+        let err = render_flow_file(conflict_bypass, "MAIN.flow")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("both with and without bypass"), "{}", err);
+
+        // Collision with local sub-flow
+        let conflict_local = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Group, "powerdown".to_string(), None, GroupType::Flow, Some(FlowID::from_str("pd")) =>
+                node!(PGM::Log, "local".to_string()),
+            ),
+            external_flow_node("pkg.a.POWERDOWN", None, vec![], None, None)?,
+        );
+        let err = render_flow_file(conflict_local, "MAIN.flow")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("same instance name as a sub-flow"), "{}", err);
+
+        // Invalid paths / names / param names rejected at node construction
+        assert!(external_flow_node("pkg/flows/A", None, vec![], None, None).is_err());
+        assert!(external_flow_node("pkg.flows.A", Some("BAD-NAME"), vec![], None, None).is_err());
+        assert!(external_flow_node(
+            "pkg.flows.A",
+            None,
+            vec![("BAD-PARAM".to_string(), "1".to_string())],
+            None,
+            None,
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_sub_flow_reexecutes_declared_instance_with_vars_results_and_formatting(
+    ) -> crate::Result<()> {
+        use crate::prog_gen::flow_api::repeat_sub_flow_node;
+
+        let build_flow = || -> crate::Result<crate::ast::Node<PGM>> {
+            Ok(node!(PGM::Flow, "parent".to_string() =>
+                node!(PGM::Condition, FlowCondition::IfEnable(vec!["first_path".to_string()]) =>
+                    node!(PGM::Group, "Shared_800mV".to_string(), None, GroupType::Flow, Some(FlowID::from_str("shared")) =>
+                        node!(PGM::InputVariable, "inVar".to_string()),
+                        node!(PGM::OutputVariable, "outVar".to_string()),
+                        node!(PGM::Log, "in shared".to_string()),
+                    ),
+                    node!(PGM::BypassSubFlows =>
+                        node!(PGM::Group, "skipped".to_string(), None, GroupType::Flow, Some(FlowID::from_str("skipped")) =>
+                            node!(PGM::Log, "in skipped".to_string()),
+                        ),
+                    ),
+                ),
+                node!(PGM::Condition, FlowCondition::IfEnable(vec!["second_path".to_string()]) =>
+                    repeat_sub_flow_node("shared_800MV", None, None)?,
+                    repeat_sub_flow_node("skipped", None, None)?,
+                ),
+                node!(PGM::Condition, FlowCondition::IfFailed(vec![FlowID::from_str("shared")]) =>
+                    node!(PGM::Log, "after fail".to_string()),
+                ),
+                node!(PGM::Condition, FlowCondition::IfPassed(vec![FlowID::from_str("shared")]) =>
+                    node!(PGM::Log, "after pass".to_string()),
+                ),
+            ))
+        };
+
+        // Default formatting + keep_sub_flow_instance_case = true
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(build_flow()?);
+        let (ast, model) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
+        let output_root = tempdir()?;
+        let flows_dir = output_root.path().join("flows");
+        fs::create_dir_all(&flows_dir)?;
+        let options = Options {
+            keep_sub_flow_instance_case: true,
+            ..Options::default()
+        };
+        let (_model, files) = run_with_options(&ast, &flows_dir, model, &options)?;
+        let mut rel_files: Vec<String> = files
+            .iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("flow"))
+            .map(|p| {
+                p.strip_prefix(&flows_dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        rel_files.sort();
+        assert_eq!(
+            rel_files,
+            vec![
+                "PARENT.flow",
+                "parent/SHARED_800MV.flow",
+                "parent/SKIPPED.flow"
+            ]
+        );
+        let parent = fs::read_to_string(flows_dir.join("PARENT.flow"))?;
+        assert_eq!(
+            parent
+                .matches("flow Shared_800mV calls flows.parent.SHARED_800MV { }")
+                .count(),
+            1
+        );
+        assert!(!parent.contains("SHARED_800MV_1"));
+        assert!(!parent.contains("SKIPPED_1"));
+        assert_eq!(parent.matches("Shared_800mV.execute();").count(), 2);
+        assert_eq!(parent.matches("skipped.execute();").count(), 2);
+        assert_eq!(parent.matches("Shared_800mV.inVar = inVar;").count(), 2);
+        assert_eq!(parent.matches("outVar = Shared_800mV.outVar;").count(), 2);
+        // Repeat resets result flags before re-executing
+        assert!(parent.contains(
+            "            SHARED_PASSED = -1;\n            SHARED_FAILED = -1;\n            Shared_800mV.inVar = inVar;\n            Shared_800mV.execute();\n            outVar = Shared_800mV.outVar;\n            if (Shared_800mV.pass) {\n                SHARED_PASSED = 1;\n            } else {\n                SHARED_FAILED = 1;\n            }\n"
+        ));
+
+        // With o1_formatting = true
+        let output_dir_o1 = tempdir()?;
+        let (ast_o1, model_o1) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
+        let o1_options = Options {
+            o1_formatting: true,
+            ..Options::default()
+        };
+        let (_model, _files) =
+            run_with_options(&ast_o1, output_dir_o1.path(), model_o1, &o1_options)?;
+        let parent_o1 = fs::read_to_string(output_dir_o1.path().join("PARENT.flow"))?;
+        assert_eq!(
+            parent_o1
+                .matches("// SHARED_800MV sub-flow input variables")
+                .count(),
+            2
+        );
+        assert_eq!(
+            parent_o1
+                .matches("// SHARED_800MV sub-flow output variables")
+                .count(),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_sub_flow_validates_scope_ambiguity_and_body_and_supports_kept_flows(
+    ) -> crate::Result<()> {
+        use crate::prog_gen::flow_api::repeat_sub_flow_node;
+
+        // Repeating a flow kept in ResourcesKeepFlows (declared, not originally executed)
+        let kept_flow = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::ResourcesKeepFlows =>
+                node!(PGM::Group, "shared".to_string(), None, GroupType::Flow, Some(FlowID::from_str("shared")) =>
+                    node!(PGM::InputVariable, "x".to_string()),
+                    node!(PGM::OutputVariable, "y".to_string()),
+                ),
+            ),
+            repeat_sub_flow_node("shared", None, None)?,
+            node!(PGM::Condition, FlowCondition::IfFailed(vec![FlowID::from_str("shared")]) =>
+                node!(PGM::Log, "failed".to_string()),
+            ),
+        );
+        let main_text = render_flow_file(kept_flow, "MAIN.flow")?;
+        assert_eq!(
+            main_text
+                .matches("flow SHARED calls flows.main.SHARED { }")
+                .count(),
+            1
+        );
+        assert_eq!(main_text.matches("SHARED.execute();").count(), 1);
+        assert!(main_text.contains("SHARED_FAILED = -1;"));
+        assert!(main_text.contains("SHARED.x = x;"));
+        assert!(main_text.contains("y = SHARED.y;"));
+        assert!(main_text.contains("if (!SHARED.pass) {"));
+
+        // Undeclared sub-flow is an error
+        let missing = node!(PGM::Flow, "main".to_string() =>
+            repeat_sub_flow_node("missing", None, None)?,
+        );
+        let err = render_flow_file(missing, "MAIN.flow")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no sub-flow or flow group with that name"),
+            "{}",
+            err
+        );
+
+        // Ambiguous repeat when two sub-flows share the base name
+        let ambiguous = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Group, "dup".to_string(), None, GroupType::Flow, Some(FlowID::from_str("d1")) =>
+                node!(PGM::Log, "one".to_string()),
+            ),
+            node!(PGM::Group, "dup".to_string(), None, GroupType::Flow, Some(FlowID::from_str("d2")) =>
+                node!(PGM::Log, "two".to_string()),
+            ),
+            repeat_sub_flow_node("dup", None, None)?,
+        );
+        let err = render_flow_file(ambiguous, "MAIN.flow")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 sub-flows with that name"), "{}", err);
+
+        // Repeating with executable children inside the repeat block is an error
+        let mut non_empty = repeat_sub_flow_node("shared", None, None)?;
+        non_empty.add_child(node!(PGM::Log, "illegal".to_string()));
+        let invalid_body = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Group, "shared".to_string(), None, GroupType::Flow, Some(FlowID::from_str("s")) =>
+                node!(PGM::Log, "ok".to_string()),
+            ),
+            non_empty,
+        );
+        let err = render_flow_file(invalid_body, "MAIN.flow")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot contain tests, sub-flows"), "{}", err);
+        Ok(())
+    }
+
+    #[test]
+    fn external_and_repeated_flows_are_rejected_on_smt7_and_ultraflex_and_pickle_compatibly(
+    ) -> crate::Result<()> {
+        use crate::prog_gen::flow_api::{external_flow_node, repeat_sub_flow_node};
+
+        let ext = external_flow_node(
+            "pkg.flows.POWERDOWN",
+            None,
+            vec![("timeout_ms".to_string(), "10".to_string())],
+            None,
+            None,
+        )?;
+        let plain = node!(PGM::SubFlow, "POWERDOWN".to_string(), None);
+        // Non-serialized metadata does not alter pickle bytes
+        assert_eq!(ext.to_pickle(), plain.to_pickle());
+
+        let rep = repeat_sub_flow_node("SHARED", None, None)?;
+        let plain_rep = node!(PGM::SubFlow, "SHARED".to_string(), None);
+        assert_eq!(rep.to_pickle(), plain_rep.to_pickle());
+
+        // Rejected on SMT7
+        for bad_node in [ext.clone(), rep.clone()] {
+            let mut ast = crate::ast::AST::new();
+            ast.start(node!(PGM::Flow, "main".to_string() => bad_node));
+            let (processed, model) = process_flow(
+                &ast,
+                Model::new(SupportedTester::V93KSMT7),
+                SupportedTester::V93KSMT7,
+                true,
+            )?;
+            let dir = tempdir()?;
+            let err = crate::prog_gen::advantest::smt7::processors::flow_generator::run(
+                &processed,
+                dir.path(),
+                model,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("only supported for V93KSMT8"), "{}", err);
+        }
+
         Ok(())
     }
 }

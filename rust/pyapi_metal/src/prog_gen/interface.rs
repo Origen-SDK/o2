@@ -170,6 +170,34 @@ impl PyInterface {
 
     #[pyo3(signature=(name, **kwargs))]
     fn group(&mut self, name: String, kwargs: Option<&PyDict>) -> PyResult<Group> {
+        if flow_options::get_bool_option("repeat", kwargs)? {
+            if name.trim().is_empty() || name.contains('\n') || name.contains('\r') {
+                return Err(PyValueError::new_err(format!(
+                    "Repeated sub-flow name '{}' is invalid; expected a non-empty single-line name",
+                    name
+                )));
+            }
+            if let Some(kwargs) = kwargs {
+                if let Some(v) = kwargs.get_item("bypass")? {
+                    if v.is_truthy()? {
+                        return Err(PyValueError::new_err(
+                            "group(..., repeat=True) does not accept bypass=True; bypass is inherited from the declared sub-flow",
+                        ));
+                    }
+                }
+            }
+            let result_options = flow_options::extract_result_options(kwargs)?;
+            let flow_id = if flow_options::has_explicit_id(kwargs)? || result_options.has_any() {
+                Some(flow_options::get_flow_id(kwargs)?)
+            } else {
+                None
+            };
+            let (mut g, ref_ids) = flow_options::wrap_in_conditions(kwargs, true, || {
+                Ok(Group::new_repeat(name, flow_id, result_options))
+            })?;
+            g.open_conditions = ref_ids;
+            return Ok(g);
+        }
         let id = flow_options::get_flow_id(kwargs)?;
         let (mut g, ref_ids) = flow_options::wrap_in_conditions(kwargs, true, || {
             let g = Group::new(name, None, GroupType::Flow, Some(id));
@@ -192,6 +220,26 @@ impl PyInterface {
             Some(ref_ids)
         };
         Ok(g)
+    }
+
+    /// Call an external SMT8 flow by its qualified dotted path without generating a child flow file.
+    #[pyo3(signature=(path, name=None, params=None, bypass=false, **kwargs))]
+    fn call_external_flow(
+        &self,
+        path: &str,
+        name: Option<&str>,
+        params: Option<&PyAny>,
+        bypass: bool,
+        kwargs: Option<&PyDict>,
+    ) -> PyResult<()> {
+        super::call_external_flow_impl(path, name, params, bypass, kwargs)
+    }
+
+    /// Re-execute an already-declared sub-flow or flow-group instance in the same flow without
+    /// emitting a duplicate child flow file or duplicate setup declaration.
+    #[pyo3(signature=(name, **kwargs))]
+    fn repeat_sub_flow(&self, name: &str, kwargs: Option<&PyDict>) -> PyResult<()> {
+        super::repeat_sub_flow_impl(name, kwargs)
     }
 
     /// Repeats the flow content generated within the returned context manager count times.

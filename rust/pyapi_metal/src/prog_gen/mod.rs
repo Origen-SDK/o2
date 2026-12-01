@@ -27,8 +27,9 @@ use origen_metal::prog_gen::test_ids::define as define_test_ids;
 use origen_metal::prog_gen::{flow_api, FlowCondition, SupportedTester};
 use origen_metal::prog_gen::{ParamType, ParamValue, UniquenessOption, PGM};
 use origen_metal::{Error, Result, FLOW};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
+use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyList, PyLong, PyString, PyTuple};
 use std::result::Result as StdResult;
 
 #[derive(Debug)]
@@ -65,6 +66,8 @@ pub fn define(py: Python, m: &PyModule) -> PyResult<()> {
     define_test_ids(py, subm)?;
     subm.add_wrapped(wrap_pyfunction!(start_new_flow))?;
     subm.add_wrapped(wrap_pyfunction!(end_flow))?;
+    subm.add_wrapped(wrap_pyfunction!(call_external_flow))?;
+    subm.add_wrapped(wrap_pyfunction!(repeat_sub_flow))?;
     subm.add_wrapped(wrap_pyfunction!(reset))?;
     subm.add_wrapped(wrap_pyfunction!(render_program_for))?;
     subm.add_wrapped(wrap_pyfunction!(start_eq_block))?;
@@ -294,6 +297,189 @@ fn end_flow(ref_ids: Vec<usize>) -> PyResult<()> {
         }
     }
     Ok(())
+}
+
+fn format_external_flow_value(value: &PyAny) -> PyResult<String> {
+    if let Ok(b) = value.downcast::<PyBool>() {
+        return Ok(if b.is_true() { "true" } else { "false" }.to_string());
+    }
+    if value.downcast::<PyLong>().is_ok() {
+        return Ok(value.str()?.to_str()?.to_owned());
+    }
+    if let Ok(f) = value.downcast::<PyFloat>() {
+        let v = f.value();
+        if !v.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "External flow parameter float value must be finite; got {}",
+                value
+            )));
+        }
+        return Ok(value.str()?.to_str()?.to_owned());
+    }
+    if let Ok(s) = value.downcast::<PyString>() {
+        let text = s.to_str()?;
+        if text.trim().is_empty() || text.contains('\n') || text.contains('\r') {
+            return Err(PyValueError::new_err(format!(
+                "External flow parameter string value '{}' must be a non-empty single-line expression",
+                text
+            )));
+        }
+        return Ok(text.to_owned());
+    }
+    Err(PyTypeError::new_err(format!(
+        "External flow parameter values must be bool, int, float, or str; got {}",
+        value.get_type().name()?
+    )))
+}
+
+fn extract_external_flow_params(params: Option<&PyAny>) -> PyResult<Vec<(String, String)>> {
+    let mut out = vec![];
+    let Some(params) = params else {
+        return Ok(out);
+    };
+    if params.is_none() {
+        return Ok(out);
+    }
+    let dict = params.downcast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "External flow params must be a dict or None; got {}",
+            params
+                .get_type()
+                .name()
+                .unwrap_or(std::borrow::Cow::Borrowed("unknown"))
+        ))
+    })?;
+    for (k, v) in dict {
+        let key = k.downcast::<PyString>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "External flow parameter names must be strings; got {}",
+                k.get_type()
+                    .name()
+                    .unwrap_or(std::borrow::Cow::Borrowed("unknown"))
+            ))
+        })?;
+        let key_str = key.to_str()?;
+        if !flow_api::is_external_flow_param_name(key_str) {
+            return Err(PyValueError::new_err(format!(
+                "External flow parameter name '{}' is invalid; expected an identifier, \
+                 a $-prefixed identifier, or a dotted attribute path",
+                key_str
+            )));
+        }
+        let val_str = format_external_flow_value(v)?;
+        out.push((key_str.to_owned(), val_str));
+    }
+    Ok(out)
+}
+
+pub(crate) fn call_external_flow_impl(
+    path: &str,
+    name: Option<&str>,
+    params: Option<&PyAny>,
+    bypass: bool,
+    kwargs: Option<&PyDict>,
+) -> PyResult<()> {
+    if !flow_api::is_dotted_identifier(path) {
+        return Err(PyValueError::new_err(format!(
+            "External flow path '{}' is invalid; expected a dotted identifier path",
+            path
+        )));
+    }
+    let resolved_name = match name {
+        Some(n) => n,
+        None => path.rsplit('.').next().unwrap(),
+    };
+    if !flow_api::is_identifier(resolved_name) {
+        return Err(PyValueError::new_err(format!(
+            "External flow name '{}' is invalid; expected a valid flow identifier",
+            resolved_name
+        )));
+    }
+    let formatted_params = extract_external_flow_params(params)?;
+    flow_options::validate_call_flow_options(kwargs, "call_external_flow", false)?;
+    let result_options = flow_options::extract_result_options(kwargs)?;
+    let flow_id = if flow_options::has_explicit_id(kwargs)? || result_options.has_any() {
+        Some(flow_options::get_flow_id(kwargs)?)
+    } else {
+        None
+    };
+
+    flow_options::wrap_in_conditions(kwargs, false, || {
+        let call_res = if bypass {
+            let bypass_ref = flow_api::start_bypass_sub_flows(src_caller_meta())?;
+            let res = flow_api::call_external_flow(
+                path,
+                name,
+                formatted_params,
+                flow_id.clone(),
+                src_caller_meta(),
+            );
+            let close_res = flow_api::end_block(bypass_ref);
+            res?;
+            close_res?;
+            Ok(())
+        } else {
+            flow_api::call_external_flow(
+                path,
+                name,
+                formatted_params,
+                flow_id.clone(),
+                src_caller_meta(),
+            )
+        };
+        call_res?;
+        if let Some(fid) = &flow_id {
+            result_options.apply(fid)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub(crate) fn repeat_sub_flow_impl(name: &str, kwargs: Option<&PyDict>) -> PyResult<()> {
+    if name.trim().is_empty() || name.contains('\n') || name.contains('\r') {
+        return Err(PyValueError::new_err(format!(
+            "Repeated sub-flow name '{}' is invalid; expected a non-empty single-line name",
+            name
+        )));
+    }
+    flow_options::validate_call_flow_options(kwargs, "repeat_sub_flow", true)?;
+    let result_options = flow_options::extract_result_options(kwargs)?;
+    let flow_id = if flow_options::has_explicit_id(kwargs)? || result_options.has_any() {
+        Some(flow_options::get_flow_id(kwargs)?)
+    } else {
+        None
+    };
+
+    flow_options::wrap_in_conditions(kwargs, false, || {
+        flow_api::repeat_sub_flow(name, flow_id.clone(), src_caller_meta())?;
+        if let Some(fid) = &flow_id {
+            result_options.apply(fid)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Call an external SMT8 flow by its qualified dotted path without generating a child flow file.
+#[pyfunction]
+#[pyo3(signature=(path, name=None, params=None, bypass=false, **kwargs))]
+fn call_external_flow(
+    path: &str,
+    name: Option<&str>,
+    params: Option<&PyAny>,
+    bypass: bool,
+    kwargs: Option<&PyDict>,
+) -> PyResult<()> {
+    call_external_flow_impl(path, name, params, bypass, kwargs)
+}
+
+/// Re-execute an already-declared sub-flow or flow-group instance in the same flow without
+/// emitting a duplicate child flow file or duplicate setup declaration.
+#[pyfunction]
+#[pyo3(signature=(name, **kwargs))]
+fn repeat_sub_flow(name: &str, kwargs: Option<&PyDict>) -> PyResult<()> {
+    repeat_sub_flow_impl(name, kwargs)
 }
 
 #[pyfunction]
