@@ -28,14 +28,14 @@ pub struct TestCollection {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CollectionSetupRefMeta {
+pub struct CollectionSetupRefMeta {
     pub(crate) setup_ref_params: IndexSet<String>,
     pub(crate) default_setup_refs: IndexMap<String, SetupRefValue>,
     pub(crate) collections: IndexMap<String, CollectionSetupRefMeta>,
 }
 
 impl CollectionSetupRefMeta {
-    pub(crate) fn has_setup_ref_usage(&self) -> bool {
+    pub fn has_setup_ref_usage(&self) -> bool {
         !self.setup_ref_params.is_empty()
             || !self.default_setup_refs.is_empty()
             || self.collections.values().any(Self::has_setup_ref_usage)
@@ -213,11 +213,20 @@ impl TestCollection {
         template: &TestTemplateCollection,
         owner_name: &str,
     ) -> Result<()> {
-        let _ = self.import_test_template_with_meta(template, owner_name)?;
+        let mut candidate = self.clone();
+        let meta = candidate.import_test_template_with_meta(template, owner_name)?;
+        if meta.has_setup_ref_usage() {
+            bail!(
+                "Collection '{}' in '{}' uses SetupRef parameters or defaults that cannot be represented by TestCollection::import_test_template; use TestCollection::import_test_template_with_meta and TestCollectionItem::from_collection_with_meta instead",
+                self.name,
+                owner_name
+            );
+        }
+        *self = candidate;
         Ok(())
     }
 
-    pub(crate) fn import_test_template_with_meta(
+    pub fn import_test_template_with_meta(
         &mut self,
         template: &TestTemplateCollection,
         owner_name: &str,
@@ -249,6 +258,8 @@ impl TestCollection {
                 self.collections.insert(name.to_owned(), c);
                 if child_meta.has_setup_ref_usage() {
                     meta.collections.insert(name.to_owned(), child_meta);
+                } else {
+                    meta.collections.shift_remove(name);
                 }
             }
         }
@@ -266,7 +277,7 @@ impl TestCollectionItem {
         Self::from_collection_with_meta(id, parent_id, instance_id, collection, None)
     }
 
-    pub(crate) fn from_collection_with_meta(
+    pub fn from_collection_with_meta(
         id: usize,
         parent_id: usize,
         instance_id: &str,
@@ -644,6 +655,8 @@ impl Test {
                     definition
                         .collection_setup_ref_meta
                         .insert(name.to_owned(), child_meta);
+                } else {
+                    definition.collection_setup_ref_meta.shift_remove(name);
                 }
             }
         }
@@ -668,10 +681,16 @@ impl Test {
                 definition.params.insert(name.to_string(), t);
                 if is_setup_ref {
                     definition.setup_ref_params.insert(name.to_string());
+                } else {
+                    definition.setup_ref_params.shift_remove(name);
+                    definition.default_setup_refs.shift_remove(name);
                 }
                 let clean_name = clean(name);
                 if &clean_name != name {
                     definition.aliases.insert(clean_name, name.to_owned());
+                }
+                if !is_setup_ref {
+                    self.setup_refs.shift_remove(name);
                 }
             }
         }
@@ -884,16 +903,24 @@ impl Test {
                 &owner_desc,
             )?;
             self.values.shift_remove(name);
+            self.setup_refs.shift_remove(name);
             self.setup_refs.insert(name.to_owned(), coerced);
             Ok(())
         } else {
             validate_setup_ref_attr(name)?;
-            let coerced = if let Some(test) = attached_test {
-                test.validate_override_setup_ref(name, value)?
+            let (key, coerced) = if let Some(test) = attached_test {
+                let coerced = test.validate_override_setup_ref(name, value)?;
+                let key = if test.has_param(name) {
+                    test.to_param_name(name)?.to_owned()
+                } else {
+                    name.to_owned()
+                };
+                (key, coerced)
             } else {
-                validate_untyped_setup_ref_value(value)?
+                (name.to_owned(), validate_untyped_setup_ref_value(value)?)
             };
-            self.setup_refs.insert(name.to_owned(), coerced);
+            self.setup_refs.shift_remove(&key);
+            self.setup_refs.insert(key, coerced);
             Ok(())
         }
     }
@@ -930,12 +957,21 @@ impl Test {
     pub(crate) fn prepare_invocation_setup_refs_for_test(
         &self,
         test: &Test,
-    ) -> Result<Vec<(String, SetupRefValue)>> {
-        let mut updated: Vec<(String, SetupRefValue)> = Vec::new();
+    ) -> Result<IndexMap<String, SetupRefValue>> {
+        let mut updated: IndexMap<String, SetupRefValue> = IndexMap::new();
         for (name, value) in &self.setup_refs {
-            if !self.definition.params.contains_key(name) {
+            if self.definition.params.contains_key(name) {
+                updated.shift_remove(name);
+                updated.insert(name.clone(), value.clone());
+            } else {
                 let coerced = test.validate_override_setup_ref(name, value.clone())?;
-                updated.push((name.clone(), coerced));
+                let key = if test.has_param(name) {
+                    test.to_param_name(name)?.to_owned()
+                } else {
+                    name.clone()
+                };
+                updated.shift_remove(&key);
+                updated.insert(key, coerced);
             }
         }
         Ok(updated)
@@ -1088,6 +1124,12 @@ fn import_template_parameter(
     params.insert(name.to_owned(), kind.clone());
     if is_setup_ref {
         setup_ref_params.insert(name.to_owned());
+        values.shift_remove(name);
+        default_values.shift_remove(name);
+    } else {
+        setup_ref_params.shift_remove(name);
+        setup_refs.shift_remove(name);
+        default_setup_refs.shift_remove(name);
     }
     let clean_name = clean(name);
     if &clean_name != name {
@@ -2461,5 +2503,165 @@ mod tests {
             collections: IndexMap::new(),
         };
         assert_eq!(collection.name, "entries");
+    }
+
+    #[test]
+    fn suite_setup_ref_latest_assignment_wins_across_equivalent_keys_in_both_orders() {
+        let template: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.Aliased",
+                "parameters": {
+                    "canonical": { "type": "String" }
+                },
+                "aliases": {
+                    "alias": "canonical"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        for attach_first in [true, false] {
+            let mut model = Model::new(SupportedTester::V93KSMT8);
+            model.create_flow("main").unwrap();
+            let mut tm = Test::new("tm", 10, SupportedTester::V93KSMT8);
+            tm.import_test_template(&template).unwrap();
+            model.tests.insert(10, tm);
+            model
+                .add_test_invocation(
+                    11,
+                    "suite_alias_order".to_string(),
+                    &SupportedTester::V93KSMT8,
+                )
+                .unwrap();
+
+            if attach_first {
+                model.assign_test_to_inv(11, 10).unwrap();
+            }
+            model
+                .set_test_setup_ref_attr(
+                    11,
+                    "alias",
+                    SetupRefValue::setup_ref("pkg.First").unwrap(),
+                    false,
+                )
+                .unwrap();
+            model
+                .set_test_setup_ref_attr(
+                    11,
+                    "canonical",
+                    SetupRefValue::setup_ref("pkg.Middle").unwrap(),
+                    false,
+                )
+                .unwrap();
+            model
+                .set_test_setup_ref_attr(
+                    11,
+                    "alias",
+                    SetupRefValue::setup_ref("pkg.Last").unwrap(),
+                    false,
+                )
+                .unwrap();
+            if !attach_first {
+                model.assign_test_to_inv(11, 10).unwrap();
+            }
+
+            let setup_refs = model.test_invocations[&11].setup_refs();
+            assert_eq!(setup_refs.len(), 1, "attach_first={}", attach_first);
+            assert_eq!(
+                setup_refs.get("canonical"),
+                Some(&SetupRefValue::setup_ref("pkg.Last").unwrap()),
+                "attach_first={}",
+                attach_first
+            );
+        }
+    }
+
+    #[test]
+    fn collection_import_and_replacement_preserve_and_clear_setup_ref_meta() {
+        let typed_collection_tpl: TestTemplateCollection = serde_json::from_str(
+            r#"{
+                "parameters": {
+                    "spec": { "type": "SetupRef", "value": "pkg.Default" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Standalone TestCollection::import_test_template rejects typed SetupRef schemas cleanly
+        let mut standalone = TestCollection::new("entries");
+        assert!(standalone
+            .import_test_template(&typed_collection_tpl, "owner")
+            .is_err());
+        assert!(standalone.params.is_empty());
+        assert!(standalone.default_values.is_empty());
+
+        // Public import_test_template_with_meta + from_collection_with_meta carries typed defaults
+        let mut with_meta = TestCollection::new("entries");
+        let meta = with_meta
+            .import_test_template_with_meta(&typed_collection_tpl, "owner")
+            .unwrap();
+        assert!(meta.has_setup_ref_usage());
+        let item =
+            TestCollectionItem::from_collection_with_meta(1, 0, "e0", &with_meta, Some(&meta));
+        assert_eq!(
+            item.get_setup_ref("spec").unwrap(),
+            Some(&SetupRefValue::setup_ref("pkg.Default").unwrap())
+        );
+        assert_eq!(item.values.get("spec"), None);
+
+        // Replacing a typed collection definition on Test with a plain-string schema removes stale metadata
+        let typed_test_tpl: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.ColReplace",
+                "collections": {
+                    "entries": {
+                        "parameters": {
+                            "spec": { "type": "SetupRef", "value": "pkg.Default" }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let plain_test_tpl: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.ColReplace",
+                "collections": {
+                    "entries": {
+                        "parameters": {
+                            "spec": { "type": "String", "value": "plain_default" }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut test = Test::new("tm_replace", 1, SupportedTester::V93KSMT8);
+        test.import_test_template(&typed_test_tpl).unwrap();
+        assert!(test
+            .definition
+            .collection_setup_ref_meta
+            .contains_key("entries"));
+
+        test.import_test_template(&plain_test_tpl).unwrap();
+        assert!(
+            !test
+                .definition
+                .collection_setup_ref_meta
+                .contains_key("entries"),
+            "stale typed collection metadata must be removed when replaced by a plain schema"
+        );
+        let replaced_item = TestCollectionItem::from_collection_with_meta(
+            2,
+            1,
+            "e0",
+            &test.definition.collection_defs["entries"],
+            test.definition.collection_setup_ref_meta.get("entries"),
+        );
+        assert_eq!(replaced_item.get_setup_ref("spec").unwrap(), None);
+        assert_eq!(
+            replaced_item.values.get("spec"),
+            Some(&ParamValue::String("plain_default".to_string()))
+        );
     }
 }

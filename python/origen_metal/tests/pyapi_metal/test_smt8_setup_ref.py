@@ -1,6 +1,7 @@
 """Tests for first-class setupRef(...) attribute values on V93K SMT8."""
 
 import json
+import pickle
 import pytest
 import origen_metal._origen_metal as om
 import origen_metal.prog_gen as prog_gen
@@ -700,3 +701,104 @@ def test_suite_setup_ref_alias_resolves_to_canonical_method_field(tmp_path):
     assert '"Plain"' not in rendered
     assert "LegacyPat" not in rendered
     assert "pkg.Replaced" not in rendered
+
+
+def test_suite_setup_ref_latest_assignment_wins_across_equivalent_keys_in_both_orders(tmp_path):
+    tpl_dir = tmp_path / "templates"
+    _write_template(
+        tpl_dir,
+        "custom_lib",
+        "aliased_order",
+        {
+            "class_name": "example.tm.AliasedOrder",
+            "parameters": {
+                "canonical": {"type": "String"},
+            },
+            "aliases": {
+                "alias": "canonical",
+            },
+        },
+    )
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    om.prog_gen.set_smt8_options(False, False)
+
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(8)
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+
+    # Order 1: attach test method before repeated assignments
+    tm_before = v93k.new_test_method("aliased_order", "custom_lib")
+    ts_before = v93k.new_test_suite("attach_before_suite")
+    ts_before.test_method = tm_before
+    ts_before.set_attr("alias", SetupRef("pkg.First"))
+    ts_before.set_attr("canonical", SetupRef("pkg.Middle"))
+    ts_before.set_attr("alias", SetupRef("pkg.Last"))
+    interface.add_test(ts_before, False)
+
+    # Order 2: attach test method after repeated assignments
+    tm_after = v93k.new_test_method("aliased_order", "custom_lib")
+    ts_after = v93k.new_test_suite("attach_after_suite")
+    ts_after.set_attr("alias", SetupRef("pkg.First"))
+    ts_after.set_attr("canonical", SetupRef("pkg.Middle"))
+    ts_after.set_attr("alias", SetupRef("pkg.Last"))
+    ts_after.test_method = tm_after
+    interface.add_test(ts_after, False)
+
+    om.prog_gen.end_flow(refs)
+
+    rendered = _render_flow(tmp_path)
+    assert (
+        "        suite attach_before_suite calls example.tm.AliasedOrder {\n"
+        "            canonical = setupRef(pkg.Last);\n"
+        "        }\n"
+    ) in rendered, rendered
+    assert (
+        "        suite attach_after_suite calls example.tm.AliasedOrder {\n"
+        "            canonical = setupRef(pkg.Last);\n"
+        "        }\n"
+    ) in rendered, rendered
+    assert "pkg.First" not in rendered
+    assert "pkg.Middle" not in rendered
+    assert "alias =" not in rendered
+
+
+def test_prog_gen_ast_preserves_setup_ref_and_legacy_node_shape():
+    v93k = om.tester_apis.V93K(8)
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+
+    ts = v93k.new_test_suite("ast_suite")
+    ts.set_attr("customRef", SetupRef("pkg.AstValue"))
+    ts.set_attr("customRef", None)
+    ts.set_attr("pattern", "legacy_pat")
+
+    om.prog_gen.end_flow(refs)
+
+    ast = pickle.loads(bytes(om.prog_gen.ast()))
+    expected_legacy_keys = {"attrs", "info", "meta", "children"}
+    assert set(ast.keys()) == expected_legacy_keys
+
+    set_attr_nodes = []
+
+    def walk(node):
+        attrs = node["attrs"]
+        if isinstance(attrs, tuple) and len(attrs) == 2 and attrs[0] == "SetAttr":
+            set_attr_nodes.append(node)
+        else:
+            assert set(node.keys()) == expected_legacy_keys
+        for child in node["children"]:
+            walk(child)
+
+    walk(ast)
+    custom_nodes = [n for n in set_attr_nodes if n["attrs"][1][1] == "customRef"]
+    assert len(custom_nodes) == 2
+
+    typed_node, clear_node = custom_nodes
+    assert set(typed_node.keys()) == expected_legacy_keys | {"setup_ref_value"}
+    assert typed_node["setup_ref_value"] == ("Single", {"reference": "pkg.AstValue"})
+    assert set(clear_node.keys()) == expected_legacy_keys
+    assert "setup_ref_value" not in clear_node
+    assert clear_node["attrs"][1][2] is None
+
+    legacy_pat_nodes = [n for n in set_attr_nodes if n["attrs"][1][1] == "pattern"]
+    assert len(legacy_pat_nodes) == 1
+    assert set(legacy_pat_nodes[0].keys()) == expected_legacy_keys

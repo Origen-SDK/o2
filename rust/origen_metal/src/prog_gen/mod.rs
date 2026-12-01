@@ -20,6 +20,7 @@ pub use flow_manager::FlowManager;
 use model::load_test_from_lib;
 pub use model::Bin;
 pub use model::BinType;
+pub use model::CollectionSetupRefMeta;
 pub use model::FlowCondition;
 pub use model::FlowID;
 pub use model::GroupType;

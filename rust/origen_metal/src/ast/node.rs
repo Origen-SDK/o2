@@ -18,7 +18,7 @@ pub struct Node<T> {
     #[serde(skip)]
     list_form: bool,
     /// Optional typed setupRef payload attached to a `PGM::SetAttr` node.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     setup_ref_value: Option<Box<crate::prog_gen::SetupRefValue>>,
     pub meta: Option<Meta>,
     pub children: Vec<Box<Node<T>>>,
@@ -800,6 +800,32 @@ mod tests {
             .join()
             .unwrap()?;
         assert_eq!(visited, depth + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn node_serialization_preserves_setup_ref_payload_and_legacy_shape() -> Result<()> {
+        use crate::prog_gen::{SetupRefValue, PGM};
+
+        let legacy = node!(PGM::SetAttr, 1, "customRef".to_string(), None, false);
+        let legacy_json = serde_json::to_value(&legacy)?;
+        let legacy_obj = legacy_json.as_object().unwrap();
+        assert_eq!(legacy_obj.len(), 4);
+        assert!(legacy_obj.contains_key("attrs"));
+        assert!(legacy_obj.contains_key("info"));
+        assert!(legacy_obj.contains_key("meta"));
+        assert!(legacy_obj.contains_key("children"));
+        assert!(!legacy_obj.contains_key("setup_ref_value"));
+
+        let typed = node!(PGM::SetAttr, 1, "customRef".to_string(), None, false)
+            .with_setup_ref_value(SetupRefValue::setup_ref("pkg.AstValue")?);
+        let typed_json = serde_json::to_value(&typed)?;
+        let typed_obj = typed_json.as_object().unwrap();
+        assert_eq!(typed_obj.len(), 5);
+        assert_eq!(
+            typed_obj.get("setup_ref_value"),
+            Some(&serde_json::json!({ "Single": { "reference": "pkg.AstValue" } }))
+        );
         Ok(())
     }
 }

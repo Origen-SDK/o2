@@ -413,15 +413,13 @@ impl Model {
                 test_id
             );
         }
-        let coerced = {
+        let updated_setup_refs = {
             let inv = &self.test_invocations[&inv_id];
             let test = &self.tests[&test_id];
             inv.prepare_invocation_setup_refs_for_test(test)?
         };
         let inv = self.test_invocations.get_mut(&inv_id).unwrap();
-        for (name, value) in coerced {
-            inv.setup_refs.insert(name, value);
-        }
+        inv.setup_refs = updated_setup_refs;
         inv.test_id = Some(test_id);
         let test = self.tests.get_mut(&test_id).unwrap();
         test.test_id = Some(inv_id);
