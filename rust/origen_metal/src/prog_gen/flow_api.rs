@@ -51,14 +51,15 @@ pub fn define_test_invocation(
 
 /// Defines a new unnamed test invocation in the AST, returning its ID.
 /// Its public name is preserved (e.g. `"_"` for IG-XL flow lines), while its unnamed state is
-/// tracked separately so renderers can distinguish it from an explicitly named invocation.
+/// tracked as internal, non-serialized node metadata (`Node::unnamed()`) on a standard
+/// `PGM::DefTestInv` node so renderers can distinguish it from an explicitly named invocation.
 pub fn define_unnamed_test_invocation(
     name: &str,
     tester: &SupportedTester,
     meta: Option<Meta>,
 ) -> Result<usize> {
     let id = crate::PROG_GEN_CONFIG.generate_unique_id();
-    let n = node!(PGM::DefUnnamedTestInv, id, name.to_owned(), tester.to_owned(); meta);
+    let n = node!(PGM::DefTestInv, id, name.to_owned(), tester.to_owned(); meta).with_unnamed(true);
     FLOW.push(n)?;
     Ok(id)
 }

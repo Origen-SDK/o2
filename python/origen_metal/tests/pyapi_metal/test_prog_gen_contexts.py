@@ -1,5 +1,6 @@
 """Tests for exception-safe program-generation context managers."""
 
+import pickle
 import pytest
 import origen_metal._origen_metal as om
 
@@ -488,6 +489,26 @@ def test_ultraflex_direct_flow_line_preserves_name_and_parameter(tmp_path, basic
     flow_line = igxl.new_flow_line()
     assert flow_line.name == "_"
     interface.add_test(flow_line)
+
+    raw_ast = pickle.loads(bytes(om.prog_gen.ast()))
+    def_nodes = [
+        child
+        for child in raw_ast["children"]
+        if isinstance(child.get("attrs"), tuple) and child["attrs"][0] == "DefTestInv"
+    ]
+    test_nodes = [
+        child
+        for child in raw_ast["children"]
+        if isinstance(child.get("attrs"), tuple) and child["attrs"][0] == "Test"
+    ]
+    assert len(def_nodes) == 1
+    assert len(test_nodes) == 1
+    inv_id = test_nodes[0]["attrs"][1][0]
+    assert def_nodes[0]["attrs"] == ("DefTestInv", [inv_id, "_", ("ULTRAFLEX",)])
+    assert set(def_nodes[0].keys()) == {"attrs", "children", "info", "meta"}
+    assert "unnamed" not in def_nodes[0]
+    assert "DefUnnamedTestInv" not in om.prog_gen.ast_str()
+
     om.prog_gen.end_flow(refs)
 
     out_dir = tmp_path / ("basic" if basic_flow_tables else "classic")
@@ -566,6 +587,138 @@ def test_ultraflex_basic_flow_tables_cross_flow_string_calls(
     else:
         assert (out_dir / "library_instances.txt").exists()
         assert "\tlibrary_instances,external_instances\tconsumer_flow\t" in job_list
+
+
+@pytest.mark.parametrize("alpha_first", [True, False])
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_basic_flow_tables_local_collision_with_later_flow(
+    tmp_path, alpha_first, basic_flow_tables
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    def build_alpha():
+        refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+        igxl.new_custom_test_instance(
+            "shared",
+            "Alpha.Routine",
+            proc_type=".NET",
+        )
+        interface.add_test("shared")
+        igxl.new_job(
+            "job_alpha",
+            instances=["alpha_instances"],
+            flows="alpha_flow",
+        )
+        om.prog_gen.end_flow(refs)
+
+    def build_beta():
+        refs = om.prog_gen.start_new_flow("beta", None, None, None)
+        beta_shared = igxl.new_custom_test_instance(
+            "shared",
+            "Beta.Routine",
+            proc_type=".NET",
+        )
+        interface.add_test(beta_shared)
+        igxl.new_job(
+            "job_beta",
+            instances=["beta_instances"],
+            flows="beta_flow",
+        )
+        om.prog_gen.end_flow(refs)
+
+    if alpha_first:
+        build_alpha()
+        build_beta()
+    else:
+        build_beta()
+        build_alpha()
+
+    out_dir = tmp_path / f"{'alpha_first' if alpha_first else 'beta_first'}_{basic_flow_tables}"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    alpha_lines = [
+        line.split("\t")
+        for line in open(out_dir / "alpha_flow.txt").read().splitlines()
+    ]
+    beta_lines = [
+        line.split("\t")
+        for line in open(out_dir / "beta_flow.txt").read().splitlines()
+    ]
+    job_list = open(out_dir / "global.txt").read()
+
+    if basic_flow_tables:
+        assert not (out_dir / "alpha_instances.txt").exists()
+        assert not (out_dir / "beta_instances.txt").exists()
+        alpha_row = next(r for r in alpha_lines[4:] if r[6] == "Test" and r[7] == "shared")
+        assert alpha_row[37] == ".NET"
+        assert alpha_row[38] == "Alpha.Routine"
+        expected_beta_param = "shared_v2" if alpha_first else "shared_v1"
+        beta_row = next(r for r in beta_lines[4:] if r[6] == "Test" and r[7] == expected_beta_param)
+        assert beta_row[37] == ".NET"
+        assert beta_row[38] == "Beta.Routine"
+        assert "alpha_instances" not in job_list
+        assert "beta_instances" not in job_list
+    else:
+        assert (out_dir / "alpha_instances.txt").exists()
+        assert (out_dir / "beta_instances.txt").exists()
+        assert "\talpha_instances\talpha_flow\t" in job_list
+        assert "\tbeta_instances\tbeta_flow\t" in job_list
+
+
+def test_ultraflex_basic_flow_tables_cross_flow_job_sheet_disambiguation(tmp_path):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("consumer_alpha", None, None, None)
+    interface.add_test("shared")
+    igxl.new_job(
+        "job_alpha",
+        instances=["lib_alpha_instances"],
+        flows="consumer_alpha_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer_beta", None, None, None)
+    interface.add_test("shared")
+    igxl.new_job(
+        "job_beta",
+        instances=["lib_beta_instances"],
+        flows="consumer_beta_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("lib_alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("lib_beta", None, None, None)
+    igxl.new_custom_test_instance("shared", "Beta.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    out_dir = tmp_path / "basic"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    ca_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_alpha_flow.txt").read().splitlines()
+    ]
+    cb_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_beta_flow.txt").read().splitlines()
+    ]
+    ca_row = next(r for r in ca_lines[4:] if r[6] == "Test" and r[7] == "shared")
+    cb_row = next(r for r in cb_lines[4:] if r[6] == "Test" and r[7] == "shared")
+    assert (ca_row[37], ca_row[38]) == (".NET", "Alpha.Routine")
+    assert (cb_row[37], cb_row[38]) == (".NET", "Beta.Routine")
 
 
 @pytest.mark.parametrize("basic_flow_tables", [False, True])

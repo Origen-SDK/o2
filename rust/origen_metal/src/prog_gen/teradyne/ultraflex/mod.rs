@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use flow::{collect_wait_flags, FlowGenerator};
+use flow::{collect_job_bindings, collect_wait_flags, FlowGenerator, JobSheetBinding};
 use patterns::write_referenced_list;
 use resources::{ResourceGenerator, ResourceRow};
 
@@ -185,6 +185,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
                     false,
                     blank_unnamed_tname,
                     None,
+                    None,
                 )?;
                 model = next_model;
                 generated.append(&mut files);
@@ -218,6 +219,7 @@ fn render_flow(
         PROG_GEN_CONFIG.ultraflex_basic_flow_tables(),
         PROG_GEN_CONFIG.ultraflex_blank_unnamed_tname(),
         None,
+        None,
     )
 }
 
@@ -230,8 +232,10 @@ fn render_basic_flows(
     blank_unnamed_tname: bool,
 ) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
     let mut effective_wait_flags = HashMap::new();
+    let mut job_bindings = vec![];
     for (_, ast) in processed_flows {
         collect_wait_flags(ast, &mut effective_wait_flags);
+        collect_job_bindings(ast, &mut job_bindings);
     }
     let mut generated = vec![];
     let mut resource_rows = vec![];
@@ -245,6 +249,7 @@ fn render_basic_flows(
             true,
             blank_unnamed_tname,
             Some(&effective_wait_flags),
+            Some(&job_bindings),
         )?;
         model = next_model;
         generated.append(&mut files);
@@ -264,8 +269,17 @@ fn render_flow_as(
     basic: bool,
     blank_unnamed_tname: bool,
     effective_wait_flags: Option<&HashMap<usize, Vec<String>>>,
+    job_bindings: Option<&[JobSheetBinding]>,
 ) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
-    let mut generator = FlowGenerator::with_options(model, blank_unnamed_tname);
+    let bindings = match job_bindings {
+        Some(bindings) => bindings.to_vec(),
+        None => {
+            let mut collected = vec![];
+            collect_job_bindings(ast, &mut collected);
+            collected
+        }
+    };
+    let mut generator = FlowGenerator::with_context(model, blank_unnamed_tname, bindings);
     ast.process(&mut generator)?;
 
     let flow_path = output_dir.join(format!("{}_flow.txt", flow_name));

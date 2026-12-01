@@ -31,11 +31,6 @@ pub enum PGM {
     /// this doesn't actually add it to the test flow, that must be done via a PGMTest node
     ///            ID,    Name,     Tester
     DefTestInv(usize, String, SupportedTester),
-    /// Defines a new unnamed test invocation in the AST, carrying its public placeholder name
-    /// separately from the unnamed state so renderers can distinguish an unnamed flow line from
-    /// an explicitly named invocation.
-    ///                   ID,    Name,     Tester
-    DefUnnamedTestInv(usize, String, SupportedTester),
     /// Assign an existing test to an existing invocation
     ///                 InvID  TestID
     AssignTestToInv(usize, usize),

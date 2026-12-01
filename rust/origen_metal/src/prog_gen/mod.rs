@@ -19,10 +19,11 @@ pub use flow_manager::FlowManager;
 
 /// The placeholder name of an IG-XL flow line created without an explicit name, e.g. by the IGXL
 /// tester API's `new_flow_line()`. Unnamed invocations are recorded via
-/// `flow_api::define_unnamed_test_invocation` (or `PGM::DefUnnamedTestInv`) so their public name
-/// stays `"_"` while renderers can distinguish them from invocations explicitly named `"_"` or
-/// `""`. In classic mode by default, unnamed flow lines render `"_"` in TName; in Basic mode (or
-/// when `blank_unnamed_tname` is enabled), their TName fallback is left blank.
+/// `flow_api::define_unnamed_test_invocation` (which sets non-serialized `Node::unnamed()`
+/// metadata on a standard `PGM::DefTestInv` node) so their public name and AST tag stay unchanged
+/// while renderers can distinguish them from invocations explicitly named `"_"` or `""`. In
+/// classic mode by default, unnamed flow lines render `"_"` in TName; in Basic mode (or when
+/// `blank_unnamed_tname` is enabled), their TName fallback is left blank.
 pub const UNNAMED_FLOW_LINE: &str = "_";
 use model::load_test_from_lib;
 pub use model::Bin;

@@ -550,11 +550,11 @@ fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
     let unnamed = crate::prog_gen::UNNAMED_FLOW_LINE.to_string();
     let flow = node!(PGM::Flow, "tnames".to_string() =>
         node!(PGM::DefTest, 1, "unnamed_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
-        node!(PGM::DefUnnamedTestInv, 2, unnamed.clone(), SupportedTester::ULTRAFLEX),
+        node!(PGM::DefTestInv, 2, unnamed.clone(), SupportedTester::ULTRAFLEX).with_unnamed(true),
         node!(PGM::AssignTestToInv, 2, 1),
         node!(PGM::DefSubTest, 1, "lim1".to_string(), Some(1001), None, None),
         node!(PGM::DefTest, 3, "given_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
-        node!(PGM::DefUnnamedTestInv, 4, unnamed.clone(), SupportedTester::ULTRAFLEX),
+        node!(PGM::DefTestInv, 4, unnamed.clone(), SupportedTester::ULTRAFLEX).with_unnamed(true),
         node!(PGM::AssignTestToInv, 4, 3),
         node!(PGM::SetAttr, 4, "tname".to_string(), Some(ParamValue::String("given_tname".to_string())), false),
         node!(PGM::DefTest, 5, "named_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
@@ -564,7 +564,7 @@ fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
         node!(PGM::DefTestInv, 8, "_".to_string(), SupportedTester::ULTRAFLEX),
         node!(PGM::AssignTestToInv, 8, 7),
         // Direct unnamed flow line with no test instance attached
-        node!(PGM::DefUnnamedTestInv, 9, unnamed, SupportedTester::ULTRAFLEX),
+        node!(PGM::DefTestInv, 9, unnamed, SupportedTester::ULTRAFLEX).with_unnamed(true),
         // Explicitly empty invocation name (with and without an attached test instance)
         node!(PGM::DefTest, 10, "explicit_empty_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
         node!(PGM::DefTestInv, 11, "".to_string(), SupportedTester::ULTRAFLEX),
@@ -595,6 +595,7 @@ fn an_unnamed_flow_line_leaves_its_tname_blank() -> Result<()> {
             "tnames",
             basic,
             blank_unnamed_tname,
+            None,
             None,
         )?;
         Ok(std::fs::read_to_string(dir.path().join("tnames_flow.txt"))?)
@@ -712,7 +713,7 @@ fn renders_a_basic_flow_table_with_its_test_instances_inline() -> Result<()> {
         )?;
         let dir = tempdir()?;
         let (_, files, _, _) =
-            render_flow_as(&ast, dir.path(), model, "basic", basic, basic, None)?;
+            render_flow_as(&ast, dir.path(), model, "basic", basic, basic, None, None)?;
         Ok((dir, files))
     };
     let (classic_dir, _) = render(false)?;
@@ -886,6 +887,7 @@ fn wait_flags_in_resources_and_later_flows_preserve_classic_and_stay_consistent_
         false,
         false,
         None,
+        None,
     )?;
     let inst_sheet = std::fs::read_to_string(classic_dir.path().join("res_flags_instances.txt"))?;
     let inst_rows: HashMap<&str, Vec<&str>> = inst_sheet
@@ -951,6 +953,7 @@ fn wait_flags_in_resources_and_later_flows_preserve_classic_and_stay_consistent_
         false,
         false,
         None,
+        None,
     )?;
     let (ast2, model) = process_flow(&src2, model, SupportedTester::ULTRAFLEX, true)?;
     let (_, _, _, _) = render_flow_as(
@@ -960,6 +963,7 @@ fn wait_flags_in_resources_and_later_flows_preserve_classic_and_stay_consistent_
         "flow2",
         false,
         false,
+        None,
         None,
     )?;
     let classic_inst = std::fs::read_to_string(classic_multi.path().join("flow1_instances.txt"))?;
@@ -1011,7 +1015,16 @@ fn basic_flow_table_inlines_local_instances_called_by_name_and_keeps_external_pa
         true,
     )?;
     let dir = tempdir()?;
-    render_flow_as(&ast, dir.path(), model, "by_name_flow", true, true, None)?;
+    render_flow_as(
+        &ast,
+        dir.path(),
+        model,
+        "by_name_flow",
+        true,
+        true,
+        None,
+        None,
+    )?;
 
     let rendered = std::fs::read_to_string(dir.path().join("by_name_flow_flow.txt"))?;
     let rows: Vec<Vec<&str>> = rendered
@@ -1092,6 +1105,313 @@ fn basic_flow_table_resolves_string_calls_across_flows_in_either_order() -> Resu
             .expect("external_only row");
         assert!(external[37..179].iter().all(|field| field.is_empty()));
     }
+    Ok(())
+}
+
+#[test]
+fn unnamed_test_invocation_preserves_def_test_inv_ast_and_exhaustive_pgm_enum() -> Result<()> {
+    // Exhaustive match over PGM without a wildcard arm verifies no public enum variant was added.
+    fn assert_exhaustive_pgm(pgm: &PGM) -> bool {
+        match pgm {
+            PGM::Nil
+            | PGM::TesterEq(_)
+            | PGM::TesterNeq(_)
+            | PGM::Flow(_)
+            | PGM::SubFlow(_, _)
+            | PGM::DefTest(_, _, _, _, _)
+            | PGM::AssignTestToInv(_, _)
+            | PGM::DefTestCollectionItem(_, _, _, _, _)
+            | PGM::SetAttr(_, _, _, _)
+            | PGM::SetLimit(_, _, _, _)
+            | PGM::DefSubTest(_, _, _, _, _)
+            | PGM::Test(_, _)
+            | PGM::TestStr(_, _, _, _, _)
+            | PGM::PatternGroup(_, _, _, _)
+            | PGM::PushPattern(_, _, _)
+            | PGM::Render(_)
+            | PGM::Log(_)
+            | PGM::Group(_, _, _, _)
+            | PGM::Condition(_)
+            | PGM::Cz(_, _, _)
+            | PGM::DefBin(_, _, _, _, _)
+            | PGM::Bin(_, _, _)
+            | PGM::OnFailed(_)
+            | PGM::OnPassed(_)
+            | PGM::Resources
+            | PGM::ResourcesKeepFlows
+            | PGM::FlowDataOnly
+            | PGM::Volatile(_)
+            | PGM::SetFlag(_, _, _)
+            | PGM::SetDefaultFlagState(_, _)
+            | PGM::Continue
+            | PGM::Delayed
+            | PGM::Else
+            | PGM::Whenever
+            | PGM::WheneverAny
+            | PGM::WheneverAll
+            | PGM::Enable(_)
+            | PGM::Disable(_)
+            | PGM::ResourcesFilename(_, _)
+            | PGM::BypassSubFlows
+            | PGM::FlowDescription(_)
+            | PGM::FlowNameOverride(_)
+            | PGM::Namespace(_)
+            | PGM::Uniqueness(_)
+            | PGM::IGXLSetWaitFlags(_, _)
+            | PGM::IGXLResource(_)
+            | PGM::IGXLResourcesFilename(_, _)
+            | PGM::FlowData(_)
+            | PGM::Variable(_, _, _)
+            | PGM::Unknown(_, _)
+            | PGM::Comment(_)
+            | PGM::Wait(_)
+            | PGM::SetVariable(_, _)
+            | PGM::OutputVariable(_)
+            | PGM::InputVariable(_)
+            | PGM::LocalFlag(_)
+            | PGM::LocalVariable(_)
+            | PGM::Parameter(_, _, _)
+            | PGM::Synchronize
+            | PGM::Label(_)
+            | PGM::Goto(_)
+            | PGM::OnError(_)
+            | PGM::Call(_, _)
+            | PGM::Loop(_, _, _, _)
+            | PGM::Report(_, _)
+            | PGM::Assertion(_, _)
+            | PGM::Callback(_, _) => false,
+            PGM::DefTestInv(_, _, _) => true,
+        }
+    }
+
+    let plain = node!(
+        PGM::DefTestInv,
+        1,
+        crate::prog_gen::UNNAMED_FLOW_LINE.to_string(),
+        SupportedTester::ULTRAFLEX
+    );
+    let unnamed = plain.clone().with_unnamed(true);
+    assert!(!plain.unnamed());
+    assert!(unnamed.unnamed());
+    assert!(assert_exhaustive_pgm(&unnamed.attrs));
+    // Internal unnamed flag must not alter serialized AST output.
+    assert_eq!(plain.to_pickle(), unnamed.to_pickle());
+    assert_eq!(plain.to_string(), unnamed.to_string());
+    Ok(())
+}
+
+#[test]
+fn basic_flow_table_preserves_local_string_binding_when_later_flow_reuses_name() -> Result<()> {
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+    for alpha_first in [true, false] {
+        let alpha = node!(PGM::Flow, "alpha".to_string() =>
+            node!(PGM::DefTest, 1, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+            node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+            node!(PGM::SetAttr, 1, "proc_name".to_string(), any("Alpha.Routine"), false),
+            node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("alpha_call"), None, None, Some(10)),
+            node!(PGM::IGXLResource, IGXLResource {
+                kind: IGXLResourceKind::Jobs,
+                name: "job_alpha".to_string(),
+                values: IndexMap::from([
+                    ("instances".to_string(), vec!["alpha_instances".to_string()]),
+                    ("flows".to_string(), vec!["alpha_flow".to_string()]),
+                ]),
+            })
+        );
+        let beta = node!(PGM::Flow, "beta".to_string() =>
+            node!(PGM::DefTest, 2, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+            node!(PGM::SetAttr, 2, "proc_type".to_string(), any(".NET"), false),
+            node!(PGM::SetAttr, 2, "proc_name".to_string(), any("Beta.Routine"), false),
+            node!(PGM::DefTestInv, 3, crate::prog_gen::UNNAMED_FLOW_LINE.to_string(), SupportedTester::ULTRAFLEX).with_unnamed(true),
+            node!(PGM::AssignTestToInv, 3, 2),
+            node!(PGM::Test, 3, FlowID::from_str("beta_call")),
+            node!(PGM::IGXLResource, IGXLResource {
+                kind: IGXLResourceKind::Jobs,
+                name: "job_beta".to_string(),
+                values: IndexMap::from([
+                    ("instances".to_string(), vec!["beta_instances".to_string()]),
+                    ("flows".to_string(), vec!["beta_flow".to_string()]),
+                ]),
+            })
+        );
+        let mut alpha_src = crate::ast::AST::new();
+        alpha_src.start(alpha);
+        let mut beta_src = crate::ast::AST::new();
+        beta_src.start(beta);
+
+        let ordered: Vec<(&str, &crate::ast::AST<PGM>)> = if alpha_first {
+            vec![("alpha", &alpha_src), ("beta", &beta_src)]
+        } else {
+            vec![("beta", &beta_src), ("alpha", &alpha_src)]
+        };
+
+        let mut model = Model::new(SupportedTester::ULTRAFLEX);
+        let mut processed = vec![];
+        for (name, src) in ordered {
+            let (ast, next_model) = process_flow(src, model, SupportedTester::ULTRAFLEX, true)?;
+            model = next_model;
+            processed.push((name.to_string(), ast));
+        }
+        let dir = tempdir()?;
+        render_basic_flows(&processed, dir.path(), model, true)?;
+
+        let alpha_rendered = std::fs::read_to_string(dir.path().join("alpha_flow.txt"))?;
+        let alpha_row = find_flow_row(&alpha_rendered, "Test", "shared");
+        // find_flow_row skips the leading tab, so Type=36, Name=37
+        assert_eq!(alpha_row[36], ".NET", "alpha_first={}", alpha_first);
+        assert_eq!(
+            alpha_row[37], "Alpha.Routine",
+            "alpha_first={}",
+            alpha_first
+        );
+
+        let beta_rendered = std::fs::read_to_string(dir.path().join("beta_flow.txt"))?;
+        let expected_beta_param = if alpha_first {
+            "shared_v2"
+        } else {
+            "shared_v1"
+        };
+        let beta_row = find_flow_row(&beta_rendered, "Test", expected_beta_param);
+        assert_eq!(beta_row[36], ".NET", "alpha_first={}", alpha_first);
+        assert_eq!(beta_row[37], "Beta.Routine", "alpha_first={}", alpha_first);
+    }
+    Ok(())
+}
+
+#[test]
+fn basic_flow_table_disambiguates_cross_flow_string_calls_using_consuming_job_sheets() -> Result<()>
+{
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+    let lib_alpha = node!(PGM::Flow, "lib_alpha".to_string() =>
+        node!(PGM::DefTest, 1, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+        node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+        node!(PGM::SetAttr, 1, "proc_name".to_string(), any("Alpha.Routine"), false)
+    );
+    let lib_beta = node!(PGM::Flow, "lib_beta".to_string() =>
+        node!(PGM::DefTest, 2, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+        node!(PGM::SetAttr, 2, "proc_type".to_string(), any(".NET"), false),
+        node!(PGM::SetAttr, 2, "proc_name".to_string(), any("Beta.Routine"), false)
+    );
+    let consumer_alpha = node!(PGM::Flow, "consumer_alpha".to_string() =>
+        node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("ca"), None, None, Some(10)),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_alpha".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["lib_alpha_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_alpha_flow".to_string()]),
+            ]),
+        })
+    );
+    let consumer_beta = node!(PGM::Flow, "consumer_beta".to_string() =>
+        node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("cb"), None, None, Some(20)),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_beta".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["lib_beta_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_beta_flow".to_string()]),
+            ]),
+        })
+    );
+    let consumer_gated = node!(PGM::Flow, "consumer_gated".to_string() =>
+        node!(PGM::Condition, FlowCondition::IfJob(vec!["job_gated_a".to_string()]) =>
+            node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("cg_a"), None, None, Some(30))
+        ),
+        node!(PGM::Condition, FlowCondition::IfJob(vec!["job_gated_b".to_string()]) =>
+            node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("cg_b"), None, None, Some(40))
+        ),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_gated_a".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["lib_alpha_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_gated_flow".to_string()]),
+            ]),
+        }),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_gated_b".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["lib_beta_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_gated_flow".to_string()]),
+            ]),
+        })
+    );
+    let consumer_external = node!(PGM::Flow, "consumer_external".to_string() =>
+        node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("ce"), None, None, Some(50)),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_ext".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["external_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_external_flow".to_string()]),
+            ]),
+        })
+    );
+    let consumer_ambiguous = node!(PGM::Flow, "consumer_ambiguous".to_string() =>
+        node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("camb"), None, None, Some(60)),
+        node!(PGM::IGXLResource, IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_both".to_string(),
+            values: IndexMap::from([
+                ("instances".to_string(), vec!["lib_alpha_instances".to_string(), "lib_beta_instances".to_string()]),
+                ("flows".to_string(), vec!["consumer_ambiguous_flow".to_string()]),
+            ]),
+        })
+    );
+
+    let flow_defs = [
+        ("consumer_alpha", consumer_alpha),
+        ("consumer_beta", consumer_beta),
+        ("consumer_gated", consumer_gated),
+        ("consumer_external", consumer_external),
+        ("consumer_ambiguous", consumer_ambiguous),
+        ("lib_alpha", lib_alpha),
+        ("lib_beta", lib_beta),
+    ];
+    let mut model = Model::new(SupportedTester::ULTRAFLEX);
+    let mut processed = vec![];
+    for (name, root) in flow_defs {
+        let mut src = crate::ast::AST::new();
+        src.start(root);
+        let (ast, next_model) = process_flow(&src, model, SupportedTester::ULTRAFLEX, true)?;
+        model = next_model;
+        processed.push((name.to_string(), ast));
+    }
+
+    let dir = tempdir()?;
+    render_basic_flows(&processed, dir.path(), model, true)?;
+
+    let ca = std::fs::read_to_string(dir.path().join("consumer_alpha_flow.txt"))?;
+    let ca_row = find_flow_row(&ca, "Test", "shared");
+    assert_eq!((ca_row[36], ca_row[37]), (".NET", "Alpha.Routine"));
+
+    let cb = std::fs::read_to_string(dir.path().join("consumer_beta_flow.txt"))?;
+    let cb_row = find_flow_row(&cb, "Test", "shared");
+    assert_eq!((cb_row[36], cb_row[37]), (".NET", "Beta.Routine"));
+
+    let cg = std::fs::read_to_string(dir.path().join("consumer_gated_flow.txt"))?;
+    let cg_rows: Vec<Vec<&str>> = cg
+        .lines()
+        .skip(4)
+        .map(|line| line.split('\t').skip(1).collect())
+        .filter(|cols: &Vec<&str>| cols[5] == "Test" && cols[6] == "shared")
+        .collect();
+    assert_eq!(cg_rows.len(), 2);
+    assert_eq!(cg_rows[0][2], "JOB_GATED_A");
+    assert_eq!((cg_rows[0][36], cg_rows[0][37]), (".NET", "Alpha.Routine"));
+    assert_eq!(cg_rows[1][2], "JOB_GATED_B");
+    assert_eq!((cg_rows[1][36], cg_rows[1][37]), (".NET", "Beta.Routine"));
+
+    let ce = std::fs::read_to_string(dir.path().join("consumer_external_flow.txt"))?;
+    let ce_row = find_flow_row(&ce, "Test", "shared");
+    assert!(ce_row[36..178].iter().all(|field| field.is_empty()));
+
+    let camb = std::fs::read_to_string(dir.path().join("consumer_ambiguous_flow.txt"))?;
+    let camb_row = find_flow_row(&camb, "Test", "shared");
+    assert!(camb_row[36..178].iter().all(|field| field.is_empty()));
+
     Ok(())
 }
 
