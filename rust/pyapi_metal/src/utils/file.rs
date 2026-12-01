@@ -63,16 +63,13 @@ pub(crate) fn write_files_with_digests(
         return Ok(vec![]);
     }
 
-    let base_dir = if prepared.iter().any(|(path, _)| !path.is_absolute()) {
-        Some(std::env::current_dir().map_err(|e| {
-            origen_metal::Error::new(&format!("Failed to determine current directory: {}", e))
-        })?)
-    } else {
-        None
-    };
+    let mut anchored: Vec<(PathBuf, PathBuf, Vec<u8>)> = Vec::with_capacity(prepared.len());
+    for (display_path, bytes) in prepared {
+        let io_path = origen_metal::utils::file::anchor_path(&display_path, None)?;
+        anchored.push((display_path, io_path, bytes));
+    }
 
-    let results = py.allow_threads(|| {
-        origen_metal::utils::file::write_files_with_digests_with_base(prepared, base_dir.as_deref())
-    })?;
+    let results = py
+        .allow_threads(|| origen_metal::utils::file::write_anchored_files_with_digests(anchored))?;
     Ok(results)
 }

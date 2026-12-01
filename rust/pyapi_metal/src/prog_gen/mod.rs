@@ -182,23 +182,16 @@ fn render_program_for(
         }
     };
     let output_dir = Path::new(output_dir).to_path_buf();
-    let base_dir =
-        if !output_dir.is_absolute() {
-            Some(std::env::current_dir().map_err(|e| {
-                Error::new(&format!("Failed to determine current directory: {}", e))
-            })?)
-        } else {
-            None
-        };
+    let io_output_dir = origen_metal::utils::file::anchor_output_dir(&output_dir, None)?;
     let mut config = origen_metal::PROG_GEN_CONFIG.snapshot();
     if let Some(enabled) = flow_visualization {
         config.flow_visualization_enabled = enabled;
     }
     let result = py.allow_threads(|| {
-        origen_metal::prog_gen::render_program_with_config_and_base(
+        origen_metal::prog_gen::render_program_with_config_and_io_dir(
             t,
             &output_dir,
-            base_dir.as_deref(),
+            &io_output_dir,
             &config,
         )
     });
@@ -229,23 +222,16 @@ fn render_program_for_with_digests(
         }
     };
     let output_dir = Path::new(output_dir).to_path_buf();
-    let base_dir =
-        if !output_dir.is_absolute() {
-            Some(std::env::current_dir().map_err(|e| {
-                Error::new(&format!("Failed to determine current directory: {}", e))
-            })?)
-        } else {
-            None
-        };
+    let io_output_dir = origen_metal::utils::file::anchor_output_dir(&output_dir, None)?;
     let mut config = origen_metal::PROG_GEN_CONFIG.snapshot();
     if let Some(enabled) = flow_visualization {
         config.flow_visualization_enabled = enabled;
     }
     let result = py.allow_threads(|| {
-        origen_metal::prog_gen::render_program_with_digests_and_config_and_base(
+        origen_metal::prog_gen::render_program_with_digests_and_config_and_io_dir(
             t,
             &output_dir,
-            base_dir.as_deref(),
+            &io_output_dir,
             &config,
         )
     });

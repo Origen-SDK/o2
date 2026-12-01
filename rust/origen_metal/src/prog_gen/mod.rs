@@ -33,6 +33,9 @@ pub use model::PatternGroupType;
 pub use model::PatternReferenceType;
 pub use model::PatternType;
 pub use model::Test;
+
+#[cfg(test)]
+pub(crate) static FLOW_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 pub use model::TestCollection;
 pub use model::TestCollectionItem;
 pub use model::Variable;
@@ -166,15 +169,28 @@ pub fn render_program_with_config_and_base(
     base_dir: Option<&Path>,
     config: &config::ConfigSnapshot,
 ) -> crate::Result<(Vec<PathBuf>, Model)> {
+    let io_output_dir = crate::utils::file::anchor_output_dir(output_dir, base_dir)?;
+    render_program_with_config_and_io_dir(tester, output_dir, &io_output_dir, config)
+}
+
+/// Renders the current test program using a pre-captured `ConfigSnapshot` and a pre-anchored
+/// absolute `io_output_dir` for locking and file I/O while preserving the caller-supplied
+/// `output_dir` spelling in returned paths.
+pub fn render_program_with_config_and_io_dir(
+    tester: SupportedTester,
+    output_dir: &Path,
+    io_output_dir: &Path,
+    config: &config::ConfigSnapshot,
+) -> crate::Result<(Vec<PathBuf>, Model)> {
     let (files, model) = match tester {
         SupportedTester::V93KSMT7 => {
-            advantest::smt7::render_internal(output_dir, base_dir, config, false)?
+            advantest::smt7::render_internal(output_dir, io_output_dir, config, false)?
         }
         SupportedTester::V93KSMT8 => {
-            advantest::smt8::render_internal(output_dir, base_dir, config, false)?
+            advantest::smt8::render_internal(output_dir, io_output_dir, config, false)?
         }
         SupportedTester::ULTRAFLEX => {
-            teradyne::ultraflex::render_internal(output_dir, base_dir, config, false)?
+            teradyne::ultraflex::render_internal(output_dir, io_output_dir, config, false)?
         }
         _ => (vec![], Model::new(tester)),
     };
@@ -214,15 +230,27 @@ pub fn render_program_with_digests_and_config_and_base(
     base_dir: Option<&Path>,
     config: &config::ConfigSnapshot,
 ) -> crate::Result<(Vec<(PathBuf, String)>, Model)> {
+    let io_output_dir = crate::utils::file::anchor_output_dir(output_dir, base_dir)?;
+    render_program_with_digests_and_config_and_io_dir(tester, output_dir, &io_output_dir, config)
+}
+
+/// Renders the current test program using a pre-captured `ConfigSnapshot` and a pre-anchored
+/// absolute `io_output_dir`, returning `(path, sha256_hex)` pairs sorted by path.
+pub fn render_program_with_digests_and_config_and_io_dir(
+    tester: SupportedTester,
+    output_dir: &Path,
+    io_output_dir: &Path,
+    config: &config::ConfigSnapshot,
+) -> crate::Result<(Vec<(PathBuf, String)>, Model)> {
     let (files, model) = match tester {
         SupportedTester::V93KSMT7 => {
-            advantest::smt7::render_internal(output_dir, base_dir, config, true)?
+            advantest::smt7::render_internal(output_dir, io_output_dir, config, true)?
         }
         SupportedTester::V93KSMT8 => {
-            advantest::smt8::render_internal(output_dir, base_dir, config, true)?
+            advantest::smt8::render_internal(output_dir, io_output_dir, config, true)?
         }
         SupportedTester::ULTRAFLEX => {
-            teradyne::ultraflex::render_internal(output_dir, base_dir, config, true)?
+            teradyne::ultraflex::render_internal(output_dir, io_output_dir, config, true)?
         }
         _ => (vec![], Model::new(tester)),
     };

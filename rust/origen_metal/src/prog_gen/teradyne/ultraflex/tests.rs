@@ -466,6 +466,92 @@ fn supports_independent_resource_sheet_names() -> Result<()> {
 }
 
 #[test]
+fn preserves_explicit_absolute_resource_sheet_under_relative_output_root() -> Result<()> {
+    let _guard = crate::prog_gen::FLOW_TEST_LOCK.lock();
+    let dir = tempdir()?;
+    let base_dir = dir.path();
+    let rel_out = Path::new("rel-output");
+    let abs_sheet = base_dir.join(rel_out).join("absolute-specs.txt");
+    let abs_sheet_str = abs_sheet.to_string_lossy().to_string();
+
+    crate::FLOW.reset();
+    crate::FLOW.start("main")?;
+    crate::prog_gen::flow_api::set_igxl_resources_filename(
+        IGXLResourceKind::References,
+        abs_sheet_str.clone(),
+        None,
+    )?;
+    crate::prog_gen::flow_api::define_igxl_resource(
+        "references".to_string(),
+        "library.xla".to_string(),
+        IndexMap::from([("comment".to_string(), vec!["shared library".to_string()])]),
+        None,
+    )?;
+    crate::FLOW.end()?;
+
+    let config = crate::PROG_GEN_CONFIG.snapshot();
+
+    // Path-only API: explicitly absolute sheet path must stay absolute even though it resides
+    // beneath the anchored relative output root, while flow sheets remain relative.
+    let (plain_paths, _) = crate::prog_gen::render_program_with_config_and_base(
+        SupportedTester::ULTRAFLEX,
+        rel_out,
+        Some(base_dir),
+        &config,
+    )?;
+    assert!(
+        plain_paths.contains(&abs_sheet),
+        "expected absolute resource sheet {} in path-only output {:?}",
+        abs_sheet.display(),
+        plain_paths
+    );
+    assert!(
+        !plain_paths.contains(&rel_out.join("absolute-specs.txt")),
+        "absolute resource sheet must not be rewritten as relative: {:?}",
+        plain_paths
+    );
+    assert!(
+        plain_paths.contains(&rel_out.join("main_flow.txt")),
+        "relative flow sheet should retain relative output root: {:?}",
+        plain_paths
+    );
+    assert!(abs_sheet.is_file());
+
+    // Digest API: same preservation of explicitly absolute resource sheet path and digest.
+    let (digest_pairs, _) = crate::prog_gen::render_program_with_digests_and_config_and_base(
+        SupportedTester::ULTRAFLEX,
+        rel_out,
+        Some(base_dir),
+        &config,
+    )?;
+    let abs_entry = digest_pairs
+        .iter()
+        .find(|(path, _)| path == &abs_sheet)
+        .expect("expected absolute resource sheet in digest output");
+    assert!(
+        !digest_pairs
+            .iter()
+            .any(|(path, _)| path == &rel_out.join("absolute-specs.txt")),
+        "absolute resource sheet must not be rewritten as relative in digest output: {:?}",
+        digest_pairs
+    );
+    assert_eq!(
+        crate::utils::file::sha256_hex(&std::fs::read(&abs_sheet)?),
+        abs_entry.1
+    );
+    assert!(
+        digest_pairs
+            .iter()
+            .any(|(path, _)| path == &rel_out.join("main_flow.txt")),
+        "relative flow sheet should retain relative output root in digest output: {:?}",
+        digest_pairs
+    );
+
+    crate::FLOW.reset();
+    Ok(())
+}
+
+#[test]
 fn rejects_ambiguous_specs_and_limit_units() -> Result<()> {
     let lo = Limit {
         kind: LimitType::GTE,

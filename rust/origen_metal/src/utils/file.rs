@@ -403,33 +403,51 @@ fn windows_file_id(path: &Path) -> Option<(u32, u64)> {
     Some((info.dw_volume_serial_number, file_index))
 }
 
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).map_err(|e| {
+        Error::new(&format!(
+            "Failed to resolve full path for '{}': {}",
+            path.display(),
+            e
+        ))
+    })
+}
+
 /// Anchors a relative path against `base_dir` (or `env::current_dir()` if `base_dir` is `None`).
 /// Absolute and empty paths are returned unchanged.
-pub(crate) fn anchor_path(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf> {
+/// On Windows, drive-relative paths (such as `C:report.txt`) are resolved using full-path
+/// semantics rather than relying on `PathBuf::join`, which discards the base and leaves the path
+/// drive-relative.
+pub fn anchor_path(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf> {
     if path.is_absolute() || path.as_os_str().is_empty() {
         return Ok(path.to_path_buf());
     }
-    match base_dir {
-        Some(base) => Ok(base.join(path)),
-        None => Ok(env::current_dir()
-            .map_err(|e| Error::new(&format!("Failed to determine current directory: {}", e)))?
-            .join(path)),
+    if let Some(base) = base_dir {
+        let joined = base.join(path);
+        if joined.is_absolute() {
+            return Ok(joined);
+        }
+        return absolute_path(&joined);
     }
+    absolute_path(path)
 }
 
 /// Anchors a render output directory against `base_dir` (or `env::current_dir()` if `base_dir` is
 /// `None`). Unlike `anchor_path`, an empty relative directory `""` is also anchored to the base
 /// directory so subsequent I/O does not depend on `current_dir()`.
-pub(crate) fn anchor_output_dir(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf> {
+pub fn anchor_output_dir(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf> {
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
-    match base_dir {
-        Some(base) => Ok(base.join(path)),
-        None => Ok(env::current_dir()
-            .map_err(|e| Error::new(&format!("Failed to determine current directory: {}", e)))?
-            .join(path)),
+    if path.as_os_str().is_empty() {
+        return match base_dir {
+            Some(base) if base.is_absolute() => Ok(base.to_path_buf()),
+            Some(base) if !base.as_os_str().is_empty() => absolute_path(base),
+            _ => env::current_dir()
+                .map_err(|e| Error::new(&format!("Failed to determine current directory: {}", e))),
+        };
     }
+    anchor_path(path, base_dir)
 }
 
 /// Remaps an anchored I/O path back to the caller-supplied `display_root` prefix when `path`
@@ -449,9 +467,7 @@ fn dest_path_key_inner(path: &Path, depth: u8) -> Result<DestPathKey> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        env::current_dir()
-            .map_err(|e| Error::new(&format!("Failed to determine current directory: {}", e)))?
-            .join(path)
+        anchor_path(path, None)?
     };
 
     if let Ok(canon) = std::fs::canonicalize(&abs) {
@@ -855,6 +871,26 @@ fn validate_unique_anchored_destinations(items: &[(PathBuf, PathBuf, Vec<u8>)]) 
     Ok(())
 }
 
+/// Runs `work` on the dedicated publication I/O Rayon pool and blocks the caller thread with a
+/// non-cooperative OS wait (`mpsc::sync_channel`), never `ThreadPool::install`. This prevents a
+/// caller Rayon worker that is already holding destination locks from cooperatively stealing and
+/// executing queued caller-pool tasks that could block on those same destination locks.
+fn run_on_publication_io_pool<T: Send + 'static>(
+    pool: &rayon::ThreadPool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    pool.spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        let _ = tx.send(outcome);
+    });
+    match rx.recv() {
+        Ok(Ok(value)) => value,
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(err) => panic!("Publication I/O pool task terminated unexpectedly: {}", err),
+    }
+}
+
 fn write_anchored_items_parallel(
     items: Vec<(PathBuf, PathBuf, Vec<u8>)>,
     compute_digests: bool,
@@ -869,7 +905,7 @@ fn write_anchored_items_parallel(
     // become canonicalizable once intermediate directories exist are rejected before writing.
     validate_unique_anchored_destinations(&items)?;
 
-    let write_one = |(display_path, io_path, bytes): (PathBuf, PathBuf, Vec<u8>)| {
+    let write_one = move |(display_path, io_path, bytes): (PathBuf, PathBuf, Vec<u8>)| {
         std::fs::write(&io_path, &bytes).map_err(|e| {
             Error::new(&format!(
                 "Failed to write file '{}': {}",
@@ -888,7 +924,7 @@ fn write_anchored_items_parallel(
     let outcomes: Vec<Result<(PathBuf, Option<String>)>> = if items.len() <= 1 {
         items.into_iter().map(write_one).collect()
     } else if let Some(pool) = PUBLICATION_IO_POOL.as_ref() {
-        pool.install(|| items.into_par_iter().map(write_one).collect())
+        run_on_publication_io_pool(pool, move || items.into_par_iter().map(write_one).collect())
     } else {
         items.into_iter().map(write_one).collect()
     };
@@ -949,7 +985,7 @@ pub(crate) fn write_files_parallel(
     // become canonicalizable once intermediate directories exist are rejected before writing.
     validate_unique_destinations(&items)?;
 
-    let write_one = |(path, bytes): (PathBuf, Vec<u8>)| {
+    let write_one = move |(path, bytes): (PathBuf, Vec<u8>)| {
         std::fs::write(&path, &bytes).map_err(|e| {
             Error::new(&format!("Failed to write file '{}': {}", path.display(), e))
         })?;
@@ -964,7 +1000,7 @@ pub(crate) fn write_files_parallel(
     let outcomes: Vec<Result<(PathBuf, Option<String>)>> = if items.len() <= 1 {
         items.into_iter().map(write_one).collect()
     } else if let Some(pool) = PUBLICATION_IO_POOL.as_ref() {
-        pool.install(|| items.into_par_iter().map(write_one).collect())
+        run_on_publication_io_pool(pool, move || items.into_par_iter().map(write_one).collect())
     } else {
         items.into_iter().map(write_one).collect()
     };
@@ -998,23 +1034,22 @@ pub fn write_files_with_digests_with_base(
     if items.is_empty() {
         return Ok(vec![]);
     }
-    let captured_cwd =
-        if base_dir.is_none()
-            && items
-                .iter()
-                .any(|(path, _)| !path.is_absolute() && !path.as_os_str().is_empty())
-        {
-            Some(env::current_dir().map_err(|e| {
-                Error::new(&format!("Failed to determine current directory: {}", e))
-            })?)
-        } else {
-            None
-        };
-    let effective_base = base_dir.or(captured_cwd.as_deref());
     let mut anchored = Vec::with_capacity(items.len());
     for (display_path, bytes) in items {
-        let io_path = anchor_path(&display_path, effective_base)?;
+        let io_path = anchor_path(&display_path, base_dir)?;
         anchored.push((display_path, io_path, bytes));
+    }
+    write_anchored_files_with_digests(anchored)
+}
+
+/// Writes pre-anchored `(display_path, io_path, content)` items in parallel using the dedicated
+/// publication I/O thread pool, performing lock/identity resolution and file I/O against `io_path`
+/// while preserving `display_path` in the returned `(dest_path, sha256_hex)` pairs.
+pub fn write_anchored_files_with_digests(
+    anchored: Vec<(PathBuf, PathBuf, Vec<u8>)>,
+) -> Result<Vec<(PathBuf, String)>> {
+    if anchored.is_empty() {
+        return Ok(vec![]);
     }
     validate_unique_anchored_destinations(&anchored)?;
     let _guard =
@@ -1499,6 +1534,133 @@ mod tests {
             .find(|k| matches!(k, DestPathKey::ExistingFileId(_, _)));
         assert!(id_a.is_some(), "expected ExistingFileId in {:?}", keys_a);
         assert_eq!(id_a, id_b);
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_does_not_deadlock_on_queued_overlapping_single_thread_pool(
+    ) -> Result<()> {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = tempdir()?;
+        let shared = dir.path().join("shared.txt");
+        let extra_a = dir.path().join("extra_a.txt");
+        let extra_b = dir.path().join("extra_b.txt");
+        let (tx, rx) = mpsc::channel();
+
+        let shared_c = shared.clone();
+        let extra_a_c = extra_a.clone();
+        let extra_b_c = extra_b.clone();
+        thread::spawn(move || {
+            let result: Result<()> = (|| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .map_err(|e| Error::new(&format!("Failed to build test pool: {}", e)))?;
+                pool.scope(|s| {
+                    let s1 = shared_c.clone();
+                    let ea = extra_a_c.clone();
+                    s.spawn(move |_| {
+                        let res = write_files_with_digests(vec![
+                            (s1, b"batch-1".to_vec()),
+                            (ea, b"extra-a".to_vec()),
+                        ])
+                        .expect("first queued batch should succeed");
+                        assert_eq!(res.len(), 2);
+                    });
+
+                    let s2 = shared_c.clone();
+                    let eb = extra_b_c.clone();
+                    s.spawn(move |_| {
+                        let res = write_files_with_digests(vec![
+                            (s2, b"batch-2".to_vec()),
+                            (eb, b"extra-b".to_vec()),
+                        ])
+                        .expect("second queued batch should succeed");
+                        assert_eq!(res.len(), 2);
+                    });
+                });
+                Ok(())
+            })();
+            let _ = tx.send(result);
+        });
+
+        rx.recv_timeout(Duration::from_secs(10)).map_err(|_| {
+            Error::new(
+                "Timed out waiting for queued overlapping batch writes on 1-thread Rayon pool",
+            )
+        })??;
+        assert_eq!(std::fs::read(&extra_a)?, b"extra-a");
+        assert_eq!(std::fs::read(&extra_b)?, b"extra-b");
+        let final_shared = std::fs::read(&shared)?;
+        assert!(
+            final_shared == b"batch-1" || final_shared == b"batch-2",
+            "unexpected shared content: {:?}",
+            final_shared
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_anchored_files_with_digests_keeps_windows_drive_relative_target_across_chdir(
+    ) -> Result<()> {
+        use std::path::Prefix;
+
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = env::set_current_dir(&self.0);
+            }
+        }
+
+        let orig_cwd = env::current_dir()?;
+        let _cwd_guard = CwdGuard(orig_cwd);
+
+        let dir = tempdir()?;
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_b)?;
+
+        let drive_letter = match dir_a.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => d as char,
+                _ => bail!("Expected disk prefix on Windows tempdir"),
+            },
+            _ => bail!("Expected drive prefix on Windows tempdir"),
+        };
+
+        env::set_current_dir(&dir_a)?;
+        let drive_rel = PathBuf::from(format!("{}:report.txt", drive_letter));
+        assert!(
+            !drive_rel.is_absolute(),
+            "drive-relative path must not be absolute"
+        );
+
+        // Resolve to a full absolute I/O path before changing directories on the same drive.
+        let anchored_io = anchor_path(&drive_rel, None)?;
+        assert!(anchored_io.is_absolute());
+
+        // Also verify anchor_path with an explicit base_dir resolves drive-relative paths to full
+        // absolute paths rather than leaving them drive-relative.
+        let anchored_with_base = anchor_path(&drive_rel, Some(&dir_b))?;
+        assert!(anchored_with_base.is_absolute());
+
+        env::set_current_dir(&dir_b)?;
+        let results = write_anchored_files_with_digests(vec![(
+            drive_rel.clone(),
+            anchored_io,
+            b"from-dir-a".to_vec(),
+        )])?;
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, drive_rel);
+        assert_eq!(results[0].1, sha256_hex(b"from-dir-a"));
+        assert_eq!(std::fs::read(dir_a.join("report.txt"))?, b"from-dir-a");
+        assert!(!dir_b.join("report.txt").exists());
         Ok(())
     }
 }

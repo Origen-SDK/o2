@@ -18,14 +18,16 @@ use std::path::{Path, PathBuf};
 /// Main entry point to render the current test program, paths to all files generated are returned
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, None, &config, false)?;
+    let io_output_dir = anchor_output_dir(output_dir, None)?;
+    let (files, model) = render_internal(output_dir, &io_output_dir, &config, false)?;
     Ok((files.into_iter().map(|(p, _)| p).collect(), model))
 }
 
 /// Renders the current test program and returns `(path, sha256_hex)` pairs sorted by path.
 pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, None, &config, true)?;
+    let io_output_dir = anchor_output_dir(output_dir, None)?;
+    let (files, model) = render_internal(output_dir, &io_output_dir, &config, true)?;
     Ok((
         files
             .into_iter()
@@ -37,11 +39,11 @@ pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>,
 
 pub(crate) fn render_internal(
     output_dir: &Path,
-    base_dir: Option<&Path>,
+    io_output_dir: &Path,
     config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
-    let io_output_dir = anchor_output_dir(output_dir, base_dir)?;
+    let io_output_dir = io_output_dir.to_path_buf();
     let testflow_dir = io_output_dir.join("flows");
     if !testflow_dir.exists() {
         std::fs::create_dir_all(&testflow_dir)?;
@@ -101,13 +103,14 @@ pub(crate) fn render_internal(
                         &testflow_dir,
                         m,
                         config,
+                        !compute_digests,
                     ) {
-                        Ok((m, mut new_files)) => {
-                            flow_files.append(&mut new_files);
+                        Ok(mut out) => {
+                            flow_files.append(&mut out.files);
                             PerFlowOutcome {
-                                model: Some(m),
+                                model: out.model,
                                 files: flow_files,
-                                error: None,
+                                error: out.error,
                             }
                         }
                         Err(e) => PerFlowOutcome {
@@ -191,10 +194,24 @@ pub(crate) fn render_internal(
             // Generate the flow and limits files
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
             log_debug!("Rendering the main flow file '{}' for V93k SMT8", name);
-            match processors::flow_generator::render_to_buffers(&ast, &testflow_dir, m, config) {
-                Ok((m, mut new_files)) => {
-                    model = m;
-                    pending.append(&mut new_files);
+            match processors::flow_generator::render_to_buffers(
+                &ast,
+                &testflow_dir,
+                m,
+                config,
+                !compute_digests,
+            ) {
+                Ok(mut out) => {
+                    pending.append(&mut out.files);
+                    if let Some(err) = out.error {
+                        if compute_digests {
+                            return Err(err);
+                        }
+                        model = Model::new(SupportedTester::V93KSMT8);
+                        first_err = Some(err);
+                        break;
+                    }
+                    model = out.model.expect("model present on ok");
                 }
                 Err(err) => {
                     if compute_digests {
@@ -337,12 +354,9 @@ fn flows_are_independent(flows: &IndexMap<String, AST<PGM>>, flow_visualization:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prog_gen::{FlowID, GroupType};
+    use crate::prog_gen::{FlowID, GroupType, FLOW_TEST_LOCK};
     use crate::utils::file::sha256_hex;
-    use parking_lot::Mutex;
     use tempfile::tempdir;
-
-    static FLOW_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn flows_are_independent_detects_disjoint_and_colliding_flows() {
@@ -686,6 +700,88 @@ mod tests {
             let disk_bytes = std::fs::read(base_a.join(rel_p))?;
             assert_eq!(sha256_hex(&disk_bytes), *digest);
         }
+
+        FLOW.reset();
+        Ok(())
+    }
+
+    #[test]
+    fn path_only_render_preserves_same_flow_subflow_and_limits_order_and_error_precedence(
+    ) -> Result<()> {
+        let _guard = FLOW_TEST_LOCK.lock();
+        FLOW.reset();
+        FLOW.start("main")?;
+        let sub_ref = crate::prog_gen::flow_api::start_sub_flow("early", None, None)?;
+        crate::prog_gen::flow_api::execute_test_str(
+            "t_early".to_string(),
+            FlowID::from_str("t_early"),
+            None,
+            None,
+            Some(10),
+            None,
+        )?;
+        crate::prog_gen::flow_api::end_block(sub_ref)?;
+        // Loop without an iteration count triggers an AST traversal error in SMT8 flow_generator.
+        let loop_ref = crate::prog_gen::flow_api::start_loop(None, None, false, 1, None)?;
+        crate::prog_gen::flow_api::execute_test_str(
+            "t_after".to_string(),
+            FlowID::from_str("t_after"),
+            None,
+            None,
+            Some(20),
+            None,
+        )?;
+        crate::prog_gen::flow_api::end_block(loop_ref)?;
+        FLOW.end()?;
+
+        // (a) Valid `early` sub-flow followed by an invalid loop: EARLY.flow and limits CSV must
+        // both be written before the loop error is returned.
+        let dir_a = tempdir()?;
+        let err_a = render(dir_a.path()).unwrap_err().to_string();
+        assert!(
+            err_a.contains("only supports loops with an iteration count"),
+            "unexpected error: {}",
+            err_a
+        );
+        let early_flow = dir_a.path().join("flows").join("main").join("EARLY.flow");
+        let limits_csv = dir_a.path().join("limits").join("Main.MAIN_Tests.csv");
+        assert!(
+            early_flow.is_file(),
+            "expected completed sub-flow {} to be written before loop error",
+            early_flow.display()
+        );
+        assert!(
+            limits_csv.is_file(),
+            "expected limits file {} to be written before loop error",
+            limits_csv.display()
+        );
+        let limits_text = std::fs::read_to_string(&limits_csv)?;
+        assert!(
+            limits_text.contains("t_early"),
+            "expected early sub-flow test in limits file, got:\n{}",
+            limits_text
+        );
+
+        // (b) Limits destination is an existing directory before the invalid loop: the earlier
+        // limits I/O error must be returned rather than the later loop traversal error, and the
+        // sub-flow must not be written after the failed limits open.
+        let dir_b = tempdir()?;
+        std::fs::create_dir_all(dir_b.path().join("limits").join("Main.MAIN_Tests.csv"))?;
+        let err_b = render(dir_b.path()).unwrap_err().to_string();
+        assert!(
+            err_b.contains("Failed to write file") && err_b.contains("Main.MAIN_Tests.csv"),
+            "expected earlier limits I/O error to take precedence over loop error, got: {}",
+            err_b
+        );
+        assert!(
+            !dir_b
+                .path()
+                .join("flows")
+                .join("main")
+                .join("EARLY.flow")
+                .exists(),
+            "sub-flow should not be written after limits file fails"
+        );
 
         FLOW.reset();
         Ok(())

@@ -36,7 +36,8 @@ const FLOW_HEADER: [&str; 4] = [
 /// exposing a second UltraFLEX-specific flow API.
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, None, &config, false)?;
+    let io_output_dir = anchor_output_dir(output_dir, None)?;
+    let (files, model) = render_internal(output_dir, &io_output_dir, &config, false)?;
     Ok((files.into_iter().map(|(p, _)| p).collect(), model))
 }
 
@@ -44,7 +45,8 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
 /// pairs sorted by path.
 pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, None, &config, true)?;
+    let io_output_dir = anchor_output_dir(output_dir, None)?;
+    let (files, model) = render_internal(output_dir, &io_output_dir, &config, true)?;
     Ok((
         files
             .into_iter()
@@ -56,11 +58,11 @@ pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>,
 
 pub(crate) fn render_internal(
     output_dir: &Path,
-    base_dir: Option<&Path>,
+    io_output_dir: &Path,
     config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
-    let io_output_dir = anchor_output_dir(output_dir, base_dir)?;
+    let io_output_dir = io_output_dir.to_path_buf();
     if !compute_digests {
         std::fs::create_dir_all(&io_output_dir)?;
     }
@@ -133,7 +135,7 @@ pub(crate) fn render_internal(
         .map(|(path, _)| path.clone())
         .collect();
     if first_error.is_none() {
-        lock_paths.extend(resource_generator.sheet_paths(&io_output_dir));
+        lock_paths.extend(resource_generator.sheet_paths(&io_output_dir)?);
         if !referenced_patterns.is_empty() {
             lock_paths.push(io_output_dir.join("referenced.list"));
         }
@@ -144,35 +146,52 @@ pub(crate) fn render_internal(
         std::fs::create_dir_all(&io_output_dir)?;
     }
 
-    let mut generated: Vec<(PathBuf, Option<String>)> = if compute_digests {
+    // Carry `(io_path, display_path, digest)` explicitly so explicitly absolute resource sheet
+    // paths beneath a relative output root are never rewritten back to relative paths.
+    let mut generated: Vec<(PathBuf, PathBuf, Option<String>)> = if compute_digests {
         let deduped = dedup_last_write(pending_flow_files)?;
         write_files_parallel(deduped, true)?
+            .into_iter()
+            .map(|(io_path, digest)| {
+                let display_path = remap_anchored_path(io_path.clone(), &io_output_dir, output_dir);
+                (io_path, display_path, digest)
+            })
+            .collect()
     } else {
         let paths = write_files_ordered(pending_flow_files)?;
         if let Some(err) = first_error {
             return Err(err);
         }
-        paths.into_iter().map(|path| (path, None)).collect()
+        paths
+            .into_iter()
+            .map(|io_path| {
+                let display_path = remap_anchored_path(io_path.clone(), &io_output_dir, output_dir);
+                (io_path, display_path, None)
+            })
+            .collect()
     };
-    for (path, digest) in resource_generator.render_with_digests(&io_output_dir, compute_digests)? {
-        generated.push((path, digest));
+    for (io_path, display_path, digest) in
+        resource_generator.render_with_digests(&io_output_dir, output_dir, compute_digests)?
+    {
+        generated.push((io_path, display_path, digest));
     }
     if let Some((path, digest)) =
         write_referenced_list(&io_output_dir, referenced_patterns, compute_digests)?
     {
-        generated.push((path, digest));
+        let display_path = remap_anchored_path(path.clone(), &io_output_dir, output_dir);
+        generated.push((path, display_path, digest));
     }
     if !compute_digests {
         let generated = generated
             .into_iter()
-            .map(|(p, d)| (remap_anchored_path(p, &io_output_dir, output_dir), d))
+            .map(|(_, display_path, digest)| (display_path, digest))
             .collect();
         return Ok((generated, model));
     }
     let mut last_index: HashMap<DestPathKey, usize> = HashMap::with_capacity(generated.len());
     let mut keys = Vec::with_capacity(generated.len());
-    for (idx, (path, _)) in generated.iter().enumerate() {
-        let key = dest_path_key(path)?;
+    for (idx, (io_path, _, _)) in generated.iter().enumerate() {
+        let key = dest_path_key(io_path)?;
         last_index.insert(key.clone(), idx);
         keys.push(key);
     }
@@ -180,8 +199,9 @@ pub(crate) fn render_internal(
         .into_iter()
         .enumerate()
         .zip(keys.into_iter())
-        .filter_map(|((idx, item), key)| (last_index.get(&key) == Some(&idx)).then_some(item))
-        .map(|(p, d)| (remap_anchored_path(p, &io_output_dir, output_dir), d))
+        .filter_map(|((idx, (_, display_path, digest)), key)| {
+            (last_index.get(&key) == Some(&idx)).then_some((display_path, digest))
+        })
         .collect();
     generated.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((generated, model))

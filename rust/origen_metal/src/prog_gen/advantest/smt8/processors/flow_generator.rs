@@ -7,7 +7,7 @@ use crate::prog_gen::{BinType, FlowCondition, GroupType, LoopCount, Model, Param
 use crate::utils::file::{
     dedup_last_write, preflight_destinations, write_files_ordered, write_files_parallel,
 };
-use crate::Result;
+use crate::{Error, Result};
 use indexmap::IndexMap;
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -160,13 +160,32 @@ pub(crate) fn run_with_digests(
     )
 }
 
+/// Outcome of rendering one top-level SMT8 flow into in-memory file buffers.
+///
+/// When `preserve_partial_on_error` is true (path-only API), `files` retains any limits buffer
+/// and completed sub-flows produced before `error` occurred, in chronological order, so the
+/// caller can write them before returning `error` (and let any earlier write error take
+/// precedence over a later AST traversal error).
+pub(crate) struct FlowRenderOutput {
+    pub(crate) model: Option<Model>,
+    pub(crate) files: Vec<(PathBuf, Vec<u8>)>,
+    pub(crate) error: Option<Error>,
+}
+
 pub(crate) fn render_to_buffers(
     ast: &Node<PGM>,
     output_dir: &Path,
     model: Model,
     config: &ConfigSnapshot,
-) -> Result<(Model, Vec<(PathBuf, Vec<u8>)>)> {
-    render_to_buffers_with_options(ast, output_dir, model, &Options::from_snapshot(config))
+    preserve_partial_on_error: bool,
+) -> Result<FlowRenderOutput> {
+    render_to_buffers_with_options(
+        ast,
+        output_dir,
+        model,
+        &Options::from_snapshot(config),
+        preserve_partial_on_error,
+    )
 }
 
 /// The rendering options which are taken from the config
@@ -247,16 +266,26 @@ fn run_with_options_internal(
     options: &Options,
     compute_digests: bool,
 ) -> Result<(Model, Vec<(PathBuf, Option<String>)>)> {
-    let (model, pending_files) = render_to_buffers_with_options(ast, output_dir, model, options)?;
+    let outcome =
+        render_to_buffers_with_options(ast, output_dir, model, options, !compute_digests)?;
     if compute_digests {
-        let pending_files = dedup_last_write(pending_files)?;
+        if let Some(err) = outcome.error {
+            return Err(err);
+        }
+        let pending_files = dedup_last_write(outcome.files)?;
         preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
         let mut generated_files = write_files_parallel(pending_files, true)?;
         generated_files.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok((model, generated_files))
+        Ok((outcome.model.expect("model present on ok"), generated_files))
     } else {
-        let paths = write_files_ordered(pending_files)?;
-        Ok((model, paths.into_iter().map(|p| (p, None)).collect()))
+        let paths = write_files_ordered(outcome.files)?;
+        if let Some(err) = outcome.error {
+            return Err(err);
+        }
+        Ok((
+            outcome.model.expect("model present on ok"),
+            paths.into_iter().map(|p| (p, None)).collect(),
+        ))
     }
 }
 
@@ -265,7 +294,8 @@ fn render_to_buffers_with_options(
     output_dir: &Path,
     model: Model,
     options: &Options,
-) -> Result<(Model, Vec<(PathBuf, Vec<u8>)>)> {
+    preserve_partial_on_error: bool,
+) -> Result<FlowRenderOutput> {
     // For debugging
     //ast.to_file("smt8_flow.txt")?;
 
@@ -283,7 +313,12 @@ fn render_to_buffers_with_options(
         p.test_suites
             .insert(t.get("name")?.unwrap().to_string(), t.id);
     }
-    ast.process(&mut p)?;
+    let ast_error = ast.process(&mut p).err();
+    if !preserve_partial_on_error {
+        if let Some(err) = ast_error {
+            return Err(err);
+        }
+    }
 
     let FlowGenerator {
         model,
@@ -315,10 +350,26 @@ fn render_to_buffers_with_options(
     if let Some(limits) = limits_buffer {
         pending_files.push(limits);
     }
+    let mut render_error: Option<Error> = None;
     for outcome in flow_outcomes {
-        pending_files.push(outcome?);
+        match outcome {
+            Ok(file) => pending_files.push(file),
+            Err(err) => {
+                if !preserve_partial_on_error {
+                    return Err(err);
+                }
+                render_error = Some(err);
+                break;
+            }
+        }
     }
-    Ok((model, pending_files))
+    let error = render_error.or(ast_error);
+    let model_out = if error.is_none() { Some(model) } else { None };
+    Ok(FlowRenderOutput {
+        model: model_out,
+        files: pending_files,
+        error,
+    })
 }
 
 impl FlowGenerator {

@@ -17,14 +17,16 @@ use std::path::{Path, PathBuf};
 /// Main entry point to render the current test program, paths to all files generated are returned
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, None, &config, false)?;
+    let io_output_dir = anchor_output_dir(output_dir, None)?;
+    let (files, model) = render_internal(output_dir, &io_output_dir, &config, false)?;
     Ok((files.into_iter().map(|(p, _)| p).collect(), model))
 }
 
 /// Renders the current test program and returns `(path, sha256_hex)` pairs sorted by path.
 pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let (files, model) = render_internal(output_dir, None, &config, true)?;
+    let io_output_dir = anchor_output_dir(output_dir, None)?;
+    let (files, model) = render_internal(output_dir, &io_output_dir, &config, true)?;
     Ok((
         files
             .into_iter()
@@ -36,11 +38,11 @@ pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>,
 
 pub(crate) fn render_internal(
     output_dir: &Path,
-    base_dir: Option<&Path>,
+    io_output_dir: &Path,
     config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
-    let io_output_dir = anchor_output_dir(output_dir, base_dir)?;
+    let io_output_dir = io_output_dir.to_path_buf();
     let mut pending_files: Vec<(PathBuf, Vec<u8>)> = vec![];
     let mut first_error: Option<Error> = None;
 

@@ -1,5 +1,5 @@
 use crate::prog_gen::IGXLResourceKind;
-use crate::utils::file::HashingWriter;
+use crate::utils::file::{anchor_path, HashingWriter};
 use crate::Result;
 use indexmap::{IndexMap, IndexSet};
 use std::io::Write;
@@ -33,28 +33,46 @@ impl ResourceGenerator {
         Self { rows }
     }
 
-    pub(super) fn resolve_sheet_path(output_dir: &Path, sheet: &str) -> PathBuf {
+    /// Resolves a resource sheet name to `(io_path, display_path)`.
+    ///
+    /// Relative sheet names are joined onto `io_output_dir` for I/O and `display_output_dir` for
+    /// the returned path. Explicitly absolute sheet paths keep their exact absolute spelling for
+    /// both I/O and display even when they happen to reside beneath `io_output_dir`.
+    pub(super) fn resolve_sheet_paths(
+        io_output_dir: &Path,
+        display_output_dir: &Path,
+        sheet: &str,
+    ) -> Result<(PathBuf, PathBuf)> {
         let mut sheet_path = PathBuf::from(sheet);
         if sheet_path.extension().is_none() {
             sheet_path.set_extension("txt");
         }
-        if !sheet_path.is_absolute() {
-            sheet_path = output_dir.join(sheet_path);
+        if sheet_path.is_absolute() {
+            return Ok((sheet_path.clone(), sheet_path));
         }
-        sheet_path
+        let io_joined = io_output_dir.join(&sheet_path);
+        if io_joined.is_absolute() {
+            return Ok((io_joined, display_output_dir.join(&sheet_path)));
+        }
+        // Windows drive-relative sheet path (e.g. `C:specs.txt`): resolve to a full absolute I/O
+        // path while preserving the caller-configured spelling for display.
+        let io_path = anchor_path(&sheet_path, None)?;
+        Ok((io_path, sheet_path))
     }
 
-    pub(super) fn sheet_paths(&self, output_dir: &Path) -> Vec<PathBuf> {
+    pub(super) fn sheet_paths(&self, io_output_dir: &Path) -> Result<Vec<PathBuf>> {
         let mut resource_sheets = vec![];
         for row in &self.rows {
             if !resource_sheets.contains(&row.sheet) {
                 resource_sheets.push(row.sheet.clone());
             }
         }
-        resource_sheets
-            .into_iter()
-            .map(|sheet| Self::resolve_sheet_path(output_dir, &sheet))
-            .collect()
+        let mut paths = Vec::with_capacity(resource_sheets.len());
+        for sheet in resource_sheets {
+            let (io_path, _) = Self::resolve_sheet_paths(io_output_dir, io_output_dir, &sheet)?;
+            paths.push(io_path);
+        }
+        Ok(paths)
     }
 }
 
@@ -98,17 +116,18 @@ impl ResourceGenerator {
     #[cfg(test)]
     pub(super) fn render(self, output_dir: &Path) -> Result<Vec<PathBuf>> {
         Ok(self
-            .render_with_digests(output_dir, false)?
+            .render_with_digests(output_dir, output_dir, false)?
             .into_iter()
-            .map(|(path, _)| path)
+            .map(|(_, display_path, _)| display_path)
             .collect())
     }
 
     pub(super) fn render_with_digests(
         self,
-        output_dir: &Path,
+        io_output_dir: &Path,
+        display_output_dir: &Path,
         compute_digests: bool,
-    ) -> Result<Vec<(PathBuf, Option<String>)>> {
+    ) -> Result<Vec<(PathBuf, PathBuf, Option<String>)>> {
         let token = next_temp_token();
         let all_resource_rows = self.rows;
         let mut files = vec![];
@@ -142,7 +161,7 @@ impl ResourceGenerator {
             .into_iter()
             .enumerate()
             {
-                let path = output_dir.join(format!(
+                let path = io_output_dir.join(format!(
                     ".origen_uflex_{}_{}_{}_{}.part",
                     token, sheet_index, part_index, suffix
                 ));
@@ -158,7 +177,7 @@ impl ResourceGenerator {
             .into_iter()
             .enumerate()
             {
-                let path = output_dir.join(format!(
+                let path = io_output_dir.join(format!(
                     ".origen_uflex_{}_{}_spec_{}_{}.part",
                     token, sheet_index, part_index, suffix
                 ));
@@ -168,13 +187,14 @@ impl ResourceGenerator {
                 }
             }
             if !parts.is_empty() {
-                let sheet_path = Self::resolve_sheet_path(output_dir, &sheet);
-                if let Some(parent) = sheet_path.parent() {
+                let (io_sheet_path, display_sheet_path) =
+                    Self::resolve_sheet_paths(io_output_dir, display_output_dir, &sheet)?;
+                if let Some(parent) = io_sheet_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                parts.track(sheet_path.clone());
+                parts.track(io_sheet_path.clone());
                 let mut output = HashingWriter::with_hashing(
-                    std::fs::File::create(&sheet_path)?,
+                    std::fs::File::create(&io_sheet_path)?,
                     compute_digests,
                 );
                 for part in parts.created() {
@@ -183,8 +203,8 @@ impl ResourceGenerator {
                     std::fs::remove_file(part)?;
                 }
                 let digest = output.finish_optional()?;
-                parts.keep(&sheet_path);
-                files.push((sheet_path, digest));
+                parts.keep(&io_sheet_path);
+                files.push((io_sheet_path, display_sheet_path, digest));
             }
         }
         Ok(files)
