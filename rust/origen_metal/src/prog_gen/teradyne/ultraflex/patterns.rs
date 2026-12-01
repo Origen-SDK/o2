@@ -1,5 +1,5 @@
 use super::resources::{next_temp_token, PartFileGuard};
-use super::{write_sheet, FlowGenerator};
+use super::{render_sheet_bytes, FlowGenerator};
 use crate::prog_gen::PatternGroupType;
 use crate::utils::file::HashingWriter;
 use crate::Result;
@@ -62,11 +62,7 @@ pub(super) fn write_referenced_list(
 }
 
 impl FlowGenerator {
-    pub(super) fn write_patsets(
-        &self,
-        path: &Path,
-        compute_digests: bool,
-    ) -> Result<Option<String>> {
+    pub(super) fn render_patsets_bytes(&self) -> Result<Vec<u8>> {
         let mut rows = vec![];
         for patset in self.patsets.values() {
             if patset.kind != PatternGroupType::Patset {
@@ -81,14 +77,10 @@ impl FlowGenerator {
                 rows.push(format!("\t{}", fields.join("\t")));
             }
         }
-        write_sheet(path, &PATSET_HEADER, &rows, compute_digests)
+        render_sheet_bytes(&PATSET_HEADER, &rows)
     }
 
-    pub(super) fn write_patgroups(
-        &self,
-        path: &Path,
-        compute_digests: bool,
-    ) -> Result<Option<Option<String>>> {
+    pub(super) fn render_patgroups_bytes(&self) -> Result<Option<Vec<u8>>> {
         let groups = self
             .patsets
             .values()
@@ -97,7 +89,7 @@ impl FlowGenerator {
         if groups.is_empty() {
             return Ok(None);
         }
-        let mut file = HashingWriter::with_hashing(std::fs::File::create(path)?, compute_digests);
+        let mut file: Vec<u8> = Vec::new();
         writeln!(file, "DFF 1.0\tPattern Groups")?;
         writeln!(file, "ULTRAFLEX DOES NOT SUPPORT PATTERN GROUP SHEETS!!")?;
         writeln!(file)?;
@@ -107,14 +99,10 @@ impl FlowGenerator {
                 writeln!(file, "\t{}\t{}\t", group.name, pattern.path)?;
             }
         }
-        Ok(Some(file.finish_optional()?))
+        Ok(Some(file))
     }
 
-    pub(super) fn write_patsubrs(
-        &self,
-        path: &Path,
-        compute_digests: bool,
-    ) -> Result<Option<Option<String>>> {
+    pub(super) fn render_patsubrs_bytes(&self) -> Result<Option<Vec<u8>>> {
         let groups = self
             .patsets
             .values()
@@ -123,7 +111,7 @@ impl FlowGenerator {
         if groups.is_empty() {
             return Ok(None);
         }
-        let mut file = HashingWriter::with_hashing(std::fs::File::create(path)?, compute_digests);
+        let mut file: Vec<u8> = Vec::new();
         writeln!(file, "DTPatternSubroutineSheet,version=2.0:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1\tPattern Subroutine")?;
         writeln!(file)?;
         writeln!(file, "\tPattern Filename\tComment")?;
@@ -132,6 +120,6 @@ impl FlowGenerator {
                 writeln!(file, "\t{}\t", pattern.path)?;
             }
         }
-        Ok(Some(file.finish_optional()?))
+        Ok(Some(file))
     }
 }

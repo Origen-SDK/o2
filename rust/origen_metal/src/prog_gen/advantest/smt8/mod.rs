@@ -5,7 +5,10 @@ use crate::prog_gen::config::ConfigSnapshot;
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::prog_gen::visualization::{build_flow_visualization_files, safe_visualization_stem};
 use crate::prog_gen::{process_flow_with_config, Model, PGM};
-use crate::utils::file::{dedup_last_write, preflight_destinations, write_files_parallel};
+use crate::utils::file::{
+    acquire_destination_locks, dedup_last_write, preflight_destinations, write_files_ordered,
+    write_files_parallel,
+};
 use crate::{Result, FLOW, PROG_GEN_CONFIG};
 use indexmap::IndexMap;
 use rayon::prelude::*;
@@ -118,14 +121,21 @@ pub(crate) fn render_internal(
         Ok((pending, model))
     })?;
 
-    // Preserve legacy last-write-wins semantics for colliding flow/limits/visualization paths
-    // (both across sibling groups and across colliding top-level flows) and preflight destinations
-    // in emission order before launching parallel writes.
-    let pending_files = dedup_last_write(pending_files)?;
-    preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
-    let mut files = write_files_parallel(pending_files, compute_digests)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((files, model))
+    let _pub_guard = acquire_destination_locks(pending_files.iter().map(|(p, _)| p.as_path()))?;
+    if compute_digests {
+        // Preserve last-write-wins semantics for colliding flow/limits/visualization paths and
+        // return sorted, unique `(path, sha256_hex)` pairs matching the final bytes on disk.
+        let pending_files = dedup_last_write(pending_files)?;
+        preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
+        let mut files = write_files_parallel(pending_files, true)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((files, model))
+    } else {
+        // Legacy path-only API: preserve original emission order, multiplicity, and fail-fast
+        // ordered write-failure semantics while keeping parallel AST processing and formatting.
+        let paths = write_files_ordered(pending_files)?;
+        Ok((paths.into_iter().map(|p| (p, None)).collect(), model))
+    }
 }
 
 #[derive(Default)]
@@ -227,7 +237,10 @@ mod tests {
     use super::*;
     use crate::prog_gen::{FlowID, GroupType};
     use crate::utils::file::sha256_hex;
+    use parking_lot::Mutex;
     use tempfile::tempdir;
+
+    static FLOW_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn flows_are_independent_detects_disjoint_and_colliding_flows() {
@@ -282,6 +295,7 @@ mod tests {
 
     #[test]
     fn multi_flow_render_with_digests_is_deterministic_and_matches_disk() -> Result<()> {
+        let _guard = FLOW_TEST_LOCK.lock();
         FLOW.reset();
         for flow_name in ["zeta", "alpha", "beta"] {
             FLOW.start(flow_name)?;
@@ -319,6 +333,89 @@ mod tests {
         for (path, digest) in &files_with_digests {
             let bytes = std::fs::read(path)?;
             assert_eq!(sha256_hex(&bytes), *digest);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn path_only_render_preserves_legacy_order_and_multiplicity() -> Result<()> {
+        let _guard = FLOW_TEST_LOCK.lock();
+        FLOW.reset();
+        for flow_name in ["zeta", "alpha"] {
+            FLOW.start(flow_name)?;
+            let g = crate::prog_gen::flow_api::start_group(
+                format!("{}_sub", flow_name),
+                None,
+                GroupType::Flow,
+                Some(FlowID::from_str(&format!("{}_sub", flow_name))),
+                None,
+            )?;
+            crate::prog_gen::flow_api::execute_test_str(
+                format!("{}_t1", flow_name),
+                FlowID::from_str(&format!("{}_t1", flow_name)),
+                None,
+                None,
+                Some(10),
+                None,
+            )?;
+            crate::prog_gen::flow_api::end_block(g)?;
+            FLOW.end()?;
+        }
+
+        let dir_plain = tempdir()?;
+        let (plain_paths, _) = render(dir_plain.path())?;
+        let rel_plain: Vec<String> = plain_paths
+            .iter()
+            .map(|p| {
+                p.strip_prefix(dir_plain.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            rel_plain,
+            vec![
+                "limits/Main.ZETA_Tests.csv",
+                "flows/zeta/ZETA_SUB.flow",
+                "flows/ZETA.flow",
+                "limits/Main.ALPHA_Tests.csv",
+                "flows/alpha/ALPHA_SUB.flow",
+                "flows/ALPHA.flow",
+            ]
+        );
+
+        // Colliding top-level flows preserve multiplicity on path-only API and deduplicate on digest API.
+        FLOW.reset();
+        for (flow_name, test_name) in [("main", "t_lower"), ("MAIN", "t_upper")] {
+            FLOW.start(flow_name)?;
+            crate::prog_gen::flow_api::execute_test_str(
+                test_name.to_string(),
+                FlowID::from_str(test_name),
+                None,
+                None,
+                Some(10),
+                None,
+            )?;
+            FLOW.end()?;
+        }
+        let dir_col_plain = tempdir()?;
+        let (col_plain, _) = render(dir_col_plain.path())?;
+        let dir_col_dig = tempdir()?;
+        let (col_dig, _) = render_with_digests(dir_col_dig.path())?;
+        FLOW.reset();
+
+        assert_eq!(col_plain.len(), 4);
+        assert_eq!(col_dig.len(), 2);
+        assert_eq!(
+            col_plain
+                .iter()
+                .filter(|p| p.ends_with("MAIN.flow"))
+                .count(),
+            2
+        );
+        for (path, digest) in &col_dig {
+            assert_eq!(sha256_hex(&std::fs::read(path)?), *digest);
         }
         Ok(())
     }

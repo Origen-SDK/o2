@@ -1,4 +1,5 @@
 use crate::ast::{Node, Processor, Return};
+use crate::prog_gen::config::ConfigSnapshot;
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::prog_gen::{LimitSelector, Model, PGM};
 use crate::Result;
@@ -9,19 +10,32 @@ use crate::Result;
 /// The model is not considered finalized until after the flow generator for the specific ATE
 /// target has run, at that point any ATE-specific extraction into the model will be complete,
 /// e.g. to extract pattern refernces made by test objects.
-pub struct ExtractToModel {
+pub struct ExtractToModel<'a> {
     model: Model,
     tester: SupportedTester,
     pass: usize,
     test_instance_groups: Vec<String>,
+    config: &'a ConfigSnapshot,
 }
 
+#[allow(dead_code)]
 pub fn run(node: &Node<PGM>, tester: SupportedTester, model: Model) -> Result<(Node<PGM>, Model)> {
+    let config = crate::PROG_GEN_CONFIG.snapshot();
+    run_with_config(node, tester, model, &config)
+}
+
+pub(crate) fn run_with_config(
+    node: &Node<PGM>,
+    tester: SupportedTester,
+    model: Model,
+    config: &ConfigSnapshot,
+) -> Result<(Node<PGM>, Model)> {
     let mut p = ExtractToModel {
         model: model,
         tester: tester,
         pass: 0,
         test_instance_groups: vec![],
+        config,
     };
     let ast = node.process(&mut p)?.unwrap();
     p.pass = 1;
@@ -29,7 +43,7 @@ pub fn run(node: &Node<PGM>, tester: SupportedTester, model: Model) -> Result<(N
     Ok((ast, p.model))
 }
 
-impl Processor<PGM> for ExtractToModel {
+impl Processor<PGM> for ExtractToModel<'_> {
     fn on_node(&mut self, node: &Node<PGM>) -> crate::Result<Return<PGM>> {
         // On first pass extract all tests and invocations and link them together. This is to ensure that any attribute
         // assignments can be checked against both the invocation and its assigned test
@@ -51,12 +65,13 @@ impl Processor<PGM> for ExtractToModel {
                 }
                 PGM::DefTest(id, name, _, library_name, template_name) => {
                     trace!(
-                        self.model.add_test_from_template(
+                        self.model.add_test_from_template_with_config(
                             *id,
                             name.to_owned(),
                             &self.tester,
                             template_name,
                             Some(library_name),
+                            self.config,
                         ),
                         node
                     );
@@ -67,8 +82,12 @@ impl Processor<PGM> for ExtractToModel {
                 }
                 PGM::DefTestInv(id, name, _) => {
                     trace!(
-                        self.model
-                            .add_test_invocation(*id, name.to_owned(), &self.tester),
+                        self.model.add_test_invocation_with_config(
+                            *id,
+                            name.to_owned(),
+                            &self.tester,
+                            self.config,
+                        ),
                         node
                     );
                     Return::None

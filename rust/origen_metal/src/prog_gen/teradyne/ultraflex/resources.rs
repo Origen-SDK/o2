@@ -32,6 +32,30 @@ impl ResourceGenerator {
     pub(super) fn new(rows: Vec<ResourceRow>) -> Self {
         Self { rows }
     }
+
+    pub(super) fn resolve_sheet_path(output_dir: &Path, sheet: &str) -> PathBuf {
+        let mut sheet_path = PathBuf::from(sheet);
+        if sheet_path.extension().is_none() {
+            sheet_path.set_extension("txt");
+        }
+        if !sheet_path.is_absolute() {
+            sheet_path = output_dir.join(sheet_path);
+        }
+        sheet_path
+    }
+
+    pub(super) fn sheet_paths(&self, output_dir: &Path) -> Vec<PathBuf> {
+        let mut resource_sheets = vec![];
+        for row in &self.rows {
+            if !resource_sheets.contains(&row.sheet) {
+                resource_sheets.push(row.sheet.clone());
+            }
+        }
+        resource_sheets
+            .into_iter()
+            .map(|sheet| Self::resolve_sheet_path(output_dir, &sheet))
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -144,13 +168,7 @@ impl ResourceGenerator {
                 }
             }
             if !parts.is_empty() {
-                let mut sheet_path = PathBuf::from(&sheet);
-                if sheet_path.extension().is_none() {
-                    sheet_path.set_extension("txt");
-                }
-                if !sheet_path.is_absolute() {
-                    sheet_path = output_dir.join(sheet_path);
-                }
+                let sheet_path = Self::resolve_sheet_path(output_dir, &sheet);
                 if let Some(parent) = sheet_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }

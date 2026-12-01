@@ -1,4 +1,5 @@
 use crate::{Context, Error, Result};
+use parking_lot::{Condvar, Mutex};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -416,12 +417,209 @@ fn dest_path_key_inner(path: &Path, depth: u8) -> Result<DestPathKey> {
         }
     }
 
+    if resolved != abs {
+        if let Ok(canon) = std::fs::canonicalize(&resolved) {
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::metadata(&canon) {
+                return Ok(DestPathKey::ExistingInode(meta.dev(), meta.ino()));
+            }
+            return Ok(path_to_dest_key(canon));
+        }
+        if depth < 16 {
+            if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = std::fs::read_link(&resolved) {
+                        let resolved_target = if target.is_absolute() {
+                            target
+                        } else {
+                            resolved
+                                .parent()
+                                .unwrap_or_else(|| Path::new(""))
+                                .join(target)
+                        };
+                        return dest_path_key_inner(&resolved_target, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
     Ok(path_to_dest_key(resolved))
 }
 
 /// Resolves a destination path to a native identity key for duplicate/collision detection.
 pub(crate) fn dest_path_key(path: &Path) -> Result<DestPathKey> {
     dest_path_key_inner(path, 0)
+}
+
+fn dest_path_lock_keys_inner(path: &Path, depth: u8, keys: &mut Vec<DestPathKey>) -> Result<()> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| Error::new(&format!("Failed to determine current directory: {}", e)))?
+            .join(path)
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        keys.push(path_to_dest_key(canon.clone()));
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&canon) {
+            keys.push(DestPathKey::ExistingInode(meta.dev(), meta.ino()));
+        }
+        return Ok(());
+    }
+
+    if depth < 16 {
+        if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::read_link(&abs) {
+                    let resolved_target = if target.is_absolute() {
+                        target
+                    } else {
+                        abs.parent().unwrap_or_else(|| Path::new("")).join(target)
+                    };
+                    return dest_path_lock_keys_inner(&resolved_target, depth + 1, keys);
+                }
+            }
+        }
+    }
+
+    let mut existing_canon: Option<PathBuf> = None;
+    let mut tail: Vec<Component<'_>> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            existing_canon = Some(canon);
+            break;
+        }
+        match cur.parent() {
+            Some(parent) => {
+                if let Some(comp) = cur.components().next_back() {
+                    tail.push(comp);
+                }
+                if parent == cur {
+                    break;
+                }
+                cur = parent;
+            }
+            None => break,
+        }
+    }
+
+    let mut resolved = existing_canon.unwrap_or_else(|| cur.to_path_buf());
+    tail.reverse();
+    for comp in tail {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                resolved.push(comp.as_os_str());
+            }
+        }
+    }
+
+    keys.push(path_to_dest_key(resolved.clone()));
+    if resolved != abs {
+        if let Ok(canon) = std::fs::canonicalize(&resolved) {
+            keys.push(path_to_dest_key(canon.clone()));
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::metadata(&canon) {
+                keys.push(DestPathKey::ExistingInode(meta.dev(), meta.ino()));
+            }
+            return Ok(());
+        }
+        if depth < 16 {
+            if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = std::fs::read_link(&resolved) {
+                        let resolved_target = if target.is_absolute() {
+                            target
+                        } else {
+                            resolved
+                                .parent()
+                                .unwrap_or_else(|| Path::new(""))
+                                .join(target)
+                        };
+                        return dest_path_lock_keys_inner(&resolved_target, depth + 1, keys);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+struct DestinationLockTable {
+    active: Mutex<HashSet<DestPathKey>>,
+    available: Condvar,
+}
+
+lazy_static! {
+    static ref DESTINATION_LOCKS: DestinationLockTable = DestinationLockTable {
+        active: Mutex::new(HashSet::new()),
+        available: Condvar::new(),
+    };
+}
+
+/// RAII guard that holds exclusive publication rights for a set of resolved destination keys
+/// across concurrent renderers and batch writers.
+pub(crate) struct PublicationLockGuard {
+    keys: Vec<DestPathKey>,
+}
+
+impl Drop for PublicationLockGuard {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut active = DESTINATION_LOCKS.active.lock();
+        for key in &self.keys {
+            active.remove(key);
+        }
+        DESTINATION_LOCKS.available.notify_all();
+    }
+}
+
+/// Acquires exclusive publication locks for all destination paths atomically, blocking only when
+/// another active writer overlaps on any resolved destination path or inode.
+pub(crate) fn acquire_destination_locks<'a, I>(paths: I) -> Result<PublicationLockGuard>
+where
+    I: IntoIterator<Item = &'a Path>,
+{
+    let mut unique = HashSet::new();
+    let mut keys = Vec::new();
+    let mut per_path = Vec::with_capacity(2);
+    for path in paths {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        per_path.clear();
+        dest_path_lock_keys_inner(path, 0, &mut per_path)?;
+        for key in per_path.drain(..) {
+            if unique.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Ok(PublicationLockGuard { keys });
+    }
+
+    let mut active = DESTINATION_LOCKS.active.lock();
+    while keys.iter().any(|k| active.contains(k)) {
+        DESTINATION_LOCKS.available.wait(&mut active);
+    }
+    for key in &keys {
+        active.insert(key.clone());
+    }
+    Ok(PublicationLockGuard { keys })
 }
 
 /// Resolves destination path collisions in input order, keeping only the last write for each
@@ -510,6 +708,51 @@ where
     Ok(())
 }
 
+fn validate_unique_destinations(items: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(items.len());
+    for (path, _) in items {
+        if path.as_os_str().is_empty() {
+            bail!("Destination path must not be empty");
+        }
+        let key = dest_path_key(path)?;
+        if !seen.insert(key) {
+            bail!("Duplicate destination path '{}'", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// Writes files sequentially in exact input order, creating each parent directory just before
+/// writing and stopping immediately on the first error. Preserves input order and multiplicity.
+pub(crate) fn write_files_ordered(items: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<PathBuf>> {
+    let mut directories: HashSet<PathBuf> = HashSet::new();
+    let mut written = Vec::with_capacity(items.len());
+    for (path, bytes) in items {
+        if path.as_os_str().is_empty() {
+            bail!("Destination path must not be empty");
+        }
+        if let Some(directory) = path.parent() {
+            if !directory.as_os_str().is_empty() && !directories.contains(directory) {
+                if !directory.is_dir() {
+                    std::fs::create_dir_all(directory).map_err(|e| {
+                        Error::new(&format!(
+                            "Failed to create directory '{}': {}",
+                            directory.display(),
+                            e
+                        ))
+                    })?;
+                }
+                directories.insert(directory.to_owned());
+            }
+        }
+        std::fs::write(&path, &bytes).map_err(|e| {
+            Error::new(&format!("Failed to write file '{}': {}", path.display(), e))
+        })?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
 /// Writes files in parallel using Rayon, creating parent directories as needed.
 ///
 /// Preserves the input order of `items`. When `compute_digests` is true, hashes the exact bytes
@@ -522,18 +765,11 @@ pub(crate) fn write_files_parallel(
         return Ok(vec![]);
     }
 
-    let mut seen = HashSet::with_capacity(items.len());
-    for (path, _) in &items {
-        if path.as_os_str().is_empty() {
-            bail!("Destination path must not be empty");
-        }
-        let key = dest_path_key(path)?;
-        if !seen.insert(key) {
-            bail!("Duplicate destination path '{}'", path.display());
-        }
-    }
-
+    validate_unique_destinations(&items)?;
     create_parent_dirs(items.iter().map(|(path, _)| path.as_path()))?;
+    // Re-verify destination identity after creating parent directories so aliases that only
+    // become canonicalizable once intermediate directories exist are rejected before writing.
+    validate_unique_destinations(&items)?;
 
     let outcomes: Vec<Result<(PathBuf, Option<String>)>> = items
         .into_par_iter()
@@ -565,6 +801,11 @@ pub(crate) fn write_files_parallel(
 /// parallel write stage, all worker tasks run to completion and the first error in input order is
 /// returned, so sibling files that succeeded may remain on disk when a write error occurs.
 pub fn write_files_with_digests(items: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<(PathBuf, String)>> {
+    if items.is_empty() {
+        return Ok(vec![]);
+    }
+    validate_unique_destinations(&items)?;
+    let _guard = acquire_destination_locks(items.iter().map(|(path, _)| path.as_path()))?;
     let results = write_files_parallel(items, true)?;
     Ok(results
         .into_iter()
@@ -755,6 +996,99 @@ mod tests {
         assert!(err.contains("blocked_dir"), "{}", err);
         assert_eq!(std::fs::read(&ok_first)?, b"first");
         assert_eq!(std::fs::read(&ok_second)?, b"second");
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_rejects_existing_file_aliased_via_missing_parent() -> Result<()> {
+        let dir = tempdir()?;
+        let existing = dir.path().join("one.txt");
+        std::fs::write(&existing, b"original-bytes")?;
+        let via_missing = dir.path().join("missing").join("..").join("one.txt");
+
+        let err = write_files_with_digests(vec![
+            (existing.clone(), b"overwrite-a".to_vec()),
+            (via_missing.clone(), b"overwrite-b".to_vec()),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Duplicate destination path"), "{}", err);
+        assert_eq!(std::fs::read(&existing)?, b"original-bytes");
+
+        let err_rev = write_files_with_digests(vec![
+            (via_missing, b"overwrite-b".to_vec()),
+            (existing.clone(), b"overwrite-a".to_vec()),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_rev.contains("Duplicate destination path"),
+            "{}",
+            err_rev
+        );
+        assert_eq!(std::fs::read(&existing)?, b"original-bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_ordered_preserves_order_multiplicity_and_stops_on_first_error() -> Result<()> {
+        let dir = tempdir()?;
+        let first = dir.path().join("a.txt");
+        let second = dir.path().join("b.txt");
+        let paths = write_files_ordered(vec![
+            (second.clone(), b"s1".to_vec()),
+            (first.clone(), b"f1".to_vec()),
+            (second.clone(), b"s2".to_vec()),
+        ])?;
+        assert_eq!(paths, vec![second.clone(), first.clone(), second.clone()]);
+        assert_eq!(std::fs::read(&second)?, b"s2");
+
+        let earlier = dir.path().join("earlier.txt");
+        let blocked = dir.path().join("blocked.txt");
+        let later = dir.path().join("later.txt");
+        std::fs::create_dir(&blocked)?;
+        let err = write_files_ordered(vec![
+            (earlier.clone(), b"ok".to_vec()),
+            (blocked, b"fail".to_vec()),
+            (later.clone(), b"never".to_vec()),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Failed to write file"), "{}", err);
+        assert_eq!(std::fs::read(&earlier)?, b"ok");
+        assert!(!later.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn destination_locks_serialize_new_to_existing_file_transition() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = tempdir()?;
+        let shared = dir.path().join("shared.txt");
+        let entered_first = Arc::new(Barrier::new(2));
+        let shared_c = shared.clone();
+        let entered_c = Arc::clone(&entered_first);
+
+        let t1 = thread::spawn(move || -> Result<()> {
+            let _guard = acquire_destination_locks([shared_c.as_path()])?;
+            std::fs::write(&shared_c, b"first-part-1")?;
+            entered_c.wait();
+            thread::sleep(std::time::Duration::from_millis(25));
+            std::fs::write(&shared_c, b"first-complete")?;
+            Ok(())
+        });
+
+        entered_first.wait();
+        // `shared` now exists on disk while t1 still holds its lock; acquiring the lock here
+        // must wait until t1 finishes writing "first-complete".
+        let _guard2 = acquire_destination_locks([shared.as_path()])?;
+        let seen = std::fs::read(&shared)?;
+        assert_eq!(seen, b"first-complete");
+        drop(_guard2);
+
+        t1.join().unwrap()?;
         Ok(())
     }
 }

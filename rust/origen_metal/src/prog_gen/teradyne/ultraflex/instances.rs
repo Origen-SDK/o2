@@ -1,11 +1,9 @@
 use super::FlowGenerator;
 use crate::prog_gen::{Model, ParamValue};
-use crate::utils::file::HashingWriter;
 use crate::Result;
 use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
 
 const INSTANCE_PREFIX: [&str; 4] = [
     "DTTestInstancesSheet,version=2.4:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1\tTest Instances",
@@ -64,13 +62,8 @@ pub(super) fn build_instance_names(model: &Model) -> HashMap<usize, String> {
 }
 
 impl FlowGenerator {
-    pub(super) fn write_instances(
-        &self,
-        path: &Path,
-        flow_name: &str,
-        compute_digests: bool,
-    ) -> Result<Option<String>> {
-        let mut file = HashingWriter::with_hashing(std::fs::File::create(path)?, compute_digests);
+    pub(super) fn render_instances_bytes(&self, flow_name: &str) -> Result<Vec<u8>> {
+        let mut file: Vec<u8> = Vec::new();
         for (index, line) in INSTANCE_PREFIX.iter().enumerate() {
             if index == 3 {
                 let mut columns = vec![
@@ -168,6 +161,6 @@ impl FlowGenerator {
                 writeln!(file, "\t{}", fields.join("\t"))?;
             }
         }
-        Ok(file.finish_optional()?)
+        Ok(file)
     }
 }

@@ -1,13 +1,15 @@
-use super::template_loader::load_test_from_lib;
+use super::template_loader::load_test_from_lib_with_load_path;
 use super::{
     Flow, Limit, ParamValue, Pattern, PatternReferenceType, PatternType, ResourcesType, SubTest,
     Test, TestCollectionItem, Variable, VariableOperation, VariableType,
 };
+use crate::prog_gen::config::ConfigSnapshot;
 use crate::prog_gen::model::test::TEST_NUMBER_ALIASES;
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::Result;
 use indexmap::IndexMap;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// The test program model contains tests, test invocations, patterns, bins, etc. that have been
 /// extracted from a flow AST into a generic data structure that can be consumed by all tester
@@ -289,6 +291,52 @@ impl Model {
         template_name: &str,
         library_name: Option<&str>,
     ) -> Result<()> {
+        let (revision, load_path) = crate::PROG_GEN_CONFIG.test_template_load_path_revision();
+        let current_dir = std::env::current_dir().ok();
+        self.add_test_from_template_with_load_path(
+            id,
+            name,
+            tester,
+            template_name,
+            library_name,
+            revision,
+            &load_path,
+            current_dir.as_deref(),
+        )
+    }
+
+    pub(crate) fn add_test_from_template_with_config(
+        &mut self,
+        id: usize,
+        name: String,
+        tester: &SupportedTester,
+        template_name: &str,
+        library_name: Option<&str>,
+        config: &ConfigSnapshot,
+    ) -> Result<()> {
+        self.add_test_from_template_with_load_path(
+            id,
+            name,
+            tester,
+            template_name,
+            library_name,
+            config.test_template_load_path_revision,
+            &config.test_template_load_path,
+            config.current_dir.as_deref(),
+        )
+    }
+
+    fn add_test_from_template_with_load_path(
+        &mut self,
+        id: usize,
+        name: String,
+        tester: &SupportedTester,
+        template_name: &str,
+        library_name: Option<&str>,
+        revision: usize,
+        load_path: &[PathBuf],
+        current_dir: Option<&Path>,
+    ) -> Result<()> {
         let library_name = match library_name {
             Some(d) => d,
             None => "std",
@@ -301,11 +349,25 @@ impl Model {
             let mut test = Test::new(template_name, 0, tester.to_owned());
 
             if matches!(tester, SupportedTester::J750 | SupportedTester::ULTRAFLEX) {
-                let base_template = load_test_from_lib(tester, "_internal", "test_instance")?;
+                let base_template = load_test_from_lib_with_load_path(
+                    tester,
+                    "_internal",
+                    "test_instance",
+                    revision,
+                    load_path,
+                    current_dir,
+                )?;
                 test.import_test_template(&base_template)?;
             }
 
-            let test_template = load_test_from_lib(tester, library_name, template_name)?;
+            let test_template = load_test_from_lib_with_load_path(
+                tester,
+                library_name,
+                template_name,
+                revision,
+                load_path,
+                current_dir,
+            )?;
             test.import_test_template(&test_template)?;
             self.templates
                 .get_mut(library_name)
@@ -353,6 +415,44 @@ impl Model {
         name: String,
         tester: &SupportedTester,
     ) -> Result<()> {
+        let (revision, load_path) = crate::PROG_GEN_CONFIG.test_template_load_path_revision();
+        let current_dir = std::env::current_dir().ok();
+        self.add_test_invocation_with_load_path(
+            id,
+            name,
+            tester,
+            revision,
+            &load_path,
+            current_dir.as_deref(),
+        )
+    }
+
+    pub(crate) fn add_test_invocation_with_config(
+        &mut self,
+        id: usize,
+        name: String,
+        tester: &SupportedTester,
+        config: &ConfigSnapshot,
+    ) -> Result<()> {
+        self.add_test_invocation_with_load_path(
+            id,
+            name,
+            tester,
+            config.test_template_load_path_revision,
+            &config.test_template_load_path,
+            config.current_dir.as_deref(),
+        )
+    }
+
+    fn add_test_invocation_with_load_path(
+        &mut self,
+        id: usize,
+        name: String,
+        tester: &SupportedTester,
+        revision: usize,
+        load_path: &[PathBuf],
+        current_dir: Option<&Path>,
+    ) -> Result<()> {
         if !self.templates.contains_key("_internal") {
             self.templates
                 .insert("_internal".to_string(), IndexMap::new());
@@ -365,7 +465,14 @@ impl Model {
         let test = match template_name {
             Some(template_name) => {
                 if let None = self.templates["_internal"].get(template_name) {
-                    let test_template = load_test_from_lib(tester, "_internal", template_name)?;
+                    let test_template = load_test_from_lib_with_load_path(
+                        tester,
+                        "_internal",
+                        template_name,
+                        revision,
+                        load_path,
+                        current_dir,
+                    )?;
                     let mut t = Test::new(template_name, 0, tester.to_owned());
                     t.import_test_template(&test_template)?;
                     self.templates

@@ -6,7 +6,9 @@ use crate::prog_gen::visualization::build_flow_visualization_files;
 use crate::prog_gen::{
     process_flow_with_config, Model, PatternReferenceType, PatternType, VariableType,
 };
-use crate::utils::file::{dedup_last_write, write_files_parallel};
+use crate::utils::file::{
+    acquire_destination_locks, dedup_last_write, write_files_ordered, write_files_parallel,
+};
 use crate::{Result, FLOW, PROG_GEN_CONFIG};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -252,10 +254,18 @@ pub(crate) fn render_internal(
         Ok(model)
     })?;
 
-    // Preserve legacy flow-order overwrite semantics when generated paths collide
-    // (for example, distinct flow names that sanitize to the same visualization stem).
-    let pending_files = dedup_last_write(pending_files)?;
-    let mut files = write_files_parallel(pending_files, compute_digests)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((files, model))
+    let _pub_guard = acquire_destination_locks(pending_files.iter().map(|(p, _)| p.as_path()))?;
+    if compute_digests {
+        // Preserve flow-order overwrite semantics when generated paths collide and return sorted,
+        // unique `(path, sha256_hex)` pairs matching the final bytes on disk.
+        let pending_files = dedup_last_write(pending_files)?;
+        let mut files = write_files_parallel(pending_files, true)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((files, model))
+    } else {
+        // Legacy path-only API: preserve original emission order, multiplicity, and fail-fast
+        // ordered write-failure semantics.
+        let paths = write_files_ordered(pending_files)?;
+        Ok((paths.into_iter().map(|p| (p, None)).collect(), model))
+    }
 }

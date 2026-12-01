@@ -80,6 +80,27 @@ fn load_test_from_lib_in(
     test_name: &str,
     current_dir: Option<&std::path::Path>,
 ) -> Result<TestTemplate> {
+    let (revision, load_path) = crate::PROG_GEN_CONFIG.test_template_load_path_revision();
+    load_test_from_lib_with_load_path(
+        tester,
+        lib_name,
+        test_name,
+        revision,
+        &load_path,
+        current_dir,
+    )
+}
+
+/// Loads a test method definition using an explicit snapshotted load path, revision, and working
+/// directory so concurrent changes to `PROG_GEN_CONFIG` cannot split a render across template sets.
+pub(crate) fn load_test_from_lib_with_load_path(
+    tester: &SupportedTester,
+    lib_name: &str,
+    test_name: &str,
+    revision: usize,
+    load_path: &[PathBuf],
+    current_dir: Option<&std::path::Path>,
+) -> Result<TestTemplate> {
     log_trace!(
         "Looking for test template definition '{}' in library '{}' (for {})",
         test_name,
@@ -90,11 +111,10 @@ fn load_test_from_lib_in(
 
     let key = format!("{}_{}_{}", &tester_name, lib_name, test_name);
 
-    let (revision, load_path) = crate::PROG_GEN_CONFIG.test_template_load_path_revision();
     // A relative directory is found from the current directory, as when it is opened
     let load_path: Vec<PathBuf> = match current_dir {
         Some(dir) => load_path.iter().map(|p| dir.join(p)).collect(),
-        None => load_path,
+        None => load_path.to_vec(),
     };
 
     if let Some((loaded_revision, loaded_from, t)) = LOADED_TESTS.read().unwrap().get(&key) {
@@ -112,10 +132,14 @@ fn load_test_from_lib_in(
             // Get the file contents
             let contents = std::fs::read_to_string(&path)?;
             let t: TestTemplate = serde_json::from_str(&contents)?;
-            LOADED_TESTS
-                .write()
-                .unwrap()
-                .insert(key, (revision, load_path.clone(), t.clone()));
+            let mut cache = LOADED_TESTS.write().unwrap();
+            let should_update = match cache.get(&key) {
+                Some((existing_rev, _, _)) => revision >= *existing_rev,
+                None => true,
+            };
+            if should_update {
+                cache.insert(key, (revision, load_path.clone(), t.clone()));
+            }
             return Ok(t);
         }
         if path.parent().unwrap().exists() {
@@ -133,10 +157,14 @@ fn load_test_from_lib_in(
 
     match import_test_template(&format!("{}/{}/{}.json", tester_name, lib_name, test_name)) {
         Ok(t) => {
-            LOADED_TESTS
-                .write()
-                .unwrap()
-                .insert(key, (revision, load_path.clone(), t.clone()));
+            let mut cache = LOADED_TESTS.write().unwrap();
+            let should_update = match cache.get(&key) {
+                Some((existing_rev, _, _)) => revision >= *existing_rev,
+                None => true,
+            };
+            if should_update {
+                cache.insert(key, (revision, load_path.clone(), t.clone()));
+            }
             return Ok(t);
         }
         Err(e) => {
@@ -189,6 +217,7 @@ mod unit_tests {
 
     #[test]
     fn a_loaded_template_is_not_served_once_the_load_path_changes() {
+        let _lock = crate::prog_gen::config::TEMPLATE_LOAD_PATH_TEST_LOCK.lock();
         let original_load_path = crate::PROG_GEN_CONFIG.test_template_load_path();
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();

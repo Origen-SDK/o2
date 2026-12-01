@@ -4,7 +4,9 @@ use crate::prog_gen::config::{ConfigSnapshot, SMT8Config};
 use crate::prog_gen::model::TestCollectionItem;
 use crate::prog_gen::{BinType, FlowCondition, GroupType, LoopCount, Model, ParamValue, PGM};
 #[cfg(test)]
-use crate::utils::file::{dedup_last_write, preflight_destinations, write_files_parallel};
+use crate::utils::file::{
+    dedup_last_write, preflight_destinations, write_files_ordered, write_files_parallel,
+};
 use crate::Result;
 use indexmap::IndexMap;
 use rayon::prelude::*;
@@ -246,11 +248,16 @@ fn run_with_options_internal(
     compute_digests: bool,
 ) -> Result<(Model, Vec<(PathBuf, Option<String>)>)> {
     let (model, pending_files) = render_to_buffers_with_options(ast, output_dir, model, options)?;
-    let pending_files = dedup_last_write(pending_files)?;
-    preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
-    let mut generated_files = write_files_parallel(pending_files, compute_digests)?;
-    generated_files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((model, generated_files))
+    if compute_digests {
+        let pending_files = dedup_last_write(pending_files)?;
+        preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
+        let mut generated_files = write_files_parallel(pending_files, true)?;
+        generated_files.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((model, generated_files))
+    } else {
+        let paths = write_files_ordered(pending_files)?;
+        Ok((model, paths.into_iter().map(|p| (p, None)).collect()))
+    }
 }
 
 fn render_to_buffers_with_options(
@@ -305,11 +312,11 @@ fn render_to_buffers_with_options(
 
     let mut pending_files =
         Vec::with_capacity(flow_outcomes.len() + usize::from(limits_buffer.is_some()));
-    for outcome in flow_outcomes {
-        pending_files.push(outcome?);
-    }
     if let Some(limits) = limits_buffer {
         pending_files.push(limits);
+    }
+    for outcome in flow_outcomes {
+        pending_files.push(outcome?);
     }
     Ok((model, pending_files))
 }
@@ -1610,27 +1617,56 @@ mod tests {
 
     #[test]
     fn blocked_destination_prevents_writing_later_flow_files() -> crate::Result<()> {
-        let flow = node!(PGM::Flow, "main".to_string() =>
-            node!(PGM::Group, "blocked".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g1")) =>
-                node!(PGM::TestStr, "t_blocked".to_string(), FlowID::from_str("t1"), None, None, None)
-            ),
-            node!(PGM::Group, "later".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g2")) =>
-                node!(PGM::TestStr, "t_later".to_string(), FlowID::from_str("t2"), None, None, None)
+        let build = || -> crate::Result<(crate::ast::Node<PGM>, Model)> {
+            let flow = node!(PGM::Flow, "main".to_string() =>
+                node!(PGM::Group, "earlier".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g0")) =>
+                    node!(PGM::TestStr, "t_earlier".to_string(), FlowID::from_str("t0"), None, None, None)
+                ),
+                node!(PGM::Group, "blocked".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g1")) =>
+                    node!(PGM::TestStr, "t_blocked".to_string(), FlowID::from_str("t1"), None, None, None)
+                ),
+                node!(PGM::Group, "later".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g2")) =>
+                    node!(PGM::TestStr, "t_later".to_string(), FlowID::from_str("t2"), None, None, None)
+                )
+            );
+            let mut flow_ast = crate::ast::AST::new();
+            flow_ast.start(flow);
+            process_flow(
+                &flow_ast,
+                Model::new(SupportedTester::V93KSMT8),
+                SupportedTester::V93KSMT8,
+                true,
             )
-        );
-        let mut flow_ast = crate::ast::AST::new();
-        flow_ast.start(flow);
-        let (ast, model) = process_flow(
-            &flow_ast,
-            Model::new(SupportedTester::V93KSMT8),
-            SupportedTester::V93KSMT8,
-            true,
-        )?;
+        };
+
+        // Existing directory at BLOCKED.flow: earlier sibling is written, later sibling is not.
+        let (ast, model) = build()?;
         let dir = tempdir()?;
         let blocked_dir = dir.path().join("main").join("BLOCKED.flow");
         fs::create_dir_all(&blocked_dir)?;
         assert!(run(&ast, dir.path(), model).is_err());
+        assert!(dir.path().join("main").join("EARLIER.flow").exists());
         assert!(!dir.path().join("main").join("LATER.flow").exists());
+
+        // Read-only regular file at BLOCKED.flow: earlier sibling is written, later sibling is not.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (ast, model) = build()?;
+            let dir_ro = tempdir()?;
+            let sub = dir_ro.path().join("main");
+            fs::create_dir_all(&sub)?;
+            let blocked_file = sub.join("BLOCKED.flow");
+            fs::write(&blocked_file, b"locked")?;
+            fs::set_permissions(&blocked_file, fs::Permissions::from_mode(0o444))?;
+            let write_blocked = fs::write(&blocked_file, b"probe").is_err();
+            if write_blocked {
+                assert!(run(&ast, dir_ro.path(), model).is_err());
+                assert!(sub.join("EARLIER.flow").exists());
+                assert!(!sub.join("LATER.flow").exists());
+            }
+            fs::set_permissions(&blocked_file, fs::Permissions::from_mode(0o644))?;
+        }
         Ok(())
     }
 

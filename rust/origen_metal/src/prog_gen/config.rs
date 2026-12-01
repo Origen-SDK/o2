@@ -2,6 +2,10 @@ use super::UniquenessOption;
 use parking_lot::RwLock;
 use std::path::PathBuf;
 
+#[cfg(test)]
+pub(crate) static TEMPLATE_LOAD_PATH_TEST_LOCK: parking_lot::Mutex<()> =
+    parking_lot::Mutex::new(());
+
 /// Configuration for the program generator, an singleton is instantiated as
 /// `PROG_GEN_CONFIG` in `lib.rs`
 #[derive(Debug)]
@@ -48,6 +52,9 @@ pub struct ConfigSnapshot {
     pub smt8_empty_else: bool,
     pub smt8_o1_formatting: bool,
     pub smt8_keep_sub_flow_instance_case: bool,
+    pub test_template_load_path: Vec<PathBuf>,
+    pub(crate) test_template_load_path_revision: usize,
+    pub(crate) current_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -215,6 +222,8 @@ impl Config {
 
     /// Capture an immutable snapshot of all render-relevant configuration values.
     pub fn snapshot(&self) -> ConfigSnapshot {
+        let (test_template_load_path_revision, test_template_load_path) =
+            self.test_template_load_path_revision();
         ConfigSnapshot {
             app_name: self.app_name(),
             debug_enabled: self.debug_enabled(),
@@ -225,6 +234,9 @@ impl Config {
             smt8_empty_else: self.smt8_empty_else(),
             smt8_o1_formatting: self.smt8_o1_formatting(),
             smt8_keep_sub_flow_instance_case: self.smt8_keep_sub_flow_instance_case(),
+            test_template_load_path,
+            test_template_load_path_revision,
+            current_dir: std::env::current_dir().ok(),
         }
     }
 }

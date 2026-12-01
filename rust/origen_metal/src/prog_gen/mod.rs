@@ -286,7 +286,7 @@ pub(crate) fn process_flow_with_config(
                 })?;
             log_debug!("Extracting initial model from flow for tester {:?}", tester);
             let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                processors::initial_model_extract::run(&ast, tester, model)
+                processors::initial_model_extract::run_with_config(&ast, tester, model, config)
             }));
             match validation.join() {
                 Ok(validated) => validated?,
@@ -301,7 +301,7 @@ pub(crate) fn process_flow_with_config(
     } else {
         log_debug!("Extracting initial model from flow for tester {:?}", tester);
         //ast.to_file("pre_initial_model_extract_ast.txt")?;
-        processors::initial_model_extract::run(&ast, tester, model)
+        processors::initial_model_extract::run_with_config(&ast, tester, model, config)
     };
     (ast, m) = extracted?;
 
@@ -440,5 +440,78 @@ mod tests {
         assert!(processed(3)?.contains("Else"));
         assert!(!processed(2)?.contains("Else"));
         Ok(())
+    }
+
+    #[test]
+    fn process_flow_uses_snapshotted_template_load_path_across_global_changes() -> crate::Result<()>
+    {
+        let _lock = config::TEMPLATE_LOAD_PATH_TEST_LOCK.lock();
+        let original_load_path = crate::PROG_GEN_CONFIG.test_template_load_path();
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+
+        let write_tpl = |root: &Path, name: &str, class_name: &str| -> crate::Result<()> {
+            let p = root.join(format!("v93ksmt8/snap_tpl_lib/{}.json", name));
+            std::fs::create_dir_all(p.parent().unwrap())?;
+            std::fs::write(
+                p,
+                format!(r#"{{"class_name": "{}", "parameters": {{}}}}"#, class_name),
+            )?;
+            Ok(())
+        };
+
+        write_tpl(dir_a.path(), "first", "lib_a.First")?;
+        write_tpl(dir_a.path(), "second", "lib_a.Second")?;
+        // Path B changes `first` and omits `second` completely.
+        write_tpl(dir_b.path(), "first", "lib_b.First")?;
+
+        let mut flow = AST::new();
+        flow.push_and_open(Node::new(PGM::Flow("snap_tpl".to_string())));
+        flow.push(Node::new(PGM::DefTest(
+            1,
+            "t_first".to_string(),
+            SupportedTester::V93KSMT8,
+            "snap_tpl_lib".to_string(),
+            "first".to_string(),
+        )));
+        flow.push(Node::new(PGM::DefTest(
+            2,
+            "t_second".to_string(),
+            SupportedTester::V93KSMT8,
+            "snap_tpl_lib".to_string(),
+            "second".to_string(),
+        )));
+
+        let result = std::panic::catch_unwind(|| -> crate::Result<()> {
+            crate::PROG_GEN_CONFIG.set_test_template_load_path(vec![dir_a.path().to_path_buf()]);
+            let snapshot = crate::PROG_GEN_CONFIG.snapshot();
+
+            // Switch the global load path to B and warm the cache with B's version of `first`.
+            crate::PROG_GEN_CONFIG.set_test_template_load_path(vec![dir_b.path().to_path_buf()]);
+            let loaded_b = load_test_from_lib(&SupportedTester::V93KSMT8, "snap_tpl_lib", "first")?;
+            assert_eq!(loaded_b.class_name.as_deref(), Some("lib_b.First"));
+
+            // Extraction with the earlier snapshot must still resolve both templates from A.
+            let (_ast, model) = process_flow_with_config(
+                &flow,
+                Model::new(SupportedTester::V93KSMT8),
+                SupportedTester::V93KSMT8,
+                true,
+                &snapshot,
+            )?;
+            assert_eq!(model.tests[&1].class_name.as_deref(), Some("lib_a.First"));
+            assert_eq!(model.tests[&2].class_name.as_deref(), Some("lib_a.Second"));
+
+            // Global cache for the newer revision B must remain intact.
+            let loaded_b_again =
+                load_test_from_lib(&SupportedTester::V93KSMT8, "snap_tpl_lib", "first")?;
+            assert_eq!(loaded_b_again.class_name.as_deref(), Some("lib_b.First"));
+            Ok(())
+        });
+        crate::PROG_GEN_CONFIG.set_test_template_load_path(original_load_path);
+        match result {
+            Ok(res) => res,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 }

@@ -9,31 +9,18 @@ use crate::prog_gen::config::ConfigSnapshot;
 use crate::prog_gen::process_flow;
 use crate::prog_gen::visualization::build_flow_visualization_files;
 use crate::prog_gen::{process_flow_with_config, Model, SupportedTester, PGM};
-use crate::utils::file::{dest_path_key, write_files_parallel, DestPathKey, HashingWriter};
+use crate::utils::file::{
+    acquire_destination_locks, dedup_last_write, dest_path_key, write_files_ordered,
+    write_files_parallel, DestPathKey,
+};
 use crate::{Result, FLOW, PROG_GEN_CONFIG};
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use flow::FlowGenerator;
 use patterns::write_referenced_list;
 use resources::{ResourceGenerator, ResourceRow};
-
-lazy_static! {
-    static ref OUTPUT_DIR_LOCKS: Mutex<HashMap<DestPathKey, Arc<Mutex<()>>>> =
-        Mutex::new(HashMap::new());
-}
-
-fn lock_output_dir(output_dir: &Path) -> Result<Arc<Mutex<()>>> {
-    let key = dest_path_key(output_dir)?;
-    let mut locks = OUTPUT_DIR_LOCKS.lock();
-    Ok(locks
-        .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone())
-}
 
 const FLOW_HEADER: [&str; 4] = [
     "DTFlowtableSheet,version=2.2:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1\tFlow Table",
@@ -72,11 +59,7 @@ pub(crate) fn render_internal(
     config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
-    std::fs::create_dir_all(output_dir)?;
-    let dir_lock = lock_output_dir(output_dir)?;
-    let _dir_guard = dir_lock.lock();
-
-    let mut generated: Vec<(PathBuf, Option<String>)> = vec![];
+    let mut pending_flow_files: Vec<(PathBuf, Vec<u8>)> = vec![];
     let mut resource_rows = vec![];
     let mut referenced_patterns = vec![];
     let model = FLOW.with_all_flows(|flows| {
@@ -85,33 +68,56 @@ pub(crate) fn render_internal(
             let (ast, next_model) =
                 process_flow_with_config(flow, model, SupportedTester::ULTRAFLEX, true, config)?;
             if config.flow_visualization_enabled {
-                let viz_items = build_flow_visualization_files(
+                pending_flow_files.append(&mut build_flow_visualization_files(
                     name,
                     SupportedTester::ULTRAFLEX,
                     &ast,
                     &next_model,
                     output_dir,
-                )?;
-                generated.append(&mut write_files_parallel(viz_items, compute_digests)?);
+                )?);
             }
             let (next_model, mut files, mut rows, mut patterns) =
-                render_flow_with_digests(&ast, output_dir, next_model, name, compute_digests)?;
+                render_flow_to_buffers(&ast, output_dir, next_model, name)?;
             model = next_model;
-            generated.append(&mut files);
+            pending_flow_files.append(&mut files);
             resource_rows.append(&mut rows);
             referenced_patterns.append(&mut patterns);
         }
         Ok(model)
     })?;
-    for (path, digest) in
-        ResourceGenerator::new(resource_rows).render_with_digests(output_dir, compute_digests)?
-    {
+
+    let resource_generator = ResourceGenerator::new(resource_rows);
+    let mut lock_paths: Vec<PathBuf> = pending_flow_files
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    lock_paths.extend(resource_generator.sheet_paths(output_dir));
+    if !referenced_patterns.is_empty() {
+        lock_paths.push(output_dir.join("referenced.list"));
+    }
+    let _pub_guard = acquire_destination_locks(lock_paths.iter().map(PathBuf::as_path))?;
+
+    std::fs::create_dir_all(output_dir)?;
+
+    let mut generated: Vec<(PathBuf, Option<String>)> = if compute_digests {
+        let deduped = dedup_last_write(pending_flow_files)?;
+        write_files_parallel(deduped, true)?
+    } else {
+        write_files_ordered(pending_flow_files)?
+            .into_iter()
+            .map(|path| (path, None))
+            .collect()
+    };
+    for (path, digest) in resource_generator.render_with_digests(output_dir, compute_digests)? {
         generated.push((path, digest));
     }
     if let Some((path, digest)) =
         write_referenced_list(output_dir, referenced_patterns, compute_digests)?
     {
         generated.push((path, digest));
+    }
+    if !compute_digests {
+        return Ok((generated, model));
     }
     let mut last_index: HashMap<DestPathKey, usize> = HashMap::with_capacity(generated.len());
     let mut keys = Vec::with_capacity(generated.len());
@@ -137,25 +143,19 @@ fn render_flow(
     model: Model,
     flow_name: &str,
 ) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
-    let (model, files, rows, patterns) =
-        render_flow_with_digests(ast, output_dir, model, flow_name, false)?;
-    Ok((
-        model,
-        files.into_iter().map(|(path, _)| path).collect(),
-        rows,
-        patterns,
-    ))
+    let (model, files, rows, patterns) = render_flow_to_buffers(ast, output_dir, model, flow_name)?;
+    let paths = write_files_ordered(files)?;
+    Ok((model, paths, rows, patterns))
 }
 
-fn render_flow_with_digests(
+fn render_flow_to_buffers(
     ast: &Node<PGM>,
     output_dir: &Path,
     model: Model,
     flow_name: &str,
-    compute_digests: bool,
 ) -> Result<(
     Model,
-    Vec<(PathBuf, Option<String>)>,
+    Vec<(PathBuf, Vec<u8>)>,
     Vec<ResourceRow>,
     Vec<String>,
 )> {
@@ -163,26 +163,26 @@ fn render_flow_with_digests(
     ast.process(&mut generator)?;
 
     let flow_path = output_dir.join(format!("{}_flow.txt", flow_name));
-    let flow_digest = write_sheet(&flow_path, &FLOW_HEADER, &generator.rows, compute_digests)?;
+    let flow_bytes = render_sheet_bytes(&FLOW_HEADER, &generator.rows)?;
 
     let instance_path = output_dir.join(format!("{}_instances.txt", flow_name));
-    let instance_digest = generator.write_instances(&instance_path, flow_name, compute_digests)?;
+    let instance_bytes = generator.render_instances_bytes(flow_name)?;
 
     let patset_path = output_dir.join(format!("{}_patsets.txt", flow_name));
-    let patset_digest = generator.write_patsets(&patset_path, compute_digests)?;
+    let patset_bytes = generator.render_patsets_bytes()?;
 
     let mut files = vec![
-        (flow_path, flow_digest),
-        (instance_path, instance_digest),
-        (patset_path, patset_digest),
+        (flow_path, flow_bytes),
+        (instance_path, instance_bytes),
+        (patset_path, patset_bytes),
     ];
     let patgroups_path = output_dir.join(format!("{}_patgroups.txt", flow_name));
-    if let Some(digest) = generator.write_patgroups(&patgroups_path, compute_digests)? {
-        files.push((patgroups_path, digest));
+    if let Some(bytes) = generator.render_patgroups_bytes()? {
+        files.push((patgroups_path, bytes));
     }
     let patsubrs_path = output_dir.join(format!("{}_patsubrs.txt", flow_name));
-    if let Some(digest) = generator.write_patsubrs(&patsubrs_path, compute_digests)? {
-        files.push((patsubrs_path, digest));
+    if let Some(bytes) = generator.render_patsubrs_bytes()? {
+        files.push((patsubrs_path, bytes));
     }
 
     let patterns = generator
@@ -200,20 +200,15 @@ fn render_flow_with_digests(
     Ok((generator.model, files, generator.resources_rows, patterns))
 }
 
-fn write_sheet(
-    path: &Path,
-    header: &[&str],
-    rows: &[String],
-    compute_digests: bool,
-) -> Result<Option<String>> {
-    let mut file = HashingWriter::with_hashing(std::fs::File::create(path)?, compute_digests);
+fn render_sheet_bytes(header: &[&str], rows: &[String]) -> Result<Vec<u8>> {
+    let mut file: Vec<u8> = Vec::new();
     for line in header {
         writeln!(file, "{}", line)?;
     }
     for row in rows {
         writeln!(file, "{}", row)?;
     }
-    Ok(file.finish_optional()?)
+    Ok(file)
 }
 
 #[cfg(test)]

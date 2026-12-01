@@ -4,7 +4,9 @@ from collections import OrderedDict
 from collections.abc import Mapping
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import threading
 from types import MappingProxyType
 
@@ -100,17 +102,29 @@ def test_render_program_for_and_with_digests_are_deterministic_and_identical(tmp
     )
 
     # Deterministic sorted path ordering
-    assert plain_files == sorted(plain_files)
+    # Path-only API preserves original emission order (limits first per flow, then sub-flows in
+    # close order, then top-level flow); digest API returns sorted, unique destinations.
+    expected_plain_rel = []
+    for flow_name in ("zeta", "alpha", "beta"):
+        expected_plain_rel.append(Path("limits") / "Main.{}_Tests.csv".format(flow_name.upper()))
+        for idx in reversed(range(6)):
+            expected_plain_rel.append(
+                Path("flows") / flow_name / "{}_GRP_{:02d}.flow".format(flow_name.upper(), idx)
+            )
+        expected_plain_rel.append(Path("flows") / "{}.flow".format(flow_name.upper()))
+
     digest_paths = [p for p, _ in digest_pairs]
     assert digest_paths == sorted(digest_paths)
 
     # Exact relative path set & byte-for-byte identical outputs
     plain_rel = [Path(p).relative_to(out_plain) for p in plain_files]
     digest_rel = [Path(p).relative_to(out_digests) for p in digest_paths]
-    assert plain_rel == digest_rel
+    assert plain_rel == expected_plain_rel
+    assert plain_rel != sorted(plain_rel)
+    assert sorted(plain_rel) == digest_rel
     assert len(plain_rel) == 3 * (1 + 6 + 1)  # 3 flows * (top + 6 groups + limits csv)
 
-    for p_plain, (p_dig, digest) in zip(plain_files, digest_pairs):
+    for p_plain, (p_dig, digest) in zip(sorted(plain_files), digest_pairs):
         bytes_plain = Path(p_plain).read_bytes()
         bytes_dig = Path(p_dig).read_bytes()
         assert bytes_plain == bytes_dig
@@ -532,6 +546,15 @@ def test_write_files_with_digests_rejects_aliased_paths_without_writing(tmp_path
         write_files_with_digests([(str(direct), "first"), (str(aliased), "second")])
     assert not direct.exists()
 
+    # Existing file + alias traversing a not-yet-created directory must be rejected without
+    # altering the original file contents.
+    existing = tmp_path / "existing.txt"
+    existing.write_bytes(b"keep-original-bytes")
+    via_missing = tmp_path / "missing_dir" / ".." / "existing.txt"
+    with pytest.raises(RuntimeError, match="Duplicate destination path"):
+        write_files_with_digests([(str(existing), "overwrite-1"), (str(via_missing), "overwrite-2")])
+    assert existing.read_bytes() == b"keep-original-bytes"
+
 
 def test_write_files_with_digests_mixed_success_and_failure_contract(tmp_path):
     ok_before = tmp_path / "before.txt"
@@ -669,16 +692,288 @@ def test_set_attrs_respects_ordered_dict_move_to_end_order(tmp_path):
 
 
 def test_smt8_write_error_does_not_write_later_flow_files(tmp_path):
+    def build_three_sibling_flow():
+        om.prog_gen.reset()
+        interface = om.interface.PyInterface()
+        refs = om.prog_gen.start_new_flow("main", None, None, None)
+        for group_name, suite_name in [
+            ("earlier", "suite_earlier"),
+            ("blocked", "suite_blocked"),
+            ("later", "suite_later"),
+        ]:
+            with interface.group(group_name):
+                interface.add_test(suite_name, False)
+        om.prog_gen.end_flow(refs)
+
+    # Case 1: existing directory at BLOCKED.flow -> earlier sibling is written, later is not.
+    build_three_sibling_flow()
+    dir_case = tmp_path / "dir_blocked"
+    (dir_case / "flows" / "main" / "BLOCKED.flow").mkdir(parents=True)
+    with pytest.raises(RuntimeError):
+        render_program_for("v93ksmt8", str(dir_case))
+    assert (dir_case / "flows" / "main" / "EARLIER.flow").exists()
+    assert not (dir_case / "flows" / "main" / "LATER.flow").exists()
+
+    # Case 2: read-only regular file at BLOCKED.flow -> earlier sibling is written, later is not.
+    if os.name == "posix":
+        build_three_sibling_flow()
+        ro_case = tmp_path / "ro_blocked"
+        sub = ro_case / "flows" / "main"
+        sub.mkdir(parents=True)
+        blocked_file = sub / "BLOCKED.flow"
+        blocked_file.write_text("locked", encoding="utf-8")
+        blocked_file.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        try:
+            can_write = True
+            try:
+                blocked_file.write_text("probe", encoding="utf-8")
+            except OSError:
+                can_write = False
+            if not can_write:
+                with pytest.raises(RuntimeError):
+                    render_program_for("v93ksmt8", str(ro_case))
+                assert (sub / "EARLIER.flow").exists()
+                assert not (sub / "LATER.flow").exists()
+        finally:
+            blocked_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+
+def test_smt7_write_error_stops_in_order_on_path_only_api(tmp_path):
+    def build_three_flows():
+        om.prog_gen.reset()
+        interface = om.interface.PyInterface()
+        for flow_name in ("earlier", "blocked", "later"):
+            refs = om.prog_gen.start_new_flow(flow_name, None, None, None)
+            with interface.if_enable("en_{}".format(flow_name)):
+                interface.set_flag("flag_{}".format(flow_name))
+            om.prog_gen.end_flow(refs)
+
+    # Directory blocking middle flow
+    build_three_flows()
+    dir_case = tmp_path / "smt7_dir"
+    (dir_case / "testflow" / "blocked.tf").mkdir(parents=True)
+    with pytest.raises(RuntimeError):
+        render_program_for("v93ksmt7", str(dir_case))
+    assert (dir_case / "testflow" / "earlier.tf").exists()
+    assert not (dir_case / "testflow" / "later.tf").exists()
+
+    # Read-only regular file blocking middle flow
+    if os.name == "posix":
+        build_three_flows()
+        ro_case = tmp_path / "smt7_ro"
+        tf_dir = ro_case / "testflow"
+        tf_dir.mkdir(parents=True)
+        blocked_file = tf_dir / "blocked.tf"
+        blocked_file.write_text("locked", encoding="utf-8")
+        blocked_file.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        try:
+            can_write = True
+            try:
+                blocked_file.write_text("probe", encoding="utf-8")
+            except OSError:
+                can_write = False
+            if not can_write:
+                with pytest.raises(RuntimeError):
+                    render_program_for("v93ksmt7", str(ro_case))
+                assert (tf_dir / "earlier.tf").exists()
+                assert not (tf_dir / "later.tf").exists()
+        finally:
+            blocked_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+
+def test_path_only_api_preserves_order_and_multiplicity_on_colliding_flows(tmp_path):
+    # SMT8 colliding top-level flows
     interface = om.interface.PyInterface()
-    refs = om.prog_gen.start_new_flow("main", None, None, None)
-    for group_name, suite_name in [("blocked", "suite_blocked"), ("later", "suite_later")]:
-        with interface.group(group_name):
-            interface.add_test(suite_name, False)
+    for flow_name, suite_name in [("main", "suite_lower"), ("MAIN", "suite_upper")]:
+        refs = om.prog_gen.start_new_flow(flow_name, None, None, None)
+        interface.add_test(suite_name, False)
+        om.prog_gen.end_flow(refs)
+
+    plain_smt8 = render_program_for("v93ksmt8", str(tmp_path / "smt8_plain"))
+    digest_smt8 = render_program_for_with_digests("v93ksmt8", str(tmp_path / "smt8_dig"))
+    plain_smt8_rel = [str(Path(p).relative_to(tmp_path / "smt8_plain")).replace("\\", "/") for p in plain_smt8]
+    assert plain_smt8_rel == [
+        "limits/Main.MAIN_Tests.csv",
+        "flows/MAIN.flow",
+        "limits/Main.MAIN_Tests.csv",
+        "flows/MAIN.flow",
+    ]
+    assert [str(Path(p).relative_to(tmp_path / "smt8_dig")).replace("\\", "/") for p, _ in digest_smt8] == [
+        "flows/MAIN.flow",
+        "limits/Main.MAIN_Tests.csv",
+    ]
+
+    # SMT7 colliding visualization stems
+    om.prog_gen.reset()
+    interface = om.interface.PyInterface()
+    for flow_name in ("a+b", "a b"):
+        refs = om.prog_gen.start_new_flow(flow_name, None, None, None)
+        with interface.if_enable("en_{}".format(flow_name.replace("+", "p").replace(" ", "s"))):
+            interface.set_flag("f_{}".format(flow_name.replace("+", "p").replace(" ", "s")))
+        om.prog_gen.end_flow(refs)
+
+    plain_smt7 = render_program_for("v93ksmt7", str(tmp_path / "smt7_plain"), flow_visualization=True)
+    digest_smt7 = render_program_for_with_digests("v93ksmt7", str(tmp_path / "smt7_dig"), flow_visualization=True)
+    assert sum(1 for p in plain_smt7 if Path(p).name == "a_b.flow.json") == 2
+    assert sum(1 for p, _ in digest_smt7 if Path(p).name == "a_b.flow.json") == 1
+    assert [p for p, _ in digest_smt7] == sorted(p for p, _ in digest_smt7)
+
+    # UltraFLEX colliding visualization stems
+    om.prog_gen.reset()
+    igxl = om.tester_apis.IGXL("ULTRAFLEX")
+    for flow_name in ("a+b", "a b"):
+        refs = om.prog_gen.start_new_flow(flow_name, None, None, None)
+        igxl.add_ac_spec("spec_{}".format(flow_name.replace("+", "p").replace(" ", "s")), "nom", typ=1e-9)
+        om.prog_gen.end_flow(refs)
+
+    plain_uflex = render_program_for("ULTRAFLEX", str(tmp_path / "uflex_plain"), flow_visualization=True)
+    digest_uflex = render_program_for_with_digests("ULTRAFLEX", str(tmp_path / "uflex_dig"), flow_visualization=True)
+    assert sum(1 for p in plain_uflex if Path(p).name == "a_b.flow.json") == 2
+    assert sum(1 for p, _ in digest_uflex if Path(p).name == "a_b.flow.json") == 1
+    assert [p for p, _ in digest_uflex] == sorted(p for p, _ in digest_uflex)
+
+
+def test_render_snapshots_template_load_path_across_two_templates(tmp_path):
+    tpl_a = tmp_path / "tpl_a"
+    tpl_b = tmp_path / "tpl_b"
+    for root, prefix in ((tpl_a, "lib_a"), (tpl_b, "lib_b")):
+        _write_smt8_template(root, "dual_lib", "first_tm", {"class_name": "{}.First".format(prefix), "parameters": {}})
+        _write_smt8_template(root, "dual_lib", "second_tm", {"class_name": "{}.Second".format(prefix), "parameters": {}})
+
+    v93k = om.tester_apis.V93K(8)
+    interface = om.interface.PyInterface()
+    # Use colliding flow names as well to exercise sequential extraction with multiple lookups.
+    for flow_name in ("dual_flow", "DUAL_FLOW", "other_flow"):
+        refs = om.prog_gen.start_new_flow(flow_name, None, None, None)
+        for idx in range(6):
+            tm1 = v93k.new_test_method("first_tm", "dual_lib")
+            s1 = v93k.new_test_suite("s1_{}_{}".format(flow_name, idx))
+            s1.set_attr("test_method", tm1)
+            interface.add_test(s1, False)
+
+            tm2 = v93k.new_test_method("second_tm", "dual_lib")
+            s2 = v93k.new_test_suite("s2_{}_{}".format(flow_name, idx))
+            s2.set_attr("test_method", tm2)
+            interface.add_test(s2, False)
+        om.prog_gen.end_flow(refs)
+
+    stop = threading.Event()
+
+    def mutator():
+        use_a = False
+        while not stop.is_set():
+            om.prog_gen.set_test_template_load_path([str(tpl_a if use_a else tpl_b)])
+            use_a = not use_a
+
+    om.prog_gen.set_test_template_load_path([str(tpl_a)])
+    thread = threading.Thread(target=mutator)
+    thread.start()
+    try:
+        for run_idx in range(12):
+            out_dir = tmp_path / "run_{}".format(run_idx)
+            files = render_program_for("v93ksmt8", str(out_dir))
+            texts = [Path(f).read_text(encoding="utf-8") for f in files if f.endswith(".flow")]
+            combined = "\n".join(texts)
+            has_a = ("lib_a.First" in combined) or ("lib_a.Second" in combined)
+            has_b = ("lib_b.First" in combined) or ("lib_b.Second" in combined)
+            assert has_a ^ has_b, "Render mixed templates from two load paths: {}".format(combined)
+            if has_a:
+                assert "lib_a.First" in combined and "lib_a.Second" in combined
+            else:
+                assert "lib_b.First" in combined and "lib_b.Second" in combined
+    finally:
+        stop.set()
+        thread.join()
+        om.prog_gen.set_test_template_load_path([])
+
+
+def test_concurrent_cross_renderer_shared_destinations_do_not_interleave(tmp_path):
+    # Part A: SMT8 and SMT7 rendering the same flow with visualization enabled into the same
+    # output directory must serialize publication so .flow.json and .flow.html always come from
+    # the same tester.
+    interface = om.interface.PyInterface()
+    refs = om.prog_gen.start_new_flow("shared_viz", None, None, None)
+    for idx in range(25):
+        with interface.if_enable("en_{}".format(idx)):
+            interface.set_flag("flag_{}".format(idx))
     om.prog_gen.end_flow(refs)
 
-    blocked_path = tmp_path / "flows" / "main" / "BLOCKED.flow"
-    blocked_path.mkdir(parents=True)
+    for round_idx in range(6):
+        out_dir = tmp_path / "viz_round_{}".format(round_idx)
+        barrier = threading.Barrier(2)
+        errors = []
 
-    with pytest.raises(RuntimeError):
-        render_program_for("v93ksmt8", str(tmp_path))
-    assert not (tmp_path / "flows" / "main" / "LATER.flow").exists()
+        def render_tester(tester_name):
+            try:
+                barrier.wait()
+                render_program_for_with_digests(tester_name, str(out_dir), flow_visualization=True)
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=render_tester, args=("v93ksmt8",))
+        t2 = threading.Thread(target=render_tester, args=("v93ksmt7",))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert errors == []
+        viz_json = json.loads((out_dir / "flow_visualizations" / "shared_viz.flow.json").read_text(encoding="utf-8"))
+        viz_html = (out_dir / "flow_visualizations" / "shared_viz.flow.html").read_text(encoding="utf-8")
+        tester = viz_json["tester"]
+        assert tester in ("V93KSMT8", "V93KSMT7")
+        other = "V93KSMT7" if tester == "V93KSMT8" else "V93KSMT8"
+        assert '"tester": "{}"'.format(tester) in viz_html
+        assert '"tester": "{}"'.format(other) not in viz_html
+
+    # Part B: UltraFLEX absolute resource sheet path shared with another writer targeting a
+    # different output root must serialize cleanly so final bytes match one complete payload.
+    om.prog_gen.reset()
+    shared_sheet = tmp_path / "shared_abs_resources.txt"
+    igxl = om.tester_apis.IGXL("ULTRAFLEX")
+    refs = om.prog_gen.start_new_flow("uflex_abs", None, None, None)
+    igxl.set_resource_filename("ac_specs", str(shared_sheet))
+    for idx in range(200):
+        igxl.add_ac_spec("abs_spec_{}".format(idx), "nominal", typ=10e-9 + idx * 1e-12)
+    om.prog_gen.end_flow(refs)
+
+    # Capture expected UltraFLEX absolute sheet bytes first in isolation.
+    expected_uflex_dir = tmp_path / "uflex_baseline"
+    render_program_for("ULTRAFLEX", str(expected_uflex_dir))
+    expected_uflex_bytes = shared_sheet.read_bytes()
+    other_payload = ("MARKER_LINE\n" * 400).encode("utf-8")
+    assert expected_uflex_bytes != other_payload
+
+    for round_idx in range(6):
+        root_a = tmp_path / "uflex_root_a_{}".format(round_idx)
+        root_b = tmp_path / "uflex_root_b_{}".format(round_idx)
+        barrier = threading.Barrier(3)
+        errors = []
+
+        def run_uflex(out_root):
+            try:
+                barrier.wait()
+                render_program_for_with_digests("ULTRAFLEX", str(out_root))
+            except Exception as exc:
+                errors.append(exc)
+
+        def run_batch():
+            try:
+                barrier.wait()
+                write_files_with_digests([(str(shared_sheet), other_payload)])
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=run_uflex, args=(root_a,)),
+            threading.Thread(target=run_uflex, args=(root_b,)),
+            threading.Thread(target=run_batch),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        final_bytes = shared_sheet.read_bytes()
+        assert final_bytes in (expected_uflex_bytes, other_payload)
