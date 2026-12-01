@@ -1801,3 +1801,179 @@ fn basic_flow_table_rejects_ungated_shared_row_with_conflicting_active_jobs() ->
 
     Ok(())
 }
+
+#[test]
+fn basic_flow_table_uses_effective_job_gate_for_nested_conditions() -> Result<()> {
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+    let build_program = |consumer_body: Node<PGM>,
+                         extra_jobs: Vec<Node<PGM>>|
+     -> Result<(Model, Vec<(String, Node<PGM>)>)> {
+        let alpha = node!(PGM::Flow, "alpha".to_string() =>
+            node!(PGM::DefTest, 1, "shared".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+            node!(PGM::SetAttr, 1, "proc_type".to_string(), any(".NET"), false),
+            node!(PGM::SetAttr, 1, "proc_name".to_string(), any("Alpha.Routine"), false)
+        );
+        let mut consumer_children = vec![
+            consumer_body,
+            node!(
+                PGM::IGXLResource,
+                IGXLResource {
+                    kind: IGXLResourceKind::Jobs,
+                    name: "job_a".to_string(),
+                    values: IndexMap::from([
+                        ("instances".to_string(), vec!["alpha_instances".to_string()]),
+                        ("flows".to_string(), vec!["consumer_flow".to_string()]),
+                    ]),
+                }
+            ),
+            node!(
+                PGM::IGXLResource,
+                IGXLResource {
+                    kind: IGXLResourceKind::Jobs,
+                    name: "job_b".to_string(),
+                    values: IndexMap::from([
+                        (
+                            "instances".to_string(),
+                            vec!["external_instances".to_string()]
+                        ),
+                        ("flows".to_string(), vec!["consumer_flow".to_string()]),
+                    ]),
+                }
+            ),
+        ];
+        consumer_children.extend(extra_jobs);
+        let mut consumer = node!(PGM::Flow, "consumer".to_string());
+        consumer.children = consumer_children.into_iter().map(Box::new).collect();
+
+        let mut model = Model::new(SupportedTester::ULTRAFLEX);
+        let mut processed = vec![];
+        for (name, root) in [("alpha", alpha), ("consumer", consumer)] {
+            let mut src = crate::ast::AST::new();
+            src.start(root);
+            let (ast, next_model) = process_flow(&src, model, SupportedTester::ULTRAFLEX, true)?;
+            model = next_model;
+            processed.push((name.to_string(), ast));
+        }
+        Ok((model, processed))
+    };
+
+    // Case 1: if_job(["job_a", "job_b"]) containing if_job("job_a") narrows both the Basic Job
+    // column and active-job lookup to JOB_A, while classic mode keeps its original concatenation.
+    let nested_narrow = || {
+        node!(PGM::Condition, FlowCondition::IfJob(vec!["job_a".to_string(), "job_b".to_string()]) =>
+            node!(PGM::Condition, FlowCondition::IfJob(vec!["job_a".to_string()]) =>
+                node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("nested_a"), None, None, Some(10))
+            )
+        )
+    };
+    let (model, processed) = build_program(nested_narrow(), vec![])?;
+    let dir = tempdir()?;
+    render_basic_flows(&processed, dir.path(), model, true)?;
+    let rendered = std::fs::read_to_string(dir.path().join("consumer_flow.txt"))?;
+    let row = find_flow_row(&rendered, "Test", "shared");
+    assert_eq!(row[2], "JOB_A");
+    assert_eq!((row[36], row[37]), (".NET", "Alpha.Routine"));
+
+    let (classic_model, classic_processed) = build_program(nested_narrow(), vec![])?;
+    let classic_dir = tempdir()?;
+    let mut classic_model = classic_model;
+    for (name, ast) in &classic_processed {
+        let (next_model, _, _, _) = render_flow_as(
+            ast,
+            classic_dir.path(),
+            classic_model,
+            name,
+            false,
+            false,
+            None,
+            None,
+        )?;
+        classic_model = next_model;
+    }
+    let classic_rendered = std::fs::read_to_string(classic_dir.path().join("consumer_flow.txt"))?;
+    let classic_row = find_flow_row(&classic_rendered, "Test", "shared");
+    assert_eq!(classic_row[2], "JOB_A,JOB_B,JOB_A");
+
+    // Case 2: a single if_job(["job_a", "job_b", "job_a"]) still covers both jobs and raises
+    // the generated-vs-external conflict diagnostic.
+    let flat_dup = node!(PGM::Condition, FlowCondition::IfJob(vec![
+            "job_a".to_string(),
+            "job_b".to_string(),
+            "job_a".to_string(),
+        ]) =>
+        node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("flat_dup"), None, None, Some(20))
+    );
+    let (model, processed) = build_program(flat_dup, vec![])?;
+    let dir_dup = tempdir()?;
+    let err = render_basic_flows(&processed, dir_dup.path(), model, true)
+        .err()
+        .expect("single if_job covering both conflicting jobs must fail in Basic mode");
+    assert!(err.to_string().contains("if_job"), "err={}", err);
+
+    // Case 3: nested positive gates whose intersection still spans both conflicting jobs fail.
+    let nested_conflict = node!(PGM::Condition, FlowCondition::IfJob(vec![
+            "job_a".to_string(),
+            "job_b".to_string(),
+            "job_c".to_string(),
+        ]) =>
+        node!(PGM::Condition, FlowCondition::IfJob(vec!["job_a".to_string(), "job_b".to_string()]) =>
+            node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("nested_ab"), None, None, Some(30))
+        )
+    );
+    let (model, processed) = build_program(nested_conflict, vec![])?;
+    let dir_conflict = tempdir()?;
+    let err = render_basic_flows(&processed, dir_conflict.path(), model, true)
+        .err()
+        .expect("nested if_job intersection covering both conflicting jobs must fail");
+    assert!(err.to_string().contains("if_job"), "err={}", err);
+
+    // Case 4: disjoint nested positive gates produce an unreachable row that Basic mode omits.
+    let disjoint = node!(PGM::Condition, FlowCondition::IfJob(vec!["job_a".to_string()]) =>
+        node!(PGM::Condition, FlowCondition::IfJob(vec!["job_b".to_string()]) =>
+            node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("disjoint"), None, None, Some(40))
+        )
+    );
+    let (model, processed) = build_program(disjoint, vec![])?;
+    let dir_disjoint = tempdir()?;
+    render_basic_flows(&processed, dir_disjoint.path(), model, true)?;
+    let disjoint_rendered = std::fs::read_to_string(dir_disjoint.path().join("consumer_flow.txt"))?;
+    let disjoint_rows: Vec<&str> = disjoint_rendered
+        .lines()
+        .skip(4)
+        .filter(|line| {
+            let cols: Vec<&str> = line.split('\t').skip(1).collect();
+            cols.get(5) == Some(&"Test") && cols.get(6) == Some(&"shared")
+        })
+        .collect();
+    assert!(disjoint_rows.is_empty());
+
+    // Case 5: nested unless_job gates accumulate exclusions consistently across Job cell and lookup.
+    let nested_unless = node!(PGM::Condition, FlowCondition::UnlessJob(vec!["job_b".to_string()]) =>
+        node!(PGM::Condition, FlowCondition::UnlessJob(vec!["job_c".to_string()]) =>
+            node!(PGM::TestStr, "shared".to_string(), FlowID::from_str("nested_unless"), None, None, Some(50))
+        )
+    );
+    let job_c = node!(
+        PGM::IGXLResource,
+        IGXLResource {
+            kind: IGXLResourceKind::Jobs,
+            name: "job_c".to_string(),
+            values: IndexMap::from([
+                (
+                    "instances".to_string(),
+                    vec!["external_instances".to_string()]
+                ),
+                ("flows".to_string(), vec!["consumer_flow".to_string()]),
+            ]),
+        }
+    );
+    let (model, processed) = build_program(nested_unless, vec![job_c])?;
+    let dir_unless = tempdir()?;
+    render_basic_flows(&processed, dir_unless.path(), model, true)?;
+    let unless_rendered = std::fs::read_to_string(dir_unless.path().join("consumer_flow.txt"))?;
+    let unless_row = find_flow_row(&unless_rendered, "Test", "shared");
+    assert_eq!(unless_row[2], "!JOB_B,!JOB_C");
+    assert_eq!((unless_row[36], unless_row[37]), (".NET", "Alpha.Routine"));
+
+    Ok(())
+}

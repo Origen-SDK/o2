@@ -54,6 +54,127 @@ enum InstanceLookup {
     NotFound,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EffectiveJobGate {
+    /// No job condition constrains this row (blank Job column; matches all jobs).
+    Unconstrained,
+    /// Only these jobs may run this row (non-empty, deduplicated, preserving order).
+    Allow(Vec<String>),
+    /// Any job except these may run this row (non-empty, deduplicated, preserving order).
+    Exclude(Vec<String>),
+    /// Contradictory nested job gates (for example `if_job("job_a")` inside `if_job("job_b")`);
+    /// no job can satisfy all active gates.
+    Never,
+}
+
+fn same_job_name(left: &str, right: &str) -> bool {
+    left.to_uppercase() == right.to_uppercase()
+}
+
+impl EffectiveJobGate {
+    fn apply_expr(&mut self, expr: &str) {
+        let mut positive: Vec<String> = vec![];
+        let mut negative: Vec<String> = vec![];
+        for item in expr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(excluded) = item.strip_prefix('!') {
+                let excluded = excluded.trim();
+                if !excluded.is_empty()
+                    && !negative
+                        .iter()
+                        .any(|existing| same_job_name(existing, excluded))
+                {
+                    negative.push(excluded.to_string());
+                }
+            } else if !positive
+                .iter()
+                .any(|existing| same_job_name(existing, item))
+            {
+                positive.push(item.to_string());
+            }
+        }
+        if !positive.is_empty() {
+            *self = match std::mem::replace(self, Self::Unconstrained) {
+                Self::Never => Self::Never,
+                Self::Unconstrained => Self::Allow(positive),
+                Self::Allow(current) => {
+                    let narrowed: Vec<String> = current
+                        .into_iter()
+                        .filter(|job| positive.iter().any(|allowed| same_job_name(allowed, job)))
+                        .collect();
+                    if narrowed.is_empty() {
+                        Self::Never
+                    } else {
+                        Self::Allow(narrowed)
+                    }
+                }
+                Self::Exclude(excluded) => {
+                    let narrowed: Vec<String> = positive
+                        .into_iter()
+                        .filter(|job| !excluded.iter().any(|blocked| same_job_name(blocked, job)))
+                        .collect();
+                    if narrowed.is_empty() {
+                        Self::Never
+                    } else {
+                        Self::Allow(narrowed)
+                    }
+                }
+            };
+        }
+        if !negative.is_empty() {
+            *self = match std::mem::replace(self, Self::Unconstrained) {
+                Self::Never => Self::Never,
+                Self::Unconstrained => Self::Exclude(negative),
+                Self::Allow(current) => {
+                    let narrowed: Vec<String> = current
+                        .into_iter()
+                        .filter(|job| !negative.iter().any(|blocked| same_job_name(blocked, job)))
+                        .collect();
+                    if narrowed.is_empty() {
+                        Self::Never
+                    } else {
+                        Self::Allow(narrowed)
+                    }
+                }
+                Self::Exclude(mut excluded) => {
+                    for job in negative {
+                        if !excluded
+                            .iter()
+                            .any(|existing| same_job_name(existing, &job))
+                        {
+                            excluded.push(job);
+                        }
+                    }
+                    Self::Exclude(excluded)
+                }
+            };
+        }
+    }
+
+    fn matches(&self, job: &str) -> bool {
+        match self {
+            Self::Unconstrained => true,
+            Self::Allow(allowed) => allowed.iter().any(|item| same_job_name(item, job)),
+            Self::Exclude(excluded) => !excluded.iter().any(|item| same_job_name(item, job)),
+            Self::Never => false,
+        }
+    }
+
+    fn as_cell(&self) -> Option<String> {
+        match self {
+            Self::Unconstrained => Some(String::new()),
+            Self::Allow(allowed) => Some(allowed.join(",")),
+            Self::Exclude(excluded) => Some(
+                excluded
+                    .iter()
+                    .map(|job| format!("!{}", job))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            Self::Never => None,
+        }
+    }
+}
+
 pub(super) struct FlowGenerator {
     pub(super) model: Model,
     pub(super) rows: Vec<FlowRow>,
@@ -114,14 +235,49 @@ impl FlowGenerator {
     }
 
     /// Emit a row which runs the given test, see `FlowRow::Fields`
-    fn emit_row(&mut self, mut fields: Vec<String>, test_id: Option<usize>) {
+    fn emit_row(&mut self, fields: Vec<String>, test_id: Option<usize>) {
+        if self.basic {
+            let job_gate = self.effective_basic_job_gate(fields.get(2).map(String::as_str));
+            self.emit_row_with_job_gate(fields, test_id, Some(&job_gate));
+        } else {
+            self.emit_row_with_job_gate(fields, test_id, None);
+        }
+    }
+
+    fn effective_basic_job_gate(&self, row_job: Option<&str>) -> EffectiveJobGate {
+        let mut gate = EffectiveJobGate::Unconstrained;
+        if let Some(expr) = row_job {
+            gate.apply_expr(expr);
+        }
+        for active in &self.gates {
+            if let Some(expr) = active.job.as_deref() {
+                gate.apply_expr(expr);
+            }
+        }
+        gate
+    }
+
+    fn emit_row_with_job_gate(
+        &mut self,
+        mut fields: Vec<String>,
+        test_id: Option<usize>,
+        basic_job_gate: Option<&EffectiveJobGate>,
+    ) {
         if self.resources {
             return;
         }
         fields.resize(FLOW_COLUMNS, String::new());
+        if let Some(job_gate) = basic_job_gate {
+            let Some(job_cell) = job_gate.as_cell() else {
+                return;
+            };
+            fields[2] = job_cell;
+        }
         for gate in &self.gates {
             merge_field(&mut fields[1], gate.enable.as_deref());
-            merge_field(&mut fields[2], gate.job.as_deref());
+            if basic_job_gate.is_none() {
+                merge_field(&mut fields[2], gate.job.as_deref());
+            }
             if let Some(value) = &gate.device_sense {
                 fields[26] = value.clone();
             }
@@ -362,31 +518,6 @@ impl FlowGenerator {
         })
     }
 
-    fn job_matches_active_gates(&self, job: &str) -> bool {
-        let job_upper = job.to_uppercase();
-        for gate in &self.gates {
-            let Some(expr) = gate.job.as_deref() else {
-                continue;
-            };
-            let mut positive = vec![];
-            let mut negative = vec![];
-            for item in expr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(excluded) = item.strip_prefix('!') {
-                    negative.push(excluded);
-                } else {
-                    positive.push(item);
-                }
-            }
-            if !positive.is_empty() && !positive.iter().any(|allowed| *allowed == job_upper) {
-                return false;
-            }
-            if negative.iter().any(|excluded| *excluded == job_upper) {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Resolve `name` within `ids`, checking rendered instance names first and then original/base
     /// instance names, succeeding only when all matching candidates denote the same instance.
     fn resolve_in_ids(
@@ -549,7 +680,14 @@ impl FlowGenerator {
     ///    callers to gate the invocation by job.
     /// 3. Otherwise (no consuming job in the Job List), prefer an unambiguous local binding and
     ///    fall back to an unambiguous cross-flow match across the model.
-    fn test_id_by_instance_name(&self, name: &str) -> Result<Option<usize>> {
+    fn test_id_by_instance_name(
+        &self,
+        name: &str,
+        job_gate: &EffectiveJobGate,
+    ) -> Result<Option<usize>> {
+        if *job_gate == EffectiveJobGate::Never {
+            return Ok(None);
+        }
         if let Some(current_flow) = self.current_flow.as_deref() {
             let flow_sheet = format!("{}_flow", current_flow);
             let consuming_jobs: Vec<&JobSheetBinding> = self
@@ -560,7 +698,7 @@ impl FlowGenerator {
             if !consuming_jobs.is_empty() {
                 let matching_jobs: Vec<&JobSheetBinding> = consuming_jobs
                     .into_iter()
-                    .filter(|binding| self.job_matches_active_gates(&binding.job))
+                    .filter(|binding| job_gate.matches(&binding.job))
                     .collect();
                 if matching_jobs.is_empty() {
                     return Ok(None);
@@ -641,12 +779,16 @@ impl FlowGenerator {
         if flag_fail {
             row[20] = format!("{}_FAILED", flow_id.to_str());
         }
-        let test_id = if self.basic {
-            self.test_id_by_instance_name(name)?
+        if self.basic {
+            let job_gate = self.effective_basic_job_gate(Some(&row[2]));
+            if job_gate == EffectiveJobGate::Never {
+                return Ok(());
+            }
+            let test_id = self.test_id_by_instance_name(name, &job_gate)?;
+            self.emit_row_with_job_gate(row, test_id, Some(&job_gate));
         } else {
-            None
-        };
-        self.emit_row(row, test_id);
+            self.emit_row(row, None);
+        }
         Ok(())
     }
 

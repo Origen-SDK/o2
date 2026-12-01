@@ -947,3 +947,134 @@ def test_ultraflex_basic_flow_tables_gated_shared_row_generated_vs_external_job(
     job_list = open(out_dir / "global.txt").read()
     assert "alpha_instances" not in job_list
     assert "\texternal_instances\tconsumer_flow\t" in job_list
+
+
+def test_ultraflex_basic_flow_tables_nested_job_gate_matches_instance_resolution(
+    tmp_path,
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    with interface.if_job(["job_a", "job_b"]):
+        with interface.if_job("job_a"):
+            interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    # Classic mode preserves the original Job column output unchanged.
+    classic_dir = tmp_path / "classic"
+    om.prog_gen.set_ultraflex_options(basic_flow_tables=False)
+    om.prog_gen.render_program_for("ultraflex", str(classic_dir))
+    classic_lines = [
+        line.split("\t")
+        for line in open(classic_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    classic_rows = [
+        r for r in classic_lines[4:] if r[6] == "Test" and r[7] == "shared"
+    ]
+    assert len(classic_rows) == 1
+    assert classic_rows[0][3] == "JOB_A,JOB_B,JOB_A"
+
+    # Basic mode emits the same effective gate (JOB_A) that instance resolution uses.
+    basic_dir = tmp_path / "basic"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(basic_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    basic_lines = [
+        line.split("\t")
+        for line in open(basic_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    basic_rows = [
+        r for r in basic_lines[4:] if r[6] == "Test" and r[7] == "shared"
+    ]
+    assert len(basic_rows) == 1
+    assert basic_rows[0][3] == "JOB_A"
+    assert (basic_rows[0][37], basic_rows[0][38]) == (".NET", "Alpha.Routine")
+
+
+def test_ultraflex_basic_flow_tables_flat_duplicate_and_disjoint_job_gates(
+    tmp_path,
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    with interface.if_job(["job_a", "job_b", "job_a"]):
+        interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        with pytest.raises(RuntimeError, match="if_job"):
+            om.prog_gen.render_program_for("ultraflex", str(tmp_path / "dup"))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    # Disjoint nested positive gates omit the unreachable Basic row cleanly.
+    om.prog_gen.reset()
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    with interface.if_job("job_a"):
+        with interface.if_job("job_b"):
+            interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    disjoint_dir = tmp_path / "disjoint"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(disjoint_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    disjoint_lines = [
+        line.split("\t")
+        for line in open(disjoint_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    disjoint_rows = [
+        r for r in disjoint_lines[4:] if r[6] == "Test" and r[7] == "shared"
+    ]
+    assert disjoint_rows == []
