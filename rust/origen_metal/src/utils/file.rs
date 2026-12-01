@@ -1,15 +1,15 @@
 use crate::{Context, Error, Result};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 cfg_if! {
     if #[cfg(unix)] {
         use std::fs::File;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
     }
 }
 
@@ -262,27 +262,49 @@ pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
 /// Writer wrapper that hashes every byte written to the underlying writer with SHA-256.
 pub(crate) struct HashingWriter<W: Write> {
     inner: W,
-    hasher: Sha256,
+    hasher: Option<Sha256>,
 }
 
 impl<W: Write> HashingWriter<W> {
+    #[cfg(test)]
     pub(crate) fn new(inner: W) -> Self {
+        Self::with_hashing(inner, true)
+    }
+
+    pub(crate) fn with_hashing(inner: W, compute_digest: bool) -> Self {
         Self {
             inner,
-            hasher: Sha256::new(),
+            hasher: if compute_digest {
+                Some(Sha256::new())
+            } else {
+                None
+            },
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(mut self) -> std::io::Result<String> {
         self.inner.flush()?;
-        Ok(encode_hex_lower(&self.hasher.finalize()))
+        Ok(encode_hex_lower(
+            &self
+                .hasher
+                .expect("HashingWriter::finish called with hashing disabled")
+                .finalize(),
+        ))
+    }
+
+    pub(crate) fn finish_optional(mut self) -> std::io::Result<Option<String>> {
+        self.inner.flush()?;
+        Ok(self.hasher.map(|h| encode_hex_lower(&h.finalize())))
     }
 }
 
 impl<W: Write> Write for HashingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(buf)?;
-        self.hasher.update(&buf[..written]);
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(&buf[..written]);
+        }
         Ok(written)
     }
 
@@ -291,18 +313,173 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-/// Normalizes a path lexically for duplicate-destination detection.
-pub(crate) fn normalize_dest_path_key(path: &Path) -> String {
-    let normalized: PathBuf = path.components().collect();
-    let key = normalized.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    {
-        key.to_ascii_lowercase()
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum DestPathKey {
+    #[cfg(unix)]
+    ExistingInode(u64, u64),
     #[cfg(not(windows))]
-    {
-        key
+    Path(PathBuf),
+    #[cfg(windows)]
+    Path(Vec<u16>),
+}
+
+#[cfg(not(windows))]
+fn path_to_dest_key(path: PathBuf) -> DestPathKey {
+    DestPathKey::Path(path)
+}
+
+#[cfg(windows)]
+fn path_to_dest_key(path: PathBuf) -> DestPathKey {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|u| {
+            if u < 128 {
+                (u as u8).to_ascii_lowercase() as u16
+            } else {
+                u
+            }
+        })
+        .collect();
+    DestPathKey::Path(wide)
+}
+
+fn dest_path_key_inner(path: &Path, depth: u8) -> Result<DestPathKey> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| Error::new(&format!("Failed to determine current directory: {}", e)))?
+            .join(path)
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&canon) {
+            return Ok(DestPathKey::ExistingInode(meta.dev(), meta.ino()));
+        }
+        return Ok(path_to_dest_key(canon));
     }
+
+    if depth < 16 {
+        if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::read_link(&abs) {
+                    let resolved_target = if target.is_absolute() {
+                        target
+                    } else {
+                        abs.parent().unwrap_or_else(|| Path::new("")).join(target)
+                    };
+                    return dest_path_key_inner(&resolved_target, depth + 1);
+                }
+            }
+        }
+    }
+
+    let mut existing_canon: Option<PathBuf> = None;
+    let mut tail: Vec<Component<'_>> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            existing_canon = Some(canon);
+            break;
+        }
+        match cur.parent() {
+            Some(parent) => {
+                if let Some(comp) = cur.components().next_back() {
+                    tail.push(comp);
+                }
+                if parent == cur {
+                    break;
+                }
+                cur = parent;
+            }
+            None => break,
+        }
+    }
+
+    let mut resolved = existing_canon.unwrap_or_else(|| cur.to_path_buf());
+    tail.reverse();
+    for comp in tail {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                resolved.push(comp.as_os_str());
+            }
+        }
+    }
+
+    Ok(path_to_dest_key(resolved))
+}
+
+/// Resolves a destination path to a native identity key for duplicate/collision detection.
+pub(crate) fn dest_path_key(path: &Path) -> Result<DestPathKey> {
+    dest_path_key_inner(path, 0)
+}
+
+/// Resolves destination path collisions in input order, keeping only the last write for each
+/// distinct destination while preserving the emission order of surviving entries.
+pub(crate) fn dedup_last_write(items: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    if items.len() <= 1 {
+        return Ok(items);
+    }
+    let mut keys = Vec::with_capacity(items.len());
+    let mut last_index: HashMap<DestPathKey, usize> = HashMap::with_capacity(items.len());
+    for (idx, (path, _)) in items.iter().enumerate() {
+        let key = dest_path_key(path)?;
+        last_index.insert(key.clone(), idx);
+        keys.push(key);
+    }
+    let mut deduped = Vec::with_capacity(last_index.len());
+    for ((idx, item), key) in items.into_iter().enumerate().zip(keys.into_iter()) {
+        if last_index.get(&key) == Some(&idx) {
+            deduped.push(item);
+        }
+    }
+    Ok(deduped)
+}
+
+/// Preflights destination paths in input order before writing so obvious destination errors
+/// (such as an existing directory at a file path or a non-directory ancestor) fail before any
+/// later files are written.
+pub(crate) fn preflight_destinations<'a, I>(paths: I) -> Result<()>
+where
+    I: IntoIterator<Item = &'a Path>,
+{
+    for path in paths {
+        if path.as_os_str().is_empty() {
+            bail!("Destination path must not be empty");
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_dir() {
+                bail!("Failed to write file '{}': Is a directory", path.display());
+            }
+        }
+        let mut ancestor = path.parent();
+        while let Some(dir) = ancestor {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(meta) = std::fs::metadata(dir) {
+                if !meta.is_dir() {
+                    bail!(
+                        "Failed to create directory '{}': Not a directory",
+                        dir.display()
+                    );
+                }
+                break;
+            }
+            ancestor = dir.parent();
+        }
+    }
+    Ok(())
 }
 
 /// Creates parent directories for the given paths if they do not already exist.
@@ -350,7 +527,7 @@ pub(crate) fn write_files_parallel(
         if path.as_os_str().is_empty() {
             bail!("Destination path must not be empty");
         }
-        let key = normalize_dest_path_key(path);
+        let key = dest_path_key(path)?;
         if !seen.insert(key) {
             bail!("Duplicate destination path '{}'", path.display());
         }
@@ -382,6 +559,11 @@ pub(crate) fn write_files_parallel(
 
 /// Writes `(dest_path, content)` items in parallel using Rayon, creating parent directories as
 /// needed, and returns `(dest_path, sha256_hex)` pairs in the same order as `items`.
+///
+/// Destination validation (empty paths and duplicate or aliased destinations) and parent directory
+/// creation run before any file write; if validation fails, no files are written. During the
+/// parallel write stage, all worker tasks run to completion and the first error in input order is
+/// returned, so sibling files that succeeded may remain on disk when a write error occurs.
 pub fn write_files_with_digests(items: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<(PathBuf, String)>> {
     let results = write_files_parallel(items, true)?;
     Ok(results
@@ -424,6 +606,17 @@ mod tests {
         let digest = writer.finish()?;
         assert_eq!(buf, b"hello");
         assert_eq!(digest, sha256_hex(b"hello"));
+        Ok(())
+    }
+
+    #[test]
+    fn hashing_writer_skips_digest_when_disabled() -> Result<()> {
+        let mut buf = Vec::new();
+        let mut writer = HashingWriter::with_hashing(&mut buf, false);
+        writer.write_all(b"hello world")?;
+        let digest = writer.finish_optional()?;
+        assert_eq!(buf, b"hello world");
+        assert_eq!(digest, None);
         Ok(())
     }
 
@@ -505,6 +698,63 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("Failed to write file"), "{}", err);
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_rejects_aliased_destinations_without_writing() -> Result<()> {
+        let dir = tempdir()?;
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub)?;
+        let direct = dir.path().join("one.txt");
+        let via_parent = sub.join("..").join("one.txt");
+
+        let err = write_files_with_digests(vec![
+            (direct.clone(), b"first".to_vec()),
+            (via_parent, b"second".to_vec()),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Duplicate destination path"), "{}", err);
+        assert!(!direct.exists());
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.path().join("real");
+            std::fs::create_dir(&real_dir)?;
+            let link_dir = dir.path().join("link");
+            std::os::unix::fs::symlink(&real_dir, &link_dir)?;
+            let err = write_files_with_digests(vec![
+                (real_dir.join("a.txt"), b"1".to_vec()),
+                (link_dir.join("a.txt"), b"2".to_vec()),
+            ])
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Duplicate destination path"), "{}", err);
+            assert!(!real_dir.join("a.txt").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_files_with_digests_mixed_success_and_failure_returns_first_error() -> Result<()> {
+        let dir = tempdir()?;
+        let ok_first = dir.path().join("ok_first.txt");
+        let blocked = dir.path().join("blocked_dir");
+        std::fs::create_dir(&blocked)?;
+        let ok_second = dir.path().join("ok_second.txt");
+
+        let err = write_files_with_digests(vec![
+            (ok_first.clone(), b"first".to_vec()),
+            (blocked.clone(), b"cannot-write".to_vec()),
+            (ok_second.clone(), b"second".to_vec()),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Failed to write file"), "{}", err);
+        assert!(err.contains("blocked_dir"), "{}", err);
+        assert_eq!(std::fs::read(&ok_first)?, b"first");
+        assert_eq!(std::fs::read(&ok_second)?, b"second");
         Ok(())
     }
 }

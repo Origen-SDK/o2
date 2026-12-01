@@ -78,12 +78,12 @@ impl TestInvocation {
             let test = value.extract::<Test>()?;
             return self.set_test_obj(test);
         }
-        self._set_attr(name, to_param_value(value)?, false)?;
+        self.set_attr(name, to_param_value(value)?, false)?;
         Ok(())
     }
 
-    #[pyo3(signature=(name, value=None, allow_missing=false))]
-    pub fn set_attr(
+    #[pyo3(name = "set_attr", signature=(name, value=None, allow_missing=false))]
+    pub fn py_set_attr(
         &mut self,
         name: &str,
         value: Option<&PyAny>,
@@ -175,7 +175,7 @@ impl TestInvocation {
                         } else if name == "hi_limit" {
                             t.set_hi_limit(v)?;
                         } else {
-                            t._set_attr(&name, to_param_value(v)?, allow_missing)?;
+                            t.set_attr(&name, to_param_value(v)?, allow_missing)?;
                         }
                     }
                 } else {
@@ -186,13 +186,29 @@ impl TestInvocation {
         Ok(t)
     }
 
-    pub fn _set_attr(
+    pub fn set_attr(
         &self,
         name: &str,
         value: Option<ParamValue>,
         allow_missing: bool,
     ) -> Result<()> {
         flow_api::set_test_attr(self.id, name, value, allow_missing, src_caller_meta())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prog_gen::tester_apis::IGXL;
+
+    #[test]
+    fn rust_set_attr_api_remains_available() -> Result<()> {
+        origen_metal::FLOW.reset();
+        origen_metal::FLOW.start("rust_set_attr_test")?;
+        let inv = IGXL::new(Some("ULTRAFLEX".to_string()))?.new_flow_line(false, None)?;
+        inv.set_attr("number", Some(ParamValue::UInt(42)), false)?;
+        origen_metal::FLOW.reset();
         Ok(())
     }
 }

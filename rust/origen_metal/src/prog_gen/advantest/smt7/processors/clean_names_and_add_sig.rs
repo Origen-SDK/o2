@@ -1,4 +1,5 @@
 use crate::ast::{Node, Processor, Return};
+use crate::prog_gen::config::ConfigSnapshot;
 use crate::prog_gen::{FlowCondition, Model, ParamValue, UniquenessOption, PGM};
 use crate::Result;
 use md5::{Digest, Md5};
@@ -7,21 +8,33 @@ use std::collections::HashMap;
 
 pub struct AddSig {
     uniq_option: UniquenessOption,
+    app_name: Option<String>,
     sig: Option<String>,
     flow_name: Option<String>,
     model: Model,
     test_suite_names: HashMap<String, usize>,
 }
 
+#[allow(dead_code)]
 pub fn run(node: &Node<PGM>, model: Model) -> Result<(Node<PGM>, Model)> {
+    let config = crate::PROG_GEN_CONFIG.snapshot();
+    run_with_config(node, model, &config)
+}
+
+pub(crate) fn run_with_config(
+    node: &Node<PGM>,
+    model: Model,
+    config: &ConfigSnapshot,
+) -> Result<(Node<PGM>, Model)> {
     let mut p = AddSig {
         uniq_option: UniquenessOption::Signature,
+        app_name: config.app_name.clone(),
         sig: None,
         flow_name: None,
         model: model,
         test_suite_names: HashMap::new(),
     };
-    if let Some(o) = crate::PROG_GEN_CONFIG.uniqueness_option() {
+    if let Some(o) = config.uniqueness_option.clone() {
         p.uniq_option = o;
     }
     let ast = node.process(&mut p)?.unwrap();
@@ -38,7 +51,7 @@ impl Processor<PGM> for AddSig {
                 hasher.update(name);
                 // Just to match what O1 did for regression testing
                 hasher.update(format!("{}.tf", name));
-                if let Some(app_name) = crate::PROG_GEN_CONFIG.app_name() {
+                if let Some(app_name) = &self.app_name {
                     // Again, to match O1 for regression testing
                     if app_name == "example" {
                         hasher.update("origen_testers");

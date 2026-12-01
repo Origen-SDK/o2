@@ -140,17 +140,24 @@ pub fn render_program_with_options(
     output_dir: &Path,
     flow_visualization: Option<bool>,
 ) -> crate::Result<(Vec<PathBuf>, Model)> {
-    let flow_visualization =
-        flow_visualization.unwrap_or_else(|| crate::PROG_GEN_CONFIG.flow_visualization_enabled());
+    let mut config = crate::PROG_GEN_CONFIG.snapshot();
+    if let Some(enabled) = flow_visualization {
+        config.flow_visualization_enabled = enabled;
+    }
+    render_program_with_config(tester, output_dir, &config)
+}
+
+/// Renders the current test program using a pre-captured `ConfigSnapshot`.
+pub fn render_program_with_config(
+    tester: SupportedTester,
+    output_dir: &Path,
+    config: &config::ConfigSnapshot,
+) -> crate::Result<(Vec<PathBuf>, Model)> {
     let (files, model) = match tester {
-        SupportedTester::V93KSMT7 => {
-            advantest::smt7::render_internal(output_dir, flow_visualization, false)?
-        }
-        SupportedTester::V93KSMT8 => {
-            advantest::smt8::render_internal(output_dir, flow_visualization, false)?
-        }
+        SupportedTester::V93KSMT7 => advantest::smt7::render_internal(output_dir, config, false)?,
+        SupportedTester::V93KSMT8 => advantest::smt8::render_internal(output_dir, config, false)?,
         SupportedTester::ULTRAFLEX => {
-            teradyne::ultraflex::render_internal(output_dir, flow_visualization, false)?
+            teradyne::ultraflex::render_internal(output_dir, config, false)?
         }
         _ => (vec![], Model::new(tester)),
     };
@@ -164,17 +171,25 @@ pub fn render_program_with_digests_and_options(
     output_dir: &Path,
     flow_visualization: Option<bool>,
 ) -> crate::Result<(Vec<(PathBuf, String)>, Model)> {
-    let flow_visualization =
-        flow_visualization.unwrap_or_else(|| crate::PROG_GEN_CONFIG.flow_visualization_enabled());
+    let mut config = crate::PROG_GEN_CONFIG.snapshot();
+    if let Some(enabled) = flow_visualization {
+        config.flow_visualization_enabled = enabled;
+    }
+    render_program_with_digests_and_config(tester, output_dir, &config)
+}
+
+/// Renders the current test program using a pre-captured `ConfigSnapshot`, returning
+/// `(path, sha256_hex)` pairs sorted by path.
+pub fn render_program_with_digests_and_config(
+    tester: SupportedTester,
+    output_dir: &Path,
+    config: &config::ConfigSnapshot,
+) -> crate::Result<(Vec<(PathBuf, String)>, Model)> {
     let (files, model) = match tester {
-        SupportedTester::V93KSMT7 => {
-            advantest::smt7::render_internal(output_dir, flow_visualization, true)?
-        }
-        SupportedTester::V93KSMT8 => {
-            advantest::smt8::render_internal(output_dir, flow_visualization, true)?
-        }
+        SupportedTester::V93KSMT7 => advantest::smt7::render_internal(output_dir, config, true)?,
+        SupportedTester::V93KSMT8 => advantest::smt8::render_internal(output_dir, config, true)?,
         SupportedTester::ULTRAFLEX => {
-            teradyne::ultraflex::render_internal(output_dir, flow_visualization, true)?
+            teradyne::ultraflex::render_internal(output_dir, config, true)?
         }
         _ => (vec![], Model::new(tester)),
     };
@@ -233,6 +248,17 @@ pub fn process_flow(
     model: Model,
     tester: SupportedTester,
     validate: bool,
+) -> crate::Result<(Node<PGM>, Model)> {
+    let config = crate::PROG_GEN_CONFIG.snapshot();
+    process_flow_with_config(flow, model, tester, validate, &config)
+}
+
+pub(crate) fn process_flow_with_config(
+    flow: &AST<PGM>,
+    model: Model,
+    tester: SupportedTester,
+    validate: bool,
+    config: &config::ConfigSnapshot,
 ) -> crate::Result<(Node<PGM>, Model)> {
     log_debug!("Screening flow for tester {:?}", tester);
     //flow.to_file("unprocessed_ast.txt")?;
@@ -293,7 +319,7 @@ pub fn process_flow(
     ast = processors::flag_optimizer::run_keeping_list_guards(
         &ast,
         None,
-        tester == SupportedTester::V93KSMT8 && crate::PROG_GEN_CONFIG.smt8_o1_formatting(),
+        tester == SupportedTester::V93KSMT8 && config.smt8_o1_formatting,
     )?;
     // The names of the test invocations, to tell which tests a condition runs
     let test_names = m
@@ -314,7 +340,9 @@ pub fn process_flow(
     // Any tester-specific processing
     match tester {
         SupportedTester::V93KSMT7 => {
-            (ast, m) = advantest::smt7::processors::clean_names_and_add_sig::run(&ast, m)?;
+            (ast, m) = advantest::smt7::processors::clean_names_and_add_sig::run_with_config(
+                &ast, m, config,
+            )?;
         }
         SupportedTester::V93KSMT8 => {
             ast = advantest::smt8::processors::create_flow_data::run(&ast)?;

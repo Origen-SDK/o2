@@ -1,10 +1,11 @@
 pub(crate) mod processors;
 
 use crate::ast::{Node, Processor, Return, AST};
+use crate::prog_gen::config::ConfigSnapshot;
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::prog_gen::visualization::{build_flow_visualization_files, safe_visualization_stem};
-use crate::prog_gen::{process_flow, Model, PGM};
-use crate::utils::file::write_files_parallel;
+use crate::prog_gen::{process_flow_with_config, Model, PGM};
+use crate::utils::file::{dedup_last_write, preflight_destinations, write_files_parallel};
 use crate::{Result, FLOW, PROG_GEN_CONFIG};
 use indexmap::IndexMap;
 use rayon::prelude::*;
@@ -13,21 +14,15 @@ use std::path::{Path, PathBuf};
 
 /// Main entry point to render the current test program, paths to all files generated are returned
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
-    let (files, model) = render_internal(
-        output_dir,
-        PROG_GEN_CONFIG.flow_visualization_enabled(),
-        false,
-    )?;
+    let config = PROG_GEN_CONFIG.snapshot();
+    let (files, model) = render_internal(output_dir, &config, false)?;
     Ok((files.into_iter().map(|(p, _)| p).collect(), model))
 }
 
 /// Renders the current test program and returns `(path, sha256_hex)` pairs sorted by path.
 pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
-    let (files, model) = render_internal(
-        output_dir,
-        PROG_GEN_CONFIG.flow_visualization_enabled(),
-        true,
-    )?;
+    let config = PROG_GEN_CONFIG.snapshot();
+    let (files, model) = render_internal(output_dir, &config, true)?;
     Ok((
         files
             .into_iter()
@@ -39,7 +34,7 @@ pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>,
 
 pub(crate) fn render_internal(
     output_dir: &Path,
-    flow_visualization: bool,
+    config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
     let testflow_dir = output_dir.join("flows");
@@ -47,43 +42,41 @@ pub(crate) fn render_internal(
         std::fs::create_dir_all(&testflow_dir)?;
     }
 
-    let (mut files, model) = FLOW.with_all_flows(|flows| {
-        if flows_are_independent(flows, flow_visualization) {
+    let (pending_files, model) = FLOW.with_all_flows(|flows| {
+        if flows_are_independent(flows, config.flow_visualization_enabled) {
             let flow_entries: Vec<(&String, &AST<PGM>)> = flows.iter().collect();
-            let per_flow_outcomes: Vec<Result<(Model, Vec<(PathBuf, Option<String>)>)>> =
-                flow_entries
-                    .par_iter()
-                    .map(|(name, flow)| {
-                        log_debug!("Preparing flow '{}' for V93k SMT8", name);
-                        let (ast, m) = process_flow(
-                            flow,
-                            Model::new(SupportedTester::V93KSMT8),
+            let per_flow_outcomes: Vec<Result<(Model, Vec<(PathBuf, Vec<u8>)>)>> = flow_entries
+                .par_iter()
+                .map(|(name, flow)| {
+                    log_debug!("Preparing flow '{}' for V93k SMT8", name);
+                    let (ast, m) = process_flow_with_config(
+                        flow,
+                        Model::new(SupportedTester::V93KSMT8),
+                        SupportedTester::V93KSMT8,
+                        true,
+                        config,
+                    )?;
+                    let mut flow_files = vec![];
+                    if config.flow_visualization_enabled {
+                        flow_files.append(&mut build_flow_visualization_files(
+                            name,
                             SupportedTester::V93KSMT8,
-                            true,
-                        )?;
-                        let mut flow_files = vec![];
-                        if flow_visualization {
-                            let viz_items = build_flow_visualization_files(
-                                name,
-                                SupportedTester::V93KSMT8,
-                                &ast,
-                                &m,
-                                output_dir,
-                            )?;
-                            flow_files
-                                .append(&mut write_files_parallel(viz_items, compute_digests)?);
-                        }
-                        log_debug!("Rendering the main flow file '{}' for V93k SMT8", name);
-                        let (m, mut new_files) = processors::flow_generator::run_with_digests(
                             &ast,
-                            &testflow_dir,
-                            m,
-                            compute_digests,
-                        )?;
-                        flow_files.append(&mut new_files);
-                        Ok((m, flow_files))
-                    })
-                    .collect();
+                            &m,
+                            output_dir,
+                        )?);
+                    }
+                    log_debug!("Rendering the main flow file '{}' for V93k SMT8", name);
+                    let (m, mut new_files) = processors::flow_generator::render_to_buffers(
+                        &ast,
+                        &testflow_dir,
+                        m,
+                        config,
+                    )?;
+                    flow_files.append(&mut new_files);
+                    Ok((m, flow_files))
+                })
+                .collect();
 
             let mut merged_model = Model::new(SupportedTester::V93KSMT8);
             let mut all_files = vec![];
@@ -96,39 +89,41 @@ pub(crate) fn render_internal(
         }
 
         let mut model = Model::new(SupportedTester::V93KSMT8);
-        let mut files = vec![];
+        let mut pending = vec![];
 
         for (name, flow) in flows {
             log_debug!("Preparing flow '{}' for V93k SMT8", name);
-            let (ast, m) = process_flow(flow, model, SupportedTester::V93KSMT8, true)?;
-            if flow_visualization {
-                let viz_items = build_flow_visualization_files(
+            let (ast, m) =
+                process_flow_with_config(flow, model, SupportedTester::V93KSMT8, true, config)?;
+            if config.flow_visualization_enabled {
+                pending.append(&mut build_flow_visualization_files(
                     name,
                     SupportedTester::V93KSMT8,
                     &ast,
                     &m,
                     output_dir,
-                )?;
-                files.append(&mut write_files_parallel(viz_items, compute_digests)?);
+                )?);
             }
 
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
             // Generate the flow and limits files
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
             log_debug!("Rendering the main flow file '{}' for V93k SMT8", name);
-            let (m, mut new_files) = processors::flow_generator::run_with_digests(
-                &ast,
-                &testflow_dir,
-                m,
-                compute_digests,
-            )?;
+            let (m, mut new_files) =
+                processors::flow_generator::render_to_buffers(&ast, &testflow_dir, m, config)?;
             model = m;
-            files.append(&mut new_files);
+            pending.append(&mut new_files);
         }
 
-        Ok((files, model))
+        Ok((pending, model))
     })?;
 
+    // Preserve legacy last-write-wins semantics for colliding flow/limits/visualization paths
+    // (both across sibling groups and across colliding top-level flows) and preflight destinations
+    // in emission order before launching parallel writes.
+    let pending_files = dedup_last_write(pending_files)?;
+    preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
+    let mut files = write_files_parallel(pending_files, compute_digests)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((files, model))
 }

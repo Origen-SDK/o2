@@ -6,6 +6,10 @@ use std::path::PathBuf;
 /// Writes `(dest_path, content)` items in parallel using Rayon while releasing the Python GIL,
 /// creating parent directories as needed, and returns `(dest_path, sha256_hex)` pairs in the
 /// same order as `items`.
+///
+/// Validation (empty paths, duplicate/aliased destinations) and parent directory creation run
+/// before any file write. During parallel writes, all workers finish and the first error in input
+/// order is raised, so successful sibling files may remain on disk on partial failure.
 #[pyfunction]
 pub(crate) fn write_files_with_digests(
     py: Python<'_>,

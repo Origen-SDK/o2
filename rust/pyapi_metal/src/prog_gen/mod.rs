@@ -182,8 +182,12 @@ fn render_program_for(
         }
     };
     let output_dir = Path::new(output_dir).to_path_buf();
+    let mut config = origen_metal::PROG_GEN_CONFIG.snapshot();
+    if let Some(enabled) = flow_visualization {
+        config.flow_visualization_enabled = enabled;
+    }
     let result = py.allow_threads(|| {
-        origen_metal::prog_gen::render_program_with_options(t, &output_dir, flow_visualization)
+        origen_metal::prog_gen::render_program_with_config(t, &output_dir, &config)
     });
     let (files, model) = result?;
     // Only the files are returned. Freeing a large program's model (every test, test invocation
@@ -212,12 +216,12 @@ fn render_program_for_with_digests(
         }
     };
     let output_dir = Path::new(output_dir).to_path_buf();
+    let mut config = origen_metal::PROG_GEN_CONFIG.snapshot();
+    if let Some(enabled) = flow_visualization {
+        config.flow_visualization_enabled = enabled;
+    }
     let result = py.allow_threads(|| {
-        origen_metal::prog_gen::render_program_with_digests_and_options(
-            t,
-            &output_dir,
-            flow_visualization,
-        )
+        origen_metal::prog_gen::render_program_with_digests_and_config(t, &output_dir, &config)
     });
     let (files, model) = result?;
     std::thread::spawn(move || drop(model));
@@ -510,10 +514,30 @@ pub fn to_param_value(value: &PyAny) -> Result<Option<ParamValue>> {
 pub(crate) fn extract_mapping_entries<'py>(
     attrs: &'py PyAny,
 ) -> PyResult<Vec<(String, &'py PyAny)>> {
-    if let Ok(dict) = attrs.downcast::<PyDict>() {
+    let extract_key = |k: &PyAny| -> PyResult<String> {
+        k.extract::<String>().map_err(|_| {
+            let key_type = k
+                .get_type()
+                .name()
+                .unwrap_or_else(|_| std::borrow::Cow::Borrowed("unknown"));
+            let key_repr = k
+                .repr()
+                .and_then(|r| r.to_str().map(str::to_owned))
+                .unwrap_or_else(|_| "<unrepresentable>".to_string());
+            pyo3::exceptions::PyTypeError::new_err(format!(
+                "Attribute name in attrs mapping must be a str, got '{}' ({})",
+                key_type, key_repr
+            ))
+        })
+    };
+
+    // Restrict the PyDict fast path to exact `dict` so subclasses such as `OrderedDict`
+    // iterate via `.items()` in their advertised order.
+    if attrs.is_exact_instance_of::<PyDict>() {
+        let dict = attrs.downcast::<PyDict>()?;
         let mut entries = Vec::with_capacity(dict.len());
         for (k, v) in dict.iter() {
-            let name: String = k.extract()?;
+            let name = extract_key(k)?;
             entries.push((name, v));
         }
         return Ok(entries);
@@ -525,7 +549,7 @@ pub(crate) fn extract_mapping_entries<'py>(
             let mut entries = Vec::new();
             for entry in items.iter()? {
                 let (k, v): (&PyAny, &PyAny) = entry?.extract()?;
-                let name: String = k.extract()?;
+                let name = extract_key(k)?;
                 entries.push((name, v));
             }
             return Ok(entries);

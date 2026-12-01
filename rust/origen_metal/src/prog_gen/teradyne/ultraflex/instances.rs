@@ -64,8 +64,13 @@ pub(super) fn build_instance_names(model: &Model) -> HashMap<usize, String> {
 }
 
 impl FlowGenerator {
-    pub(super) fn write_instances(&self, path: &Path, flow_name: &str) -> Result<String> {
-        let mut file = HashingWriter::new(std::fs::File::create(path)?);
+    pub(super) fn write_instances(
+        &self,
+        path: &Path,
+        flow_name: &str,
+        compute_digests: bool,
+    ) -> Result<Option<String>> {
+        let mut file = HashingWriter::with_hashing(std::fs::File::create(path)?, compute_digests);
         for (index, line) in INSTANCE_PREFIX.iter().enumerate() {
             if index == 3 {
                 let mut columns = vec![
@@ -163,6 +168,6 @@ impl FlowGenerator {
                 writeln!(file, "\t{}", fields.join("\t"))?;
             }
         }
-        Ok(file.finish()?)
+        Ok(file.finish_optional()?)
     }
 }

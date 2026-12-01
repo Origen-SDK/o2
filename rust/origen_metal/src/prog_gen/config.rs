@@ -35,6 +35,21 @@ pub struct SMT7Config {
     pub render_default_tmparams: bool,
 }
 
+/// Immutable snapshot of `Config` captured before releasing the Python GIL or starting a render,
+/// preventing concurrent option setters from producing half-configured output.
+#[derive(Debug, Clone)]
+pub struct ConfigSnapshot {
+    pub app_name: Option<String>,
+    pub debug_enabled: bool,
+    pub flow_visualization_enabled: bool,
+    pub uniqueness_option: Option<UniquenessOption>,
+    pub smt7: SMT7Config,
+    pub smt8: SMT8Config,
+    pub smt8_empty_else: bool,
+    pub smt8_o1_formatting: bool,
+    pub smt8_keep_sub_flow_instance_case: bool,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -196,6 +211,21 @@ impl Config {
     /// Returns true if a V93K SMT8 sub-flow instance name keeps the case it is given
     pub fn smt8_keep_sub_flow_instance_case(&self) -> bool {
         *self.smt8_keep_sub_flow_instance_case.read()
+    }
+
+    /// Capture an immutable snapshot of all render-relevant configuration values.
+    pub fn snapshot(&self) -> ConfigSnapshot {
+        ConfigSnapshot {
+            app_name: self.app_name(),
+            debug_enabled: self.debug_enabled(),
+            flow_visualization_enabled: self.flow_visualization_enabled(),
+            uniqueness_option: self.uniqueness_option(),
+            smt7: self.smt7_options(),
+            smt8: self.smt8_options(),
+            smt8_empty_else: self.smt8_empty_else(),
+            smt8_o1_formatting: self.smt8_o1_formatting(),
+            smt8_keep_sub_flow_instance_case: self.smt8_keep_sub_flow_instance_case(),
+        }
     }
 }
 

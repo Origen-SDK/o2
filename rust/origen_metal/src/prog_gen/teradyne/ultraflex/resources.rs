@@ -4,6 +4,17 @@ use crate::Result;
 use indexmap::{IndexMap, IndexSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_temp_token() -> String {
+    format!(
+        "{}_{}",
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 #[derive(Clone)]
 pub(super) struct ResourceRow {
@@ -63,13 +74,18 @@ impl ResourceGenerator {
     #[cfg(test)]
     pub(super) fn render(self, output_dir: &Path) -> Result<Vec<PathBuf>> {
         Ok(self
-            .render_with_digests(output_dir)?
+            .render_with_digests(output_dir, false)?
             .into_iter()
             .map(|(path, _)| path)
             .collect())
     }
 
-    pub(super) fn render_with_digests(self, output_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+    pub(super) fn render_with_digests(
+        self,
+        output_dir: &Path,
+        compute_digests: bool,
+    ) -> Result<Vec<(PathBuf, Option<String>)>> {
+        let token = next_temp_token();
         let all_resource_rows = self.rows;
         let mut files = vec![];
         let mut resource_sheets = vec![];
@@ -103,8 +119,8 @@ impl ResourceGenerator {
             .enumerate()
             {
                 let path = output_dir.join(format!(
-                    ".origen_uflex_{}_{}_{}.part",
-                    sheet_index, part_index, suffix
+                    ".origen_uflex_{}_{}_{}_{}.part",
+                    token, sheet_index, part_index, suffix
                 ));
                 parts.track(path.clone());
                 if writer(&rows, &path)? {
@@ -119,8 +135,8 @@ impl ResourceGenerator {
             .enumerate()
             {
                 let path = output_dir.join(format!(
-                    ".origen_uflex_{}_spec_{}_{}.part",
-                    sheet_index, part_index, suffix
+                    ".origen_uflex_{}_{}_spec_{}_{}.part",
+                    token, sheet_index, part_index, suffix
                 ));
                 parts.track(path.clone());
                 if Self::write_specs(&rows, &path, kind, title)? {
@@ -139,13 +155,16 @@ impl ResourceGenerator {
                     std::fs::create_dir_all(parent)?;
                 }
                 parts.track(sheet_path.clone());
-                let mut output = HashingWriter::new(std::fs::File::create(&sheet_path)?);
+                let mut output = HashingWriter::with_hashing(
+                    std::fs::File::create(&sheet_path)?,
+                    compute_digests,
+                );
                 for part in parts.created() {
                     let mut input = std::fs::File::open(part)?;
                     std::io::copy(&mut input, &mut output)?;
                     std::fs::remove_file(part)?;
                 }
-                let digest = output.finish()?;
+                let digest = output.finish_optional()?;
                 parts.keep(&sheet_path);
                 files.push((sheet_path, digest));
             }

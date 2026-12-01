@@ -1,30 +1,27 @@
 pub(crate) mod processors;
 
+use crate::prog_gen::config::ConfigSnapshot;
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::prog_gen::visualization::build_flow_visualization_files;
-use crate::prog_gen::{process_flow, Model, PatternReferenceType, PatternType, VariableType};
-use crate::utils::file::write_files_parallel;
+use crate::prog_gen::{
+    process_flow_with_config, Model, PatternReferenceType, PatternType, VariableType,
+};
+use crate::utils::file::{dedup_last_write, write_files_parallel};
 use crate::{Result, FLOW, PROG_GEN_CONFIG};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Main entry point to render the current test program, paths to all files generated are returned
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
-    let (files, model) = render_internal(
-        output_dir,
-        PROG_GEN_CONFIG.flow_visualization_enabled(),
-        false,
-    )?;
+    let config = PROG_GEN_CONFIG.snapshot();
+    let (files, model) = render_internal(output_dir, &config, false)?;
     Ok((files.into_iter().map(|(p, _)| p).collect(), model))
 }
 
 /// Renders the current test program and returns `(path, sha256_hex)` pairs sorted by path.
 pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
-    let (files, model) = render_internal(
-        output_dir,
-        PROG_GEN_CONFIG.flow_visualization_enabled(),
-        true,
-    )?;
+    let config = PROG_GEN_CONFIG.snapshot();
+    let (files, model) = render_internal(output_dir, &config, true)?;
     Ok((
         files
             .into_iter()
@@ -36,7 +33,7 @@ pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>,
 
 pub(crate) fn render_internal(
     output_dir: &Path,
-    flow_visualization: bool,
+    config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
     let mut pending_files: Vec<(PathBuf, Vec<u8>)> = vec![];
@@ -59,8 +56,9 @@ pub(crate) fn render_internal(
 
         for (name, flow) in flows {
             log_debug!("Rendering flow '{}' for V93k SMT7", name);
-            let (ast, m) = process_flow(flow, model, SupportedTester::V93KSMT7, true)?;
-            if flow_visualization {
+            let (ast, m) =
+                process_flow_with_config(flow, model, SupportedTester::V93KSMT7, true, config)?;
+            if config.flow_visualization_enabled {
                 pending_files.append(&mut build_flow_visualization_files(
                     name,
                     SupportedTester::V93KSMT7,
@@ -73,8 +71,12 @@ pub(crate) fn render_internal(
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
             // Generate the main flow file
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
-            let (m, mut new_files) =
-                processors::flow_generator::run_buffered(&ast, &testflow_dir, m)?;
+            let (m, mut new_files) = processors::flow_generator::run_buffered(
+                &ast,
+                &testflow_dir,
+                m,
+                config.smt7.clone(),
+            )?;
             model = m;
             pending_files.append(&mut new_files);
         }
@@ -250,6 +252,9 @@ pub(crate) fn render_internal(
         Ok(model)
     })?;
 
+    // Preserve legacy flow-order overwrite semantics when generated paths collide
+    // (for example, distinct flow names that sanitize to the same visualization stem).
+    let pending_files = dedup_last_write(pending_files)?;
     let mut files = write_files_parallel(pending_files, compute_digests)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((files, model))

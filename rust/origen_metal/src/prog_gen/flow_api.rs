@@ -72,20 +72,20 @@ pub fn set_test_attrs(
     if attrs.is_empty() {
         return Ok(());
     }
-    let mut nodes: Vec<crate::ast::Node<PGM>> = attrs
+    let nodes: Vec<crate::ast::Node<PGM>> = attrs
         .into_iter()
         .map(|(name, value)| node!(PGM::SetAttr, id, name, value, allow_missing; meta.clone()))
         .collect();
-    FLOW.append(&mut nodes)?;
+    FLOW.append_owned(nodes)?;
     Ok(())
 }
 
 /// Push a pre-built batch of AST nodes into the current flow in a single lock acquisition.
-pub fn push_nodes(mut nodes: Vec<crate::ast::Node<PGM>>) -> Result<()> {
+pub fn push_nodes(nodes: Vec<crate::ast::Node<PGM>>) -> Result<()> {
     if nodes.is_empty() {
         return Ok(());
     }
-    FLOW.append(&mut nodes)?;
+    FLOW.append_owned(nodes)?;
     Ok(())
 }
 

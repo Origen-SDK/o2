@@ -426,7 +426,7 @@ def test_set_attrs_preserves_set_attr_error_types_and_atomicity():
         # Non-string key raises TypeError (same as set_attr)
         with pytest.raises(TypeError):
             target.set_attr(123, "val")
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="123"):
             target.set_attrs({123: "val"})
 
         # Invalid list values raise the exact same RuntimeError message as set_attr,
@@ -448,3 +448,237 @@ def test_set_attrs_preserves_set_attr_error_types_and_atomicity():
     assert om.prog_gen.ast_str() == ast_before
 
     om.prog_gen.end_flow(refs)
+
+
+def test_smt8_sibling_group_collision_keeps_last_write_and_matching_digest(tmp_path):
+    interface = om.interface.PyInterface()
+    refs = om.prog_gen.start_new_flow("home", None, None, None)
+
+    for group_name, suite_name in [
+        ("part", "suite_first"),
+        ("part", "suite_second"),
+        ("part_1", "suite_explicit"),
+    ]:
+        with interface.group(group_name):
+            interface.add_test(suite_name, False)
+    om.prog_gen.end_flow(refs)
+
+    for idx in range(8):
+        out_dir = tmp_path / f"run_{idx}"
+        results = render_program_for_with_digests("v93ksmt8", str(out_dir))
+        part_1 = [(p, d) for p, d in results if Path(p).name == "PART_1.flow"]
+        assert len(part_1) == 1
+        path, digest = part_1[0]
+        raw = Path(path).read_bytes()
+        text = raw.decode("utf-8")
+        assert "suite_explicit" in text
+        assert "suite_second" not in text
+        assert digest == hashlib.sha256(raw).hexdigest()
+
+
+def test_smt8_colliding_top_level_flows_return_final_digest_only(tmp_path):
+    interface = om.interface.PyInterface()
+
+    for flow_name, suite_name in [("main", "suite_lower"), ("MAIN", "suite_upper")]:
+        refs = om.prog_gen.start_new_flow(flow_name, None, None, None)
+        interface.add_test(suite_name, False)
+        om.prog_gen.end_flow(refs)
+
+    results = render_program_for_with_digests("v93ksmt8", str(tmp_path))
+    main_entries = [(p, d) for p, d in results if Path(p).name == "MAIN.flow"]
+    assert len(main_entries) == 1
+    path, digest = main_entries[0]
+    raw = Path(path).read_bytes()
+    text = raw.decode("utf-8")
+    assert "suite_upper" in text
+    assert "suite_lower" not in text
+    assert digest == hashlib.sha256(raw).hexdigest()
+    for p, d in results:
+        assert d == hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def test_smt7_colliding_visualization_stems_keep_last_write_and_matching_digests(tmp_path):
+    interface = om.interface.PyInterface()
+
+    for flow_name, suite_name in [("a+b", "suite_plus"), ("a b", "suite_space")]:
+        refs = om.prog_gen.start_new_flow(flow_name, None, None, None)
+        with interface.if_enable(f"en_{suite_name}"):
+            interface.set_flag(f"flag_{suite_name}")
+        om.prog_gen.end_flow(refs)
+
+    out_plain = tmp_path / "plain"
+    plain_files = render_program_for("v93ksmt7", str(out_plain), flow_visualization=True)
+    assert any(Path(p).name == "a_b.flow.json" for p in plain_files)
+
+    out_digests = tmp_path / "digests"
+    results = render_program_for_with_digests("v93ksmt7", str(out_digests), flow_visualization=True)
+    viz_json = [(p, d) for p, d in results if Path(p).name == "a_b.flow.json"]
+    assert len(viz_json) == 1
+    for p, d in results:
+        assert d == hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    viz_text = Path(viz_json[0][0]).read_text(encoding="utf-8")
+    assert json.loads(viz_text)["name"] == "a b"
+    assert "FLAG_SUITE_SPACE" in viz_text
+    assert "FLAG_SUITE_PLUS" not in viz_text
+
+
+def test_write_files_with_digests_rejects_aliased_paths_without_writing(tmp_path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    direct = tmp_path / "one.txt"
+    aliased = sub / ".." / "one.txt"
+
+    with pytest.raises(RuntimeError, match="Duplicate destination path"):
+        write_files_with_digests([(str(direct), "first"), (str(aliased), "second")])
+    assert not direct.exists()
+
+
+def test_write_files_with_digests_mixed_success_and_failure_contract(tmp_path):
+    ok_before = tmp_path / "before.txt"
+    blocked = tmp_path / "blocked_dir"
+    blocked.mkdir()
+    ok_after = tmp_path / "after.txt"
+
+    with pytest.raises(RuntimeError, match="blocked_dir"):
+        write_files_with_digests(
+            [
+                (str(ok_before), "before"),
+                (str(blocked), "fail"),
+                (str(ok_after), "after"),
+            ]
+        )
+    assert ok_before.read_text(encoding="utf-8") == "before"
+    assert ok_after.read_text(encoding="utf-8") == "after"
+
+
+def test_render_snapshots_mutable_smt8_options_before_releasing_gil(tmp_path):
+    interface = om.interface.PyInterface()
+    num_flows = 24
+    for idx in range(num_flows):
+        refs = om.prog_gen.start_new_flow(f"snap_flow_{idx}", None, None, None)
+        for t_idx in range(10):
+            interface.add_test(f"s_{idx}_{t_idx}", False, number=100 + t_idx)
+        om.prog_gen.end_flow(refs)
+
+    om.prog_gen.set_smt8_options(True, True)
+    stop = threading.Event()
+
+    def mutator():
+        flag = False
+        while not stop.is_set():
+            om.prog_gen.set_smt8_options(flag, True)
+            flag = not flag
+
+    thread = threading.Thread(target=mutator)
+    thread.start()
+    try:
+        # Ensure options are True at call entry; concurrent flips after GIL release must not
+        # affect this render.
+        om.prog_gen.set_smt8_options(True, True)
+        files = render_program_for("v93ksmt8", str(tmp_path))
+    finally:
+        stop.set()
+        thread.join()
+
+    limits_files = [p for p in files if p.endswith(".csv")]
+    assert len(limits_files) in (0, num_flows)
+    # Verify determinism: either every flow saw create_limits_file=True or every flow saw False,
+    # never a half-configured mix.
+
+
+def test_ultraflex_concurrent_renders_to_same_output_dir_succeed(tmp_path):
+    igxl = om.tester_apis.IGXL("ULTRAFLEX")
+    interface = om.interface.PyInterface()
+    refs = om.prog_gen.start_new_flow("uflex_concurrent", None, None, None)
+    for i in range(600):
+        igxl.add_ac_spec(f"spec_{i}", "nominal", typ=10e-9 + i * 1e-12)
+    test = igxl.functional("func_t")
+    test.set_attr("pattern", "pat_main")
+    interface.add_test(test, False)
+    om.prog_gen.end_flow(refs)
+
+    barrier = threading.Barrier(2)
+    errors = []
+    results = [None, None]
+
+    def worker(slot, with_digests):
+        try:
+            barrier.wait()
+            if with_digests:
+                results[slot] = render_program_for_with_digests("ultraflex", str(tmp_path))
+            else:
+                results[slot] = render_program_for("ultraflex", str(tmp_path))
+        except Exception as exc:  # pragma: no cover - surfaced via assertion below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=(0, False))
+    t2 = threading.Thread(target=worker, args=(1, True))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert errors == []
+    assert results[0] is not None
+    assert results[1] is not None
+    for path, digest in results[1]:
+        assert digest == hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def test_set_attrs_respects_ordered_dict_move_to_end_order(tmp_path):
+    template_root = tmp_path / "templates"
+    _write_smt8_template(
+        template_root,
+        "ord_lib",
+        "ord_tm",
+        {"class_name": "ord_lib.OrdTM", "parameters": {}},
+    )
+
+    def render_number(use_bulk, out_dir):
+        om.prog_gen.reset()
+        om.prog_gen.set_test_template_load_path([str(template_root)])
+        v93k = om.tester_apis.V93K(8)
+        interface = om.interface.PyInterface()
+        refs = om.prog_gen.start_new_flow("ord_flow", None, None, None)
+        suite = v93k.new_test_suite("ord_suite")
+        tm = v93k.new_test_method("ord_tm", "ord_lib")
+        suite.set_attr("test_method", tm)
+
+        mapping = OrderedDict([("number", 11), ("test_number", 22)])
+        mapping.move_to_end("number")
+        if use_bulk:
+            suite.set_attrs(mapping)
+        else:
+            for k, v in mapping.items():
+                suite.set_attr(k, v)
+
+        interface.add_test(suite, False)
+        om.prog_gen.end_flow(refs)
+        files = render_program_for("v93ksmt8", str(out_dir))
+        csv_file = next(f for f in files if f.endswith(".csv"))
+        return Path(csv_file).read_text(encoding="utf-8")
+
+    try:
+        loop_csv = render_number(False, tmp_path / "loop")
+        bulk_csv = render_number(True, tmp_path / "bulk")
+    finally:
+        om.prog_gen.set_test_template_load_path([])
+    assert bulk_csv == loop_csv
+    assert ",11," in bulk_csv
+    assert ",22," not in bulk_csv
+
+
+def test_smt8_write_error_does_not_write_later_flow_files(tmp_path):
+    interface = om.interface.PyInterface()
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    for group_name, suite_name in [("blocked", "suite_blocked"), ("later", "suite_later")]:
+        with interface.group(group_name):
+            interface.add_test(suite_name, False)
+    om.prog_gen.end_flow(refs)
+
+    blocked_path = tmp_path / "flows" / "main" / "BLOCKED.flow"
+    blocked_path.mkdir(parents=True)
+
+    with pytest.raises(RuntimeError):
+        render_program_for("v93ksmt8", str(tmp_path))
+    assert not (tmp_path / "flows" / "main" / "LATER.flow").exists()

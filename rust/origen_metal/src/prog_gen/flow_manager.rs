@@ -177,6 +177,13 @@ impl FlowManager {
         })
     }
 
+    pub(crate) fn append_owned(&self, nodes: Vec<Node<PGM>>) -> Result<()> {
+        self.with_selected_flow_mut(|flow| {
+            flow.append_owned(nodes);
+            Ok(())
+        })
+    }
+
     /// Push a new node into the current flow AST and leave it open, meaning that all new nodes
     /// added to the AST will be inserted as children of this node until it is closed.
     /// A reference ID is returned and the caller should save this and provide it again

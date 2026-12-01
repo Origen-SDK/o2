@@ -39,11 +39,21 @@ impl<T: Attrs> AST<T> {
     pub fn append(&mut self, nodes: &mut Vec<Node<T>>) {
         match self.nodes.last_mut() {
             Some(n) => {
-                for node in nodes.drain(..) {
+                n.add_children(nodes.to_vec());
+            }
+            None => self.nodes.append(nodes),
+        }
+    }
+
+    /// Append an owned batch of nodes without cloning when the AST is initialized.
+    pub(crate) fn append_owned(&mut self, mut nodes: Vec<Node<T>>) {
+        match self.nodes.last_mut() {
+            Some(n) => {
+                for node in nodes {
                     n.add_child(node);
                 }
             }
-            None => self.nodes.append(nodes),
+            None => self.nodes.append(&mut nodes),
         }
     }
 
@@ -281,5 +291,29 @@ impl<T> fmt::Debug for AST<T> {
 impl<T: Attrs> PartialEq<Node<T>> for AST<T> {
     fn eq(&self, node: &Node<T>) -> bool {
         self.to_node() == *node
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prog_gen::PGM;
+
+    #[test]
+    fn append_preserves_caller_nodes_when_ast_initialized() {
+        let mut ast = AST::new();
+        ast.start(Node::new(PGM::Flow("main".to_string())));
+        let mut nodes = vec![
+            Node::new(PGM::Comment("a".to_string())),
+            Node::new(PGM::Comment("b".to_string())),
+        ];
+        ast.append(&mut nodes);
+        assert_eq!(nodes.len(), 2);
+
+        let mut second = AST::new();
+        second.start(Node::new(PGM::Flow("second".to_string())));
+        second.append(&mut nodes);
+        assert_eq!(ast.to_node().children.len(), 2);
+        assert_eq!(second.to_node().children.len(), 2);
     }
 }

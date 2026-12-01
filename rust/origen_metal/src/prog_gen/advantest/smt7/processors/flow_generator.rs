@@ -36,7 +36,12 @@ pub struct FlowGenerator {
 
 #[cfg(test)]
 pub fn run(ast: &Node<PGM>, output_dir: &Path, model: Model) -> Result<(Model, Vec<PathBuf>)> {
-    let (model, files) = run_buffered(ast, output_dir, model)?;
+    let (model, files) = run_buffered(
+        ast,
+        output_dir,
+        model,
+        crate::PROG_GEN_CONFIG.smt7_options(),
+    )?;
     let mut paths = Vec::with_capacity(files.len());
     for (path, bytes) in files {
         std::fs::write(&path, &bytes)?;
@@ -49,6 +54,7 @@ pub(crate) fn run_buffered(
     ast: &Node<PGM>,
     output_dir: &Path,
     model: Model,
+    options: SMT7Config,
 ) -> Result<(Model, Vec<(PathBuf, Vec<u8>)>)> {
     let mut p = FlowGenerator {
         name: "".to_string(),
@@ -73,7 +79,7 @@ pub(crate) fn run_buffered(
         on_fails: vec![],
         on_passes: vec![],
         resources_block: false,
-        options: crate::PROG_GEN_CONFIG.smt7_options(),
+        options,
     };
 
     let mut i = 0;

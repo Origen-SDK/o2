@@ -1,10 +1,11 @@
 use crate::ast::{Node, Processor, Return};
 use crate::prog_gen::advantest::smt8::processors::create_flow_data::FlowData;
-use crate::prog_gen::config::SMT8Config;
+use crate::prog_gen::config::{ConfigSnapshot, SMT8Config};
 use crate::prog_gen::model::TestCollectionItem;
 use crate::prog_gen::{BinType, FlowCondition, GroupType, LoopCount, Model, ParamValue, PGM};
-use crate::utils::file::{create_parent_dirs, sha256_hex};
-use crate::{Error, Result};
+#[cfg(test)]
+use crate::utils::file::{dedup_last_write, preflight_destinations, write_files_parallel};
+use crate::Result;
 use indexmap::IndexMap;
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -141,6 +142,7 @@ pub fn run(ast: &Node<PGM>, output_dir: &Path, model: Model) -> Result<(Model, V
     Ok((model, files.into_iter().map(|(path, _)| path).collect()))
 }
 
+#[cfg(test)]
 pub(crate) fn run_with_digests(
     ast: &Node<PGM>,
     output_dir: &Path,
@@ -156,6 +158,15 @@ pub(crate) fn run_with_digests(
     )
 }
 
+pub(crate) fn render_to_buffers(
+    ast: &Node<PGM>,
+    output_dir: &Path,
+    model: Model,
+    config: &ConfigSnapshot,
+) -> Result<(Model, Vec<(PathBuf, Vec<u8>)>)> {
+    render_to_buffers_with_options(ast, output_dir, model, &Options::from_snapshot(config))
+}
+
 /// The rendering options which are taken from the config
 struct Options {
     /// See Config::set_smt8_empty_else
@@ -164,6 +175,8 @@ struct Options {
     o1_formatting: bool,
     /// See Config::set_smt8_keep_sub_flow_instance_case
     keep_sub_flow_instance_case: bool,
+    /// See Config::smt8_options
+    smt8: SMT8Config,
 }
 
 impl Default for Options {
@@ -173,16 +186,26 @@ impl Default for Options {
             empty_else: true,
             o1_formatting: false,
             keep_sub_flow_instance_case: false,
+            smt8: SMT8Config {
+                create_limits_file: true,
+                render_default_tmparams: true,
+            },
         }
     }
 }
 
 impl Options {
+    #[cfg(test)]
     fn from_config() -> Options {
+        Options::from_snapshot(&crate::PROG_GEN_CONFIG.snapshot())
+    }
+
+    fn from_snapshot(config: &ConfigSnapshot) -> Options {
         Options {
-            empty_else: crate::PROG_GEN_CONFIG.smt8_empty_else(),
-            o1_formatting: crate::PROG_GEN_CONFIG.smt8_o1_formatting(),
-            keep_sub_flow_instance_case: crate::PROG_GEN_CONFIG.smt8_keep_sub_flow_instance_case(),
+            empty_else: config.smt8_empty_else,
+            o1_formatting: config.smt8_o1_formatting,
+            keep_sub_flow_instance_case: config.smt8_keep_sub_flow_instance_case,
+            smt8: config.smt8.clone(),
         }
     }
 }
@@ -214,6 +237,7 @@ fn run_with_options(
     Ok((model, files.into_iter().map(|(path, _)| path).collect()))
 }
 
+#[cfg(test)]
 fn run_with_options_internal(
     ast: &Node<PGM>,
     output_dir: &Path,
@@ -221,6 +245,20 @@ fn run_with_options_internal(
     options: &Options,
     compute_digests: bool,
 ) -> Result<(Model, Vec<(PathBuf, Option<String>)>)> {
+    let (model, pending_files) = render_to_buffers_with_options(ast, output_dir, model, options)?;
+    let pending_files = dedup_last_write(pending_files)?;
+    preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
+    let mut generated_files = write_files_parallel(pending_files, compute_digests)?;
+    generated_files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((model, generated_files))
+}
+
+fn render_to_buffers_with_options(
+    ast: &Node<PGM>,
+    output_dir: &Path,
+    model: Model,
+    options: &Options,
+) -> Result<(Model, Vec<(PathBuf, Vec<u8>)>)> {
     // For debugging
     //ast.to_file("smt8_flow.txt")?;
 
@@ -250,15 +288,6 @@ fn run_with_options_internal(
         ..
     } = p;
 
-    let mut all_paths: Vec<&Path> = completed_flows
-        .iter()
-        .map(|(flow_file, _)| flow_file.path.as_path())
-        .collect();
-    if let Some((limits_path, _)) = &limits_buffer {
-        all_paths.push(limits_path.as_path());
-    }
-    create_parent_dirs(all_paths)?;
-
     let ctx = FlowRenderContext {
         model: &model,
         output_dir: &output_dir,
@@ -266,57 +295,23 @@ fn run_with_options_internal(
         o1_formatting,
     };
 
-    let (flow_outcomes, limits_outcome) = rayon::join(
-        || -> Vec<Result<(PathBuf, Option<String>)>> {
-            completed_flows
-                .into_par_iter()
-                .map(|(flow_file, namespace)| {
-                    let bytes = ctx.render_flow_file_bytes(&flow_file, namespace.as_deref())?;
-                    std::fs::write(&flow_file.path, &bytes).map_err(|e| {
-                        Error::new(&format!(
-                            "Failed to write file '{}': {}",
-                            flow_file.path.display(),
-                            e
-                        ))
-                    })?;
-                    let digest = if compute_digests {
-                        Some(sha256_hex(&bytes))
-                    } else {
-                        None
-                    };
-                    Ok((flow_file.path, digest))
-                })
-                .collect()
-        },
-        || -> Option<Result<(PathBuf, Option<String>)>> {
-            limits_buffer.map(|(limits_path, limits_bytes)| {
-                std::fs::write(&limits_path, &limits_bytes).map_err(|e| {
-                    Error::new(&format!(
-                        "Failed to write file '{}': {}",
-                        limits_path.display(),
-                        e
-                    ))
-                })?;
-                let digest = if compute_digests {
-                    Some(sha256_hex(&limits_bytes))
-                } else {
-                    None
-                };
-                Ok((limits_path, digest))
-            })
-        },
-    );
+    let flow_outcomes: Vec<Result<(PathBuf, Vec<u8>)>> = completed_flows
+        .into_par_iter()
+        .map(|(flow_file, namespace)| {
+            let bytes = ctx.render_flow_file_bytes(&flow_file, namespace.as_deref())?;
+            Ok((flow_file.path, bytes))
+        })
+        .collect();
 
-    let mut generated_files =
-        Vec::with_capacity(flow_outcomes.len() + usize::from(limits_outcome.is_some()));
-    if let Some(outcome) = limits_outcome {
-        generated_files.push(outcome?);
-    }
+    let mut pending_files =
+        Vec::with_capacity(flow_outcomes.len() + usize::from(limits_buffer.is_some()));
     for outcome in flow_outcomes {
-        generated_files.push(outcome?);
+        pending_files.push(outcome?);
     }
-    generated_files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((model, generated_files))
+    if let Some(limits) = limits_buffer {
+        pending_files.push(limits);
+    }
+    Ok((model, pending_files))
 }
 
 impl FlowGenerator {
@@ -337,7 +332,7 @@ impl FlowGenerator {
             completed_flows: vec![],
             limits_buffer: None,
             namespaces: vec![],
-            options: crate::PROG_GEN_CONFIG.smt8_options(),
+            options: options.smt8.clone(),
             empty_else: options.empty_else,
             o1_formatting: options.o1_formatting,
             keep_sub_flow_instance_case: options.keep_sub_flow_instance_case,
@@ -1567,6 +1562,75 @@ mod tests {
         fs::write(flows_dir.join("blocked"), "")?;
         let err = run(&ast, &flows_dir, model).unwrap_err().to_string();
         assert!(err.contains("Failed to create directory"), "{}", err);
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_group_suffix_collision_keeps_last_write_and_matching_digest() -> crate::Result<()> {
+        let flow = node!(PGM::Flow, "home".to_string() =>
+            node!(PGM::Group, "part".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g1")) =>
+                node!(PGM::TestStr, "t_first".to_string(), FlowID::from_str("t1"), None, None, None)
+            ),
+            node!(PGM::Group, "part".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g2")) =>
+                node!(PGM::TestStr, "t_second".to_string(), FlowID::from_str("t2"), None, None, None)
+            ),
+            node!(PGM::Group, "part_1".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g3")) =>
+                node!(PGM::TestStr, "t_explicit".to_string(), FlowID::from_str("t3"), None, None, None)
+            )
+        );
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(flow);
+
+        for _ in 0..8 {
+            let (ast, model) = process_flow(
+                &flow_ast,
+                Model::new(SupportedTester::V93KSMT8),
+                SupportedTester::V93KSMT8,
+                true,
+            )?;
+            let dir = tempdir()?;
+            let (_, files) = run_with_digests(&ast, dir.path(), model, true)?;
+            let part_1_entries: Vec<_> = files
+                .iter()
+                .filter(|(p, _)| p.file_name().and_then(|n| n.to_str()) == Some("PART_1.flow"))
+                .collect();
+            assert_eq!(part_1_entries.len(), 1);
+            let (part_1_path, part_1_digest) = part_1_entries[0];
+            let disk_bytes = fs::read(part_1_path)?;
+            let disk_text = String::from_utf8_lossy(&disk_bytes);
+            assert!(disk_text.contains("t_explicit"), "{}", disk_text);
+            assert!(!disk_text.contains("t_second"), "{}", disk_text);
+            assert_eq!(
+                part_1_digest.as_deref(),
+                Some(crate::utils::file::sha256_hex(&disk_bytes).as_str())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_destination_prevents_writing_later_flow_files() -> crate::Result<()> {
+        let flow = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Group, "blocked".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g1")) =>
+                node!(PGM::TestStr, "t_blocked".to_string(), FlowID::from_str("t1"), None, None, None)
+            ),
+            node!(PGM::Group, "later".to_string(), None, GroupType::Flow, Some(FlowID::from_str("g2")) =>
+                node!(PGM::TestStr, "t_later".to_string(), FlowID::from_str("t2"), None, None, None)
+            )
+        );
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(flow);
+        let (ast, model) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
+        let dir = tempdir()?;
+        let blocked_dir = dir.path().join("main").join("BLOCKED.flow");
+        fs::create_dir_all(&blocked_dir)?;
+        assert!(run(&ast, dir.path(), model).is_err());
+        assert!(!dir.path().join("main").join("LATER.flow").exists());
         Ok(())
     }
 

@@ -15,6 +15,12 @@ def write_files_with_digests(items):
     Parent directories are created as needed. ``content`` may be ``str``
     (UTF-8 encoded) or ``bytes``. Returns ``(dest_path, sha256_hex)`` pairs
     in the same order as ``items``.
+
+    Destination validation (empty paths and duplicate or aliased destinations)
+    and parent directory creation run before any file write; if validation
+    fails, no files are written. During the parallel write phase, all workers
+    complete and the first error in input order is raised, so sibling files
+    that succeeded may remain on disk on partial failure.
     """
     from origen_metal import _origen_metal
 
