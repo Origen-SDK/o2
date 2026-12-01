@@ -144,4 +144,43 @@ mod tests {
             Ok(())
         })
     }
+
+    #[test]
+    fn converts_and_validates_setup_ref_values() -> PyResult<()> {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "_origen_metal")?;
+            _origen_metal(py, module)?;
+            let pg = module.getattr("prog_gen")?;
+
+            let sr = pg.getattr("SetupRef")?.call1(("pkg.specs.Main",))?;
+            let sr_fn = pg.getattr("setup_ref")?.call1(("pkg.specs.Main",))?;
+            assert_eq!(
+                sr.getattr("reference")?.extract::<String>()?,
+                "pkg.specs.Main"
+            );
+            assert_eq!(sr.str()?.to_str()?, "setupRef(pkg.specs.Main)");
+            assert!(sr.eq(sr_fn)?);
+
+            assert_eq!(
+                crate::prog_gen::to_param_value(sr)?,
+                Some(ParamValue::SetupRef("pkg.specs.Main".to_string()))
+            );
+
+            let list = pyo3::types::PyList::new(py, [sr]);
+            assert_eq!(
+                crate::prog_gen::to_param_value(list)?,
+                Some(ParamValue::List(vec![ParamValue::SetupRef(
+                    "pkg.specs.Main".to_string()
+                )]))
+            );
+
+            assert!(pg.getattr("SetupRef")?.call1(("invalid..ref",)).is_err());
+            assert!(pg
+                .getattr("SetupRef")?
+                .call1(("setupRef(pkg.specs.Main)",))
+                .is_err());
+            Ok(())
+        })
+    }
 }

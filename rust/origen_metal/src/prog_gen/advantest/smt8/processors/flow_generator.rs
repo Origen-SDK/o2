@@ -598,6 +598,16 @@ impl FlowGenerator {
             ParamValue::Class(v) => {
                 writeln!(f, "{}{} = {};", indent, name, v)?;
             }
+            ParamValue::SetupRef(v) => {
+                if !crate::prog_gen::is_dotted_identifier(v) {
+                    bail!(
+                        "Invalid setupRef target '{}' for parameter '{}': must be a dotted identifier",
+                        v,
+                        name
+                    );
+                }
+                writeln!(f, "{}{} = setupRef({});", indent, name, v)?;
+            }
             ParamValue::List(values) => {
                 let values = values
                     .iter()
@@ -668,6 +678,15 @@ impl FlowGenerator {
         Ok(match value {
             ParamValue::String(v) | ParamValue::Any(v) => format!("\"{}\"", v),
             ParamValue::Class(v) => v.clone(),
+            ParamValue::SetupRef(v) => {
+                if !crate::prog_gen::is_dotted_identifier(v) {
+                    bail!(
+                        "Invalid setupRef target '{}': must be a dotted identifier",
+                        v
+                    );
+                }
+                format!("setupRef({})", v)
+            }
             ParamValue::Int(v) => v.to_string(),
             ParamValue::UInt(v) => v.to_string(),
             ParamValue::Float(v) => Self::format_plain_float(*v),
@@ -690,9 +709,34 @@ impl FlowGenerator {
         default_values: &IndexMap<String, ParamValue>,
         collections: &IndexMap<String, Vec<usize>>,
     ) -> Result<()> {
+        let empty: HashSet<&str> = HashSet::new();
+        self.render_sorted_contents_excluding(
+            f,
+            indent,
+            item,
+            values,
+            default_values,
+            collections,
+            &empty,
+        )
+    }
+
+    fn render_sorted_contents_excluding<W: Write>(
+        &self,
+        f: &mut W,
+        indent: usize,
+        item: Option<&TestCollectionItem>,
+        values: &IndexMap<String, ParamValue>,
+        default_values: &IndexMap<String, ParamValue>,
+        collections: &IndexMap<String, Vec<usize>>,
+        skip_names: &HashSet<&str>,
+    ) -> Result<()> {
         let mut names: Vec<String> = values
             .iter()
             .filter_map(|(name, value)| {
+                if skip_names.contains(name.as_str()) {
+                    return None;
+                }
                 if !self.options.render_default_tmparams
                     && default_values
                         .get(name)
@@ -746,6 +790,9 @@ impl FlowGenerator {
 
         for name in names {
             if let Some(value) = values.get(&name) {
+                if skip_names.contains(name.as_str()) {
+                    continue;
+                }
                 if !self.options.render_default_tmparams
                     && default_values
                         .get(&name)
@@ -903,27 +950,47 @@ impl FlowGenerator {
                     test_name,
                     test.class_name.as_ref().unwrap()
                 )?;
-                if let Some(pattern) = test_invocation.get("pattern")?.map(|p| p.to_string()) {
-                    writeln!(
-                        &mut f,
-                        "            measurement.pattern = setupRef({}patterns.{});",
-                        &namespace, pattern
-                    )?;
+                let mut suite_setup_refs: HashSet<&str> = HashSet::new();
+                for (attr_name, value) in &test_invocation.values {
+                    if let ParamValue::SetupRef(_) = value {
+                        suite_setup_refs.insert(attr_name.as_str());
+                    }
                 }
-                if let Some(spec) = test_invocation.get("spec")?.map(|p| p.to_string()) {
-                    writeln!(
-                        &mut f,
-                        "            measurement.specification = setupRef({}specs.{});",
-                        &namespace, spec
-                    )?;
+                if !suite_setup_refs.contains("measurement.pattern") {
+                    if let Some(pattern) = test_invocation.get("pattern")? {
+                        if !matches!(pattern, ParamValue::SetupRef(_)) {
+                            writeln!(
+                                &mut f,
+                                "            measurement.pattern = setupRef({}patterns.{});",
+                                &namespace, pattern
+                            )?;
+                        }
+                    }
                 }
-                self.render_sorted_contents(
+                if !suite_setup_refs.contains("measurement.specification") {
+                    if let Some(spec) = test_invocation.get("spec")? {
+                        if !matches!(spec, ParamValue::SetupRef(_)) {
+                            writeln!(
+                                &mut f,
+                                "            measurement.specification = setupRef({}specs.{});",
+                                &namespace, spec
+                            )?;
+                        }
+                    }
+                }
+                for (attr_name, value) in &test_invocation.values {
+                    if let ParamValue::SetupRef(_) = value {
+                        Self::write_param_value(&mut f, 3, attr_name, value)?;
+                    }
+                }
+                self.render_sorted_contents_excluding(
                     &mut f,
                     3,
                     None,
                     &test.values,
                     &test.definition.default_values,
                     &test.collections,
+                    &suite_setup_refs,
                 )?;
                 writeln!(&mut f, "        }}")?;
             }
@@ -1162,7 +1229,10 @@ impl Processor<PGM> for FlowGenerator {
                         //}
                         (
                             test_name,
-                            test_invocation.get("pattern")?.map(|p| p.to_string()),
+                            match test_invocation.get("pattern")? {
+                                Some(ParamValue::SetupRef(_)) | None => None,
+                                Some(p) => Some(p.to_string()),
+                            },
                             test_invocation.tname.clone(),
                         )
                     }
@@ -2467,6 +2537,156 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("Nested parameter lists"));
+        Ok(())
+    }
+
+    #[test]
+    fn writes_setup_ref_values_and_list_items_with_smt8_syntax() -> crate::Result<()> {
+        let mut buf: Vec<u8> = Vec::new();
+        FlowGenerator::write_param_value(
+            &mut buf,
+            0,
+            "operatingSequence",
+            &ParamValue::SetupRef("my_pkg.opSeqs.burst_1".to_string()),
+        )?;
+        FlowGenerator::write_param_value(
+            &mut buf,
+            1,
+            "custom.nested.ref",
+            &ParamValue::SetupRef("other.ns.specs.Main".to_string()),
+        )?;
+        FlowGenerator::write_param_value(
+            &mut buf,
+            0,
+            "refs",
+            &ParamValue::List(vec![
+                ParamValue::SetupRef("pkg.specs.A".to_string()),
+                ParamValue::SetupRef("pkg.specs.B".to_string()),
+            ]),
+        )?;
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "operatingSequence = setupRef(my_pkg.opSeqs.burst_1);\n    custom.nested.ref = setupRef(other.ns.specs.Main);\nrefs = #[setupRef(pkg.specs.A), setupRef(pkg.specs.B)];\n"
+        );
+
+        let mut bad: Vec<u8> = Vec::new();
+        assert!(FlowGenerator::write_param_value(
+            &mut bad,
+            0,
+            "badRef",
+            &ParamValue::SetupRef("pkg.bad; inject".to_string()),
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn renders_arbitrary_setup_refs_without_breaking_legacy_pattern_and_spec() -> crate::Result<()>
+    {
+        let template: crate::prog_gen::TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.Custom",
+                "parameters": {
+                    "label": { "type": "String" },
+                    "specification": { "type": "String" },
+                    "methodRef": { "type": "SetupRef" }
+                }
+            }"#,
+        )?;
+
+        let mut model = Model::new(SupportedTester::V93KSMT8);
+        for id in [1usize, 3, 5] {
+            let mut tm = crate::prog_gen::Test::new("custom_tm", id, SupportedTester::V93KSMT8);
+            tm.import_test_template(&template)?;
+            model.tests.insert(id, tm);
+        }
+
+        let flow = node!(PGM::Flow, "setup_refs".to_string() =>
+            node!(PGM::Namespace, "active_ns".to_string()),
+            // Suite 1: arbitrary suite-level and method-level SetupRefs (unaffected by active_ns)
+            node!(PGM::DefTestInv, 2, "custom_suite".to_string(), SupportedTester::V93KSMT8),
+            node!(PGM::AssignTestToInv, 2, 1),
+            node!(PGM::SetAttr, 2, "name".to_string(), Some(ParamValue::String("custom_suite".to_string())), false),
+            node!(PGM::SetAttr, 2, "operatingSequence".to_string(), Some(ParamValue::SetupRef("my_pkg.opSeqs.burst_1".to_string())), false),
+            node!(PGM::SetAttr, 2, "specification".to_string(), Some(ParamValue::SetupRef("my_pkg.mainSpec.Spc_1".to_string())), false),
+            node!(PGM::SetAttr, 2, "custom.nested.ref".to_string(), Some(ParamValue::SetupRef("other_pkg.sub.MySetup".to_string())), false),
+            node!(PGM::SetAttr, 1, "specification".to_string(), Some(ParamValue::String("shadowed_by_suite".to_string())), false),
+            node!(PGM::SetAttr, 1, "label".to_string(), Some(ParamValue::String("setupRef(quoted_literal)".to_string())), false),
+            node!(PGM::SetAttr, 1, "methodRef".to_string(), Some(ParamValue::SetupRef("third_pkg.refs.Target".to_string())), false),
+            node!(PGM::SetAttr, 1, "extra.method.ref".to_string(), Some(ParamValue::SetupRef("fourth_pkg.refs.Extra".to_string())), false),
+            node!(PGM::Test, 2, FlowID::from_str("custom_suite")),
+
+            // Suite 2: legacy pattern & spec string attributes retain measurement.* + namespace prefix
+            node!(PGM::DefTestInv, 4, "legacy_suite".to_string(), SupportedTester::V93KSMT8),
+            node!(PGM::AssignTestToInv, 4, 3),
+            node!(PGM::SetAttr, 4, "name".to_string(), Some(ParamValue::String("legacy_suite".to_string())), false),
+            node!(PGM::SetAttr, 4, "pattern".to_string(), Some(ParamValue::String("pat_legacy".to_string())), false),
+            node!(PGM::SetAttr, 4, "spec".to_string(), Some(ParamValue::String("spec_legacy".to_string())), false),
+            node!(PGM::Test, 4, FlowID::from_str("legacy_suite")),
+
+            // Suite 3: pattern & spec assigned SetupRef render exact attribute names without prefixes
+            node!(PGM::DefTestInv, 6, "direct_pattern_suite".to_string(), SupportedTester::V93KSMT8),
+            node!(PGM::AssignTestToInv, 6, 5),
+            node!(PGM::SetAttr, 6, "name".to_string(), Some(ParamValue::String("direct_pattern_suite".to_string())), false),
+            node!(PGM::SetAttr, 6, "pattern".to_string(), Some(ParamValue::SetupRef("pat_pkg.patterns.pat_direct".to_string())), false),
+            node!(PGM::SetAttr, 6, "spec".to_string(), Some(ParamValue::SetupRef("spec_pkg.specs.spec_direct".to_string())), false),
+            node!(PGM::Test, 6, FlowID::from_str("direct_pattern_suite"))
+        );
+
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(flow);
+        let (ast, model) = process_flow(&flow_ast, model, SupportedTester::V93KSMT8, true)?;
+        let output_dir = tempdir()?;
+        let (model, files) = run(&ast, output_dir.path(), model)?;
+        let flow_file = files
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("SETUP_REFS.flow"))
+            .expect("SETUP_REFS.flow should be generated");
+        let rendered = fs::read_to_string(flow_file)?;
+
+        // Suite 1: arbitrary SetupRefs rendered verbatim; string literal stays quoted; no duplicate specification
+        assert!(
+            rendered.contains(
+                "        suite custom_suite calls example.tm.Custom {\n\
+                 \x20           operatingSequence = setupRef(my_pkg.opSeqs.burst_1);\n\
+                 \x20           specification = setupRef(my_pkg.mainSpec.Spc_1);\n\
+                 \x20           custom.nested.ref = setupRef(other_pkg.sub.MySetup);\n\
+                 \x20           extra.method.ref = setupRef(fourth_pkg.refs.Extra);\n\
+                 \x20           label = \"setupRef(quoted_literal)\";\n\
+                 \x20           methodRef = setupRef(third_pkg.refs.Target);\n\
+                 \x20       }"
+            ),
+            "Unexpected custom_suite rendering:\n{}",
+            rendered
+        );
+
+        // Suite 2: legacy pattern and spec unchanged
+        assert!(
+            rendered.contains(
+                "        suite legacy_suite calls example.tm.Custom {\n\
+                 \x20           measurement.pattern = setupRef(active_ns.patterns.pat_legacy);\n\
+                 \x20           measurement.specification = setupRef(active_ns.specs.spec_legacy);\n\
+                 \x20       }"
+            ),
+            "Unexpected legacy_suite rendering:\n{}",
+            rendered
+        );
+
+        // Suite 3: pattern and spec with SetupRef render exact attribute names without prefixes
+        assert!(
+            rendered.contains(
+                "        suite direct_pattern_suite calls example.tm.Custom {\n\
+                 \x20           pattern = setupRef(pat_pkg.patterns.pat_direct);\n\
+                 \x20           spec = setupRef(spec_pkg.specs.spec_direct);\n\
+                 \x20       }"
+            ),
+            "Unexpected direct_pattern_suite rendering:\n{}",
+            rendered
+        );
+
+        // Only legacy pattern should be recorded as a raw pattern reference in model.patterns
+        let pat_paths: Vec<&str> = model.patterns.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(pat_paths, vec!["pat_legacy"]);
         Ok(())
     }
 

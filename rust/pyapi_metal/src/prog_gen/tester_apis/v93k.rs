@@ -55,7 +55,7 @@ impl V93K {
         kwargs: Option<&PyDict>,
     ) -> PyResult<TestInvocation> {
         let t = TestInvocation::new(name.clone(), self.tester.to_owned(), allow_missing, kwargs)?;
-        t.set_attr(
+        t._set_attr(
             "name",
             Some(ParamValue::String(name.to_owned())),
             allow_missing,
@@ -63,7 +63,7 @@ impl V93K {
         if let Some(kwargs) = kwargs {
             for (k, v) in kwargs {
                 if let Ok(name) = k.extract::<String>() {
-                    t.set_attr(&name, to_param_value(v)?, allow_missing)?;
+                    t._set_attr(&name, to_param_value(v)?, allow_missing)?;
                 } else {
                     return Err(PyErr::new::<exceptions::PyRuntimeError, _>(format!(
                         "Illegal attribute name type '{}', should be a String",

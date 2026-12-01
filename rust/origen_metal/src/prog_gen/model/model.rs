@@ -481,6 +481,21 @@ impl Model {
                         bail!("Invalid value for test number attribute, must be an integer or string representing an integer");
                     }
                 }
+            } else if let Some(ParamValue::SetupRef(reference)) = value {
+                inv.set_invocation_setup_ref(name, reference)?;
+            } else if !inv.definition.params.contains_key(name)
+                && matches!(inv.values.get(name), Some(ParamValue::SetupRef(_)))
+            {
+                inv.values.shift_remove(name);
+                if value.is_some() {
+                    if let Some(tid) = inv.test_id {
+                        if let Some(test) = self.tests.get_mut(&tid) {
+                            test.set(name, value, true)?;
+                        } else {
+                            bail!("Something has gone wrong, no test exists with ID '{}', it was referened by this test invocation: \n{:?}", id, inv);
+                        }
+                    }
+                }
             } else if inv.has_param(name) {
                 inv.set(name, value, true)?;
             } else {

@@ -124,6 +124,8 @@ pub enum ParamValue {
     String(String),
     /// A tester-language class, enum, or reference expression.
     Class(String),
+    /// A tester setup reference expression, rendered as `setupRef(<reference>)` on SMT8.
+    SetupRef(String),
     /// A one-dimensional list of scalar parameter values.
     List(Vec<ParamValue>),
     Int(i64),
@@ -139,6 +141,18 @@ pub enum ParamValue {
 }
 
 impl ParamValue {
+    /// Construct a validated `ParamValue::SetupRef` from a dotted identifier reference.
+    pub fn setup_ref(reference: impl Into<String>) -> OrigenResult<Self> {
+        let reference = reference.into();
+        if !crate::prog_gen::is_dotted_identifier(&reference) {
+            bail!(
+                "Invalid setupRef target '{}': must be a dotted identifier",
+                reference
+            );
+        }
+        Ok(ParamValue::SetupRef(reference))
+    }
+
     /// Returns true if the given value is the same as this one, like `==` but with a NaN number
     /// the same as another NaN of the same kind, e.g. to recognize a value equal to a NaN default
     pub fn is_same_value(&self, other: &ParamValue) -> bool {
@@ -162,6 +176,10 @@ impl ParamValue {
         match self {
             ParamValue::String(_) => kind == &ParamType::String,
             ParamValue::Class(_) => kind == &ParamType::Class,
+            ParamValue::SetupRef(_) => matches!(
+                kind,
+                ParamType::SetupRef | ParamType::String | ParamType::Class | ParamType::Any
+            ),
             ParamValue::List(_) => {
                 kind == &ParamType::ListStrings || kind == &ParamType::ListClasses
             }
@@ -192,6 +210,7 @@ impl fmt::Display for ParamValue {
             // This can probably go, decided to handle the type specific formatting in the testers instead
             ParamValue::String(v) => write!(f, "{}", v),
             ParamValue::Class(v) => write!(f, "{}", v),
+            ParamValue::SetupRef(v) => write!(f, "setupRef({})", v),
             ParamValue::List(v) => write!(
                 f,
                 "[{}]",
@@ -217,6 +236,7 @@ impl fmt::Display for ParamValue {
 pub enum ParamType {
     String,
     Class,
+    SetupRef,
     ListStrings,
     ListClasses,
     Int,
@@ -239,6 +259,7 @@ impl FromStr for ParamType {
         match normalized.as_str() {
             "string" => Ok(ParamType::String),
             "class" => Ok(ParamType::Class),
+            "setupref" => Ok(ParamType::SetupRef),
             "liststrings" => Ok(ParamType::ListStrings),
             "listclasses" => Ok(ParamType::ListClasses),
             "pinstring" | "specvalue" | "specvariable" | "contextpins" | "optionlist" => {
@@ -255,7 +276,7 @@ impl FromStr for ParamType {
             "boolean" | "bool" => Ok(ParamType::Bool),
             "any" => Ok(ParamType::Any),
             _ => Err(format!(
-                "'{}' is not a valid parameter type, the available types are: String, Class, ListStrings, ListClasses, PinString, SpecValue, SpecVariable, ContextPins, OptionList, Int, long, UInt, Number, Current, Voltage, Time, Frequency, Bool, Any",
+                "'{}' is not a valid parameter type, the available types are: String, Class, SetupRef, ListStrings, ListClasses, PinString, SpecValue, SpecVariable, ContextPins, OptionList, Int, long, UInt, Number, Current, Voltage, Time, Frequency, Bool, Any",
                 s.trim()
             )),
         }
@@ -311,6 +332,51 @@ mod tests {
             ParamType::from_str("list_classes").unwrap(),
             ParamType::ListClasses
         );
+        assert_eq!(
+            ParamType::from_str("SetupRef").unwrap(),
+            ParamType::SetupRef
+        );
+        assert_eq!(
+            ParamType::from_str("setup_ref").unwrap(),
+            ParamType::SetupRef
+        );
+    }
+
+    #[test]
+    fn setup_ref_validation_display_and_type_checks() {
+        let r = ParamValue::setup_ref("my_pkg.sub.specs.MainSpec").unwrap();
+        assert_eq!(
+            r,
+            ParamValue::SetupRef("my_pkg.sub.specs.MainSpec".to_string())
+        );
+        assert_eq!(r.to_string(), "setupRef(my_pkg.sub.specs.MainSpec)");
+        assert!(r.is_type(&ParamType::SetupRef));
+        assert!(r.is_type(&ParamType::String));
+        assert!(r.is_type(&ParamType::Class));
+        assert!(r.is_type(&ParamType::Any));
+        assert!(!r.is_type(&ParamType::Int));
+        assert!(!r.is_type(&ParamType::Bool));
+        assert!(!r.is_same_value(&ParamValue::String("my_pkg.sub.specs.MainSpec".to_string())));
+        assert!(r.is_same_value(&ParamValue::SetupRef(
+            "my_pkg.sub.specs.MainSpec".to_string()
+        )));
+
+        for invalid in [
+            "",
+            " ",
+            ".pkg.spec",
+            "pkg.spec.",
+            "pkg..spec",
+            "1pkg.spec",
+            "pkg.spec name",
+            "setupRef(pkg.spec)",
+        ] {
+            assert!(
+                ParamValue::setup_ref(invalid).is_err(),
+                "expected error for {:?}",
+                invalid
+            );
+        }
     }
 }
 

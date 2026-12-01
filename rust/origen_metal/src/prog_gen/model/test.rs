@@ -268,8 +268,28 @@ impl TestCollectionItem {
         if !self.has_param(param_name_or_alias) {
             self.add_group_param(param_name_or_alias);
         }
-        if allow_missing && !self.has_param(param_name_or_alias) {
-            return Ok(());
+        if !self.has_param(param_name_or_alias) {
+            if let Some(ParamValue::SetupRef(reference)) = value {
+                validate_setup_ref_attr(param_name_or_alias)?;
+                validate_setup_ref(&reference)?;
+                self.values.insert(
+                    param_name_or_alias.to_owned(),
+                    ParamValue::SetupRef(reference),
+                );
+                return Ok(());
+            }
+            if value.is_none()
+                && matches!(
+                    self.values.get(param_name_or_alias),
+                    Some(ParamValue::SetupRef(_))
+                )
+            {
+                self.values.shift_remove(param_name_or_alias);
+                return Ok(());
+            }
+            if allow_missing {
+                return Ok(());
+            }
         }
         let param_name = { self.to_param_name(param_name_or_alias)?.to_owned() };
         let kind = self.get_type(&param_name)?;
@@ -523,8 +543,28 @@ impl Test {
         value: Option<ParamValue>,
         allow_mising: bool,
     ) -> Result<()> {
-        if allow_mising && !self.has_param(param_name_or_alias) {
-            return Ok(());
+        if !self.has_param(param_name_or_alias) {
+            if let Some(ParamValue::SetupRef(reference)) = value {
+                validate_setup_ref_attr(param_name_or_alias)?;
+                validate_setup_ref(&reference)?;
+                self.values.insert(
+                    param_name_or_alias.to_owned(),
+                    ParamValue::SetupRef(reference),
+                );
+                return Ok(());
+            }
+            if value.is_none()
+                && matches!(
+                    self.values.get(param_name_or_alias),
+                    Some(ParamValue::SetupRef(_))
+                )
+            {
+                self.values.shift_remove(param_name_or_alias);
+                return Ok(());
+            }
+            if allow_mising {
+                return Ok(());
+            }
         }
         let param_name = { self.to_param_name(param_name_or_alias)?.to_owned() };
         let kind = self.get_type(&param_name)?;
@@ -556,8 +596,36 @@ impl Test {
 
     /// Get the value of the given attribute
     pub fn get(&self, param_name_or_alias: &str) -> Result<Option<&ParamValue>> {
+        if !self.has_param(param_name_or_alias) {
+            if let Some(value @ ParamValue::SetupRef(_)) = self.values.get(param_name_or_alias) {
+                return Ok(Some(value));
+            }
+        }
         let param_name = self.to_param_name(param_name_or_alias)?;
         Ok(self.values.get(param_name))
+    }
+
+    /// Assign a first-class setupRef(...) attribute on a test invocation (e.g. SMT8 test suite).
+    /// Exact parameter keys in the invocation template are type-checked normally (rejecting
+    /// non-string/reference fields such as `bypass` and the suite's own `name`), while arbitrary
+    /// attribute names (including dotted names like `measurement.operatingSequence` or
+    /// `custom.nested.ref`) are stored verbatim without template alias rewriting.
+    pub(crate) fn set_invocation_setup_ref(&mut self, name: &str, reference: String) -> Result<()> {
+        if name.eq_ignore_ascii_case("name") {
+            bail!(
+                "Cannot assign a setupRef value to test suite attribute '{}'",
+                name
+            );
+        }
+        validate_setup_ref(&reference)?;
+        if self.definition.params.contains_key(name) {
+            self.set(name, Some(ParamValue::SetupRef(reference)), false)
+        } else {
+            validate_setup_ref_attr(name)?;
+            self.values
+                .insert(name.to_owned(), ParamValue::SetupRef(reference));
+            Ok(())
+        }
     }
 
     /// Returns the type of the given parameter name (or alias), returns an error if the
@@ -725,15 +793,55 @@ fn import_template_parameter(
     Ok(())
 }
 
+fn validate_setup_ref(reference: &str) -> Result<()> {
+    if !crate::prog_gen::is_dotted_identifier(reference) {
+        bail!(
+            "Invalid setupRef target '{}': must be a dotted identifier",
+            reference
+        );
+    }
+    Ok(())
+}
+
+fn validate_setup_ref_attr(name: &str) -> Result<()> {
+    if !crate::prog_gen::is_dotted_identifier(name) {
+        bail!(
+            "Invalid setupRef attribute name '{}': must be a dotted identifier",
+            name
+        );
+    }
+    Ok(())
+}
+
 fn coerce_param_value(kind: &ParamType, value: ParamValue) -> Result<ParamValue> {
     Ok(match (kind, value) {
+        (ParamType::Any, ParamValue::SetupRef(v)) => {
+            validate_setup_ref(&v)?;
+            ParamValue::SetupRef(v)
+        }
+        (ParamType::Any, ParamValue::List(values)) => {
+            for item in &values {
+                if let ParamValue::SetupRef(v) = item {
+                    validate_setup_ref(v)?;
+                }
+            }
+            ParamValue::List(values)
+        }
         (ParamType::Any, value) => value,
         (ParamType::Class, ParamValue::String(v)) => ParamValue::Class(v),
+        (ParamType::SetupRef, ParamValue::String(v)) => {
+            validate_setup_ref(&v)?;
+            ParamValue::SetupRef(v)
+        }
         (ParamType::ListStrings, ParamValue::List(values)) => ParamValue::List(
             values
                 .into_iter()
                 .map(|value| match value {
                     ParamValue::String(v) | ParamValue::Class(v) => Ok(ParamValue::String(v)),
+                    ParamValue::SetupRef(v) => {
+                        validate_setup_ref(&v)?;
+                        Ok(ParamValue::SetupRef(v))
+                    }
                     ParamValue::Bool(v) => Ok(ParamValue::String(v.to_string())),
                     ParamValue::Int(v) => Ok(ParamValue::String(v.to_string())),
                     ParamValue::UInt(v) => Ok(ParamValue::String(v.to_string())),
@@ -752,11 +860,19 @@ fn coerce_param_value(kind: &ParamType, value: ParamValue) -> Result<ParamValue>
                 .into_iter()
                 .map(|value| match value {
                     ParamValue::String(v) | ParamValue::Class(v) => Ok(ParamValue::Class(v)),
+                    ParamValue::SetupRef(v) => {
+                        validate_setup_ref(&v)?;
+                        Ok(ParamValue::SetupRef(v))
+                    }
                     ParamValue::List(_) => bail!("Nested parameter lists are not supported"),
                     value => Ok(value),
                 })
                 .collect::<Result<Vec<ParamValue>>>()?,
         ),
+        (_, ParamValue::SetupRef(v)) => {
+            validate_setup_ref(&v)?;
+            ParamValue::SetupRef(v)
+        }
         (ParamType::Int, ParamValue::UInt(v)) => match i64::try_from(v) {
             Ok(v) => ParamValue::Int(v),
             Err(_) => ParamValue::UInt(v),
@@ -800,6 +916,18 @@ fn import_value(
             serde_json::Value::String(x) => Ok(ParamValue::Class(x.to_owned())),
             _ => bail!(
                 "Value given for '{}' in test '{}' is not a class/reference string: '{:?}'",
+                name,
+                owner_name,
+                value
+            ),
+        },
+        ParamType::SetupRef => match value {
+            serde_json::Value::String(x) => {
+                validate_setup_ref(x)?;
+                Ok(ParamValue::SetupRef(x.to_owned()))
+            }
+            _ => bail!(
+                "Value given for '{}' in test '{}' is not a setupRef string: '{:?}'",
                 name,
                 owner_name,
                 value
@@ -1457,5 +1585,254 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Nested parameter lists"));
+    }
+
+    #[test]
+    fn setup_ref_supports_declared_arbitrary_and_collection_attributes() {
+        let template: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.Custom",
+                "parameters": {
+                    "primarySpec": { "type": "SetupRef", "value": "pkg.specs.DefaultSpec" },
+                    "fallbackSpec": { "type": "String", "value": "plain_default" },
+                    "modeClass": { "type": "Class" },
+                    "anyAttr": { "type": "Any" },
+                    "count": { "type": "Int" },
+                    "refList": { "type": "ListStrings" },
+                    "classList": { "type": "ListClasses" }
+                },
+                "collections": {
+                    "entries": {
+                        "parameters": {
+                            "spec": { "type": "String" }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut test = Test::new("custom", 1, SupportedTester::V93KSMT8);
+        test.import_test_template(&template).unwrap();
+
+        assert_eq!(
+            test.values.get("primarySpec"),
+            Some(&ParamValue::SetupRef("pkg.specs.DefaultSpec".to_string()))
+        );
+        // String coerces to SetupRef for a SetupRef-typed parameter
+        test.set(
+            "primarySpec",
+            Some(ParamValue::String("other.pkg.specs.Override".to_string())),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            test.values.get("primarySpec"),
+            Some(&ParamValue::SetupRef(
+                "other.pkg.specs.Override".to_string()
+            ))
+        );
+
+        // SetupRef is accepted on String, Class, and Any parameters
+        test.set(
+            "fallbackSpec",
+            Some(ParamValue::setup_ref("pkg.sub.specs.AltSpec").unwrap()),
+            false,
+        )
+        .unwrap();
+        test.set(
+            "modeClass",
+            Some(ParamValue::setup_ref("pkg.modes.FastMode").unwrap()),
+            false,
+        )
+        .unwrap();
+        test.set(
+            "anyAttr",
+            Some(ParamValue::setup_ref("pkg.any.Target").unwrap()),
+            false,
+        )
+        .unwrap();
+
+        // SetupRef is accepted inside list parameters without stringifying
+        test.set(
+            "refList",
+            Some(ParamValue::List(vec![
+                ParamValue::setup_ref("pkg.specs.A").unwrap(),
+                ParamValue::String("literal".to_string()),
+            ])),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            test.values.get("refList"),
+            Some(&ParamValue::List(vec![
+                ParamValue::SetupRef("pkg.specs.A".to_string()),
+                ParamValue::String("literal".to_string()),
+            ]))
+        );
+        test.set(
+            "classList",
+            Some(ParamValue::List(vec![
+                ParamValue::setup_ref("pkg.specs.B").unwrap()
+            ])),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            test.values.get("classList"),
+            Some(&ParamValue::List(vec![ParamValue::SetupRef(
+                "pkg.specs.B".to_string()
+            )]))
+        );
+
+        // SetupRef is rejected for non-compatible numeric types
+        assert!(test
+            .set(
+                "count",
+                Some(ParamValue::setup_ref("pkg.specs.Bad").unwrap()),
+                false
+            )
+            .is_err());
+
+        // Arbitrary undeclared & nested dotted attribute names are accepted regardless of allow_missing
+        test.set(
+            "custom.nested.ref",
+            Some(ParamValue::setup_ref("ext.pkg.sub.MySetup").unwrap()),
+            false,
+        )
+        .unwrap();
+        test.set(
+            "operatingSequence",
+            Some(ParamValue::setup_ref("ext.opSeqs.burst_0").unwrap()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            test.get("custom.nested.ref").unwrap(),
+            Some(&ParamValue::SetupRef("ext.pkg.sub.MySetup".to_string()))
+        );
+        assert_eq!(
+            test.get("operatingSequence").unwrap(),
+            Some(&ParamValue::SetupRef("ext.opSeqs.burst_0".to_string()))
+        );
+
+        // Clearing an undeclared SetupRef removes it cleanly
+        test.set("custom.nested.ref", None, false).unwrap();
+        assert!(!test.values.contains_key("custom.nested.ref"));
+
+        // Invalid attribute names or targets are rejected
+        assert!(test
+            .set(
+                "bad attr",
+                Some(ParamValue::SetupRef("pkg.specs.Ok".to_string())),
+                false
+            )
+            .is_err());
+        assert!(test
+            .set(
+                "customRef",
+                Some(ParamValue::SetupRef("bad..ref".to_string())),
+                false
+            )
+            .is_err());
+
+        // Collection items support both declared and arbitrary SetupRef attributes
+        let mut item = TestCollectionItem::from_collection(
+            2,
+            1,
+            "0",
+            &test.definition.collection_defs["entries"],
+        );
+        item.set(
+            "spec",
+            Some(ParamValue::setup_ref("pkg.specs.ItemSpec").unwrap()),
+            false,
+        )
+        .unwrap();
+        item.set(
+            "nested.itemRef",
+            Some(ParamValue::setup_ref("pkg.ns.ItemRef").unwrap()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            item.values.get("spec"),
+            Some(&ParamValue::SetupRef("pkg.specs.ItemSpec".to_string()))
+        );
+        assert_eq!(
+            item.values.get("nested.itemRef"),
+            Some(&ParamValue::SetupRef("pkg.ns.ItemRef".to_string()))
+        );
+        item.set("nested.itemRef", None, false).unwrap();
+        assert!(!item.values.contains_key("nested.itemRef"));
+    }
+
+    #[test]
+    fn invocation_setup_ref_preserves_custom_names_and_guards_incompatible_fields() {
+        let mut model = Model::new(SupportedTester::V93KSMT8);
+        model.create_flow("main").unwrap();
+        model
+            .add_test_invocation(1, "suite1".to_string(), &SupportedTester::V93KSMT8)
+            .unwrap();
+        model
+            .set_test_attr(
+                1,
+                "operatingSequence",
+                Some(ParamValue::SetupRef("pkg.opSeqs.burst".to_string())),
+                false,
+            )
+            .unwrap();
+        model
+            .set_test_attr(
+                1,
+                "measurement.specification",
+                Some(ParamValue::SetupRef("pkg.sub.specs.Main".to_string())),
+                false,
+            )
+            .unwrap();
+        // Must not be rewritten via template alias to test_type
+        model
+            .set_test_attr(
+                1,
+                "testType",
+                Some(ParamValue::SetupRef("pkg.types.Custom".to_string())),
+                false,
+            )
+            .unwrap();
+        let inv = &model.test_invocations[&1];
+        assert_eq!(
+            inv.values.get("operatingSequence"),
+            Some(&ParamValue::SetupRef("pkg.opSeqs.burst".to_string()))
+        );
+        assert_eq!(
+            inv.values.get("measurement.specification"),
+            Some(&ParamValue::SetupRef("pkg.sub.specs.Main".to_string()))
+        );
+        assert_eq!(
+            inv.values.get("testType"),
+            Some(&ParamValue::SetupRef("pkg.types.Custom".to_string()))
+        );
+        assert!(!inv.values.contains_key("test_type"));
+
+        // Clearing custom name removes only that key
+        model.set_test_attr(1, "testType", None, false).unwrap();
+        assert!(!model.test_invocations[&1].values.contains_key("testType"));
+
+        // Suite name and bool fields reject SetupRef
+        assert!(model
+            .set_test_attr(
+                1,
+                "name",
+                Some(ParamValue::SetupRef("pkg.specs.S".to_string())),
+                false
+            )
+            .is_err());
+        assert!(model
+            .set_test_attr(
+                1,
+                "bypass",
+                Some(ParamValue::SetupRef("pkg.specs.S".to_string())),
+                false
+            )
+            .is_err());
     }
 }

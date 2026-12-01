@@ -5,6 +5,7 @@ mod group;
 pub mod interface;
 mod pattern_group;
 mod resources;
+mod setup_ref;
 mod test;
 mod test_collection_item;
 mod test_invocation;
@@ -18,6 +19,7 @@ use flow_loop::Loop;
 use group::Group;
 use pattern_group::PatternGroup;
 use resources::Resources;
+pub use setup_ref::SetupRef;
 use test::Test;
 use test_collection_item::TestCollectionItem;
 use test_invocation::TestInvocation;
@@ -84,6 +86,8 @@ pub fn define(py: Python, m: &PyModule) -> PyResult<()> {
     subm.add_wrapped(wrap_pyfunction!(set_smt7_options))?;
     subm.add_wrapped(wrap_pyfunction!(set_smt8_options))?;
     subm.add_wrapped(wrap_pyfunction!(set_flow_visualization))?;
+    subm.add_class::<SetupRef>()?;
+    subm.add_wrapped(wrap_pyfunction!(setup_ref::setup_ref))?;
     m.add_submodule(subm)?;
     Ok(())
 }
@@ -437,7 +441,9 @@ fn _get_stack(max_depth: Option<usize>, filter: Filter) -> StdResult<Vec<FrameIn
 }
 
 pub fn to_param_value(value: &PyAny) -> Result<Option<ParamValue>> {
-    Ok(if let Ok(v) = value.extract::<bool>() {
+    Ok(if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
+        Some(ParamValue::SetupRef(v.reference.clone()))
+    } else if let Ok(v) = value.extract::<bool>() {
         Some(ParamValue::Bool(v))
     } else if let Ok(v) = value.extract::<u64>() {
         Some(ParamValue::UInt(v))
@@ -467,7 +473,8 @@ pub fn to_param_value(value: &PyAny) -> Result<Option<ParamValue>> {
                 | ParamValue::UInt(_)
                 | ParamValue::Int(_)
                 | ParamValue::Float(_)
-                | ParamValue::String(_) => values.push(item),
+                | ParamValue::String(_)
+                | ParamValue::SetupRef(_) => values.push(item),
                 _ => bail!("Illegal list value: only scalar elements are supported"),
             }
         }
@@ -550,17 +557,30 @@ pub fn to_param_value_with_type(ptype: &ParamType, value: &PyAny) -> Result<Para
             }
         }
         ParamType::String => {
-            if let Ok(v) = value.extract::<String>() {
+            if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
+                Ok(ParamValue::SetupRef(v.reference.clone()))
+            } else if let Ok(v) = value.extract::<String>() {
                 Ok(ParamValue::String(v))
             } else {
                 bail!("Illegal value, expected a String, got: '{}'", value)
             }
         }
         ParamType::Class => {
-            if let Ok(v) = value.extract::<String>() {
+            if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
+                Ok(ParamValue::SetupRef(v.reference.clone()))
+            } else if let Ok(v) = value.extract::<String>() {
                 Ok(ParamValue::Class(v))
             } else {
                 bail!("Illegal value, expected a Class, got: '{}'", value)
+            }
+        }
+        ParamType::SetupRef => {
+            if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
+                Ok(ParamValue::SetupRef(v.reference.clone()))
+            } else if let Ok(v) = value.extract::<String>() {
+                ParamValue::setup_ref(v)
+            } else {
+                bail!("Illegal value, expected a SetupRef, got: '{}'", value)
             }
         }
         ParamType::ListStrings | ParamType::ListClasses => match to_param_value(value)? {
@@ -587,6 +607,12 @@ pub fn to_param_value_with_type(ptype: &ParamType, value: &PyAny) -> Result<Para
             )),
             _ => bail!("Illegal value, expected a List, got: '{}'", value),
         },
-        ParamType::Any => Ok(ParamValue::Any(format!("{}", value.str()?))),
+        ParamType::Any => {
+            if let Ok(v) = value.extract::<PyRef<SetupRef>>() {
+                Ok(ParamValue::SetupRef(v.reference.clone()))
+            } else {
+                Ok(ParamValue::Any(format!("{}", value.str()?)))
+            }
+        }
     }
 }

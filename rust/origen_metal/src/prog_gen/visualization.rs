@@ -311,6 +311,24 @@ fn parameter_details(scope: &str, prefix: &str, test: &Test) -> Vec<ParameterDet
             &mut parameters,
         );
     }
+    for (name, value) in &test.values {
+        if !test.definition.params.contains_key(name) {
+            let kind = match value {
+                ParamValue::SetupRef(_) => ParamType::SetupRef,
+                _ => ParamType::Any,
+            };
+            parameters.push(ParameterDetails {
+                scope: scope.to_string(),
+                path: join_path(prefix, name),
+                kind: parameter_kind(&kind),
+                value: Some(parameter_value(value)),
+                default: None,
+                configured: true,
+                aliases: Vec::new(),
+                constraints: Vec::new(),
+            });
+        }
+    }
     parameters.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.path.cmp(&b.path)));
     parameters
 }
@@ -379,6 +397,7 @@ fn parameter_value(value: &ParamValue) -> String {
         ParamValue::String(value) | ParamValue::Class(value) | ParamValue::Any(value) => {
             value.clone()
         }
+        ParamValue::SetupRef(value) => format!("setupRef({})", value),
         ParamValue::Bool(value) => value.to_string(),
         ParamValue::Int(value) => value.to_string(),
         ParamValue::UInt(value) => value.to_string(),

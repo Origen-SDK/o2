@@ -73,20 +73,45 @@ impl TestInvocation {
 
     fn __setattr__(&mut self, name: &str, value: &PyAny) -> PyResult<()> {
         // Specials for platform specific attributes
-        if name == "test_method"
-            && (self.tester == SupportedTester::V93KSMT7
-                || self.tester == SupportedTester::V93KSMT8
-                || self.tester == SupportedTester::V93K)
-        {
+        if name == "test_method" && self.is_v93k() {
             let test = value.extract::<Test>()?;
             return self.set_test_obj(test);
         }
-        self.set_attr(name, to_param_value(value)?, false)?;
+        self._set_attr(name, to_param_value(value)?, false)?;
+        Ok(())
+    }
+
+    #[pyo3(signature=(name, value=None, allow_missing=false))]
+    pub fn set_attr(
+        &mut self,
+        name: &str,
+        value: Option<&PyAny>,
+        allow_missing: bool,
+    ) -> PyResult<()> {
+        if name == "test_method" && self.is_v93k() {
+            if let Some(v) = value {
+                if let Ok(test) = v.extract::<Test>() {
+                    return self.set_test_obj(test);
+                }
+            }
+        }
+        let value = match value {
+            Some(x) if !x.is_none() => to_param_value(x)?,
+            _ => None,
+        };
+        flow_api::set_test_attr(self.id, name, value, allow_missing, src_caller_meta())?;
         Ok(())
     }
 }
 
 impl TestInvocation {
+    fn is_v93k(&self) -> bool {
+        matches!(
+            self.tester,
+            SupportedTester::V93KSMT7 | SupportedTester::V93KSMT8 | SupportedTester::V93K
+        )
+    }
+
     pub fn new(
         name: String,
         tester: SupportedTester,
@@ -110,7 +135,7 @@ impl TestInvocation {
                         } else if name == "hi_limit" {
                             t.set_hi_limit(v)?;
                         } else {
-                            t.set_attr(&name, to_param_value(v)?, allow_missing)?;
+                            t._set_attr(&name, to_param_value(v)?, allow_missing)?;
                         }
                     }
                 } else {
@@ -121,7 +146,7 @@ impl TestInvocation {
         Ok(t)
     }
 
-    pub fn set_attr(
+    pub fn _set_attr(
         &self,
         name: &str,
         value: Option<ParamValue>,

@@ -15,6 +15,7 @@ pub mod visualization;
 use std::path::Path;
 use std::path::PathBuf;
 
+pub use flow_api::is_dotted_identifier;
 pub use flow_manager::FlowManager;
 use model::load_test_from_lib;
 pub use model::Bin;

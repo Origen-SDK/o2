@@ -421,6 +421,11 @@ pub fn is_identifier(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Returns true if `value` is a non-empty dot-separated sequence of ASCII identifiers.
+pub fn is_dotted_identifier(value: &str) -> bool {
+    !value.is_empty() && value.split('.').all(is_identifier)
+}
+
 /// Start a loop which repeats its contents `count` times, the returned reference should be
 /// retained and passed to end_block.
 /// The count is either fixed or the name of a flow variable which holds it when the loop starts.
