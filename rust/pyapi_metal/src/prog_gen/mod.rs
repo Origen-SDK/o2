@@ -123,15 +123,20 @@ fn set_smt7_options(render_default_tm_params: bool) -> PyResult<()> {
 /// is rendered without it, `if (...) { ... }`, rather than `if (...) { ... } else { }`. With
 /// o1_formatting=True, flows are formatted as Origen 1 (origen_testers) writes them, see
 /// Config::set_smt8_o1_formatting. With keep_sub_flow_instance_case=True, sub-flow instance names
-/// keep their case, see Config::set_smt8_keep_sub_flow_instance_case. Like the other options,
-/// these take their defaults when they are not given.
+/// keep their case, see Config::set_smt8_keep_sub_flow_instance_case. With flow_path, flow files
+/// are written under that relative package/path instead of `flows` (e.g. `pkg.sub.flows` or
+/// `pkg/sub/flows`). With calls_package_prefix, generated flow `calls` references are qualified
+/// with `<prefix>.<flow_path>...`. Like the other options, these take their defaults when they are
+/// not given.
 #[pyfunction]
 #[pyo3(signature=(
     create_limits_file,
     render_default_tm_params,
     empty_else=true,
     o1_formatting=false,
-    keep_sub_flow_instance_case=false
+    keep_sub_flow_instance_case=false,
+    flow_path=None,
+    calls_package_prefix=None
 ))]
 fn set_smt8_options(
     create_limits_file: bool,
@@ -139,11 +144,35 @@ fn set_smt8_options(
     empty_else: bool,
     o1_formatting: bool,
     keep_sub_flow_instance_case: bool,
+    flow_path: Option<String>,
+    calls_package_prefix: Option<String>,
 ) -> PyResult<()> {
+    // Validate both options before mutating global config so invalid calls are atomic
+    let validated_flow_path = match flow_path {
+        Some(path) => Some(
+            flow_api::normalize_smt8_flow_path(&path)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .join("."),
+        ),
+        None => None,
+    };
+    let validated_calls_prefix = match calls_package_prefix {
+        Some(prefix) => Some(
+            flow_api::normalize_smt8_calls_package_prefix(&prefix)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        ),
+        None => None,
+    };
     origen_metal::PROG_GEN_CONFIG.set_smt8_options(create_limits_file, render_default_tm_params);
     origen_metal::PROG_GEN_CONFIG.set_smt8_empty_else(empty_else);
     origen_metal::PROG_GEN_CONFIG.set_smt8_o1_formatting(o1_formatting);
     origen_metal::PROG_GEN_CONFIG.set_smt8_keep_sub_flow_instance_case(keep_sub_flow_instance_case);
+    origen_metal::PROG_GEN_CONFIG
+        .set_smt8_flow_path(validated_flow_path)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    origen_metal::PROG_GEN_CONFIG
+        .set_smt8_calls_package_prefix(validated_calls_prefix)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(())
 }
 
@@ -238,21 +267,44 @@ fn end_neq_block(ref_id: usize) -> PyResult<()> {
 }
 
 #[pyfunction]
+#[pyo3(signature=(
+    name,
+    sub_flow=None,
+    bypass_sub_flows=None,
+    add_flow_enable=None,
+    file_beside_caller=false,
+    file_name=None,
+    omit_if_empty=false
+))]
 fn start_new_flow(
     name: &str,
     sub_flow: Option<bool>,
     bypass_sub_flows: Option<bool>,
     add_flow_enable: Option<&str>,
+    file_beside_caller: bool,
+    file_name: Option<String>,
+    omit_if_empty: bool,
 ) -> PyResult<Vec<usize>> {
+    if let Some(ref custom) = file_name {
+        flow_api::validate_flow_file_name(custom)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    }
     let sub_flow = match sub_flow {
         None => false,
         Some(x) => x,
     };
     let mut refs = vec![];
     if sub_flow {
-        refs.push(flow_api::start_sub_flow(name, None, None)?);
+        refs.push(flow_api::start_sub_flow_with_options(
+            name,
+            None,
+            file_beside_caller,
+            file_name,
+            omit_if_empty,
+            None,
+        )?);
     } else {
-        FLOW.start(name)?;
+        FLOW.start_with_options(name, file_name, omit_if_empty)?;
         refs.push(0);
         if let Some(bypass) = bypass_sub_flows {
             if bypass {

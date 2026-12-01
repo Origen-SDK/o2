@@ -170,12 +170,30 @@ impl PyInterface {
 
     #[pyo3(signature=(name, **kwargs))]
     fn group(&mut self, name: String, kwargs: Option<&PyDict>) -> PyResult<Group> {
+        let file_beside_caller = flow_options::get_bool_option("file_beside_caller", kwargs)?;
+        let file_name = flow_options::get_optional_string_option("file_name", kwargs)?;
+        if let Some(ref custom) = file_name {
+            flow_api::validate_flow_file_name(custom)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        }
         if flow_options::get_bool_option("repeat", kwargs)? {
             if name.trim().is_empty() || name.contains('\n') || name.contains('\r') {
                 return Err(PyValueError::new_err(format!(
                     "Repeated sub-flow name '{}' is invalid; expected a non-empty single-line name",
                     name
                 )));
+            }
+            if file_beside_caller {
+                return Err(PyValueError::new_err(
+                    "group(..., repeat=True) does not accept file_beside_caller=True; \
+                     a repeated group re-executes the declared sub-flow without writing a file",
+                ));
+            }
+            if file_name.is_some() {
+                return Err(PyValueError::new_err(
+                    "group(..., repeat=True) does not accept file_name; \
+                     a repeated group re-executes the declared sub-flow without writing a file",
+                ));
             }
             if let Some(kwargs) = kwargs {
                 if let Some(v) = kwargs.get_item("bypass")? {
@@ -200,7 +218,14 @@ impl PyInterface {
         }
         let id = flow_options::get_flow_id(kwargs)?;
         let (mut g, ref_ids) = flow_options::wrap_in_conditions(kwargs, true, || {
-            let g = Group::new(name, None, GroupType::Flow, Some(id));
+            let g = Group::new_with_file_options(
+                name,
+                None,
+                GroupType::Flow,
+                Some(id),
+                file_beside_caller,
+                file_name,
+            );
             Ok(g)
         })?;
         let mut ref_ids = ref_ids.unwrap_or_default();

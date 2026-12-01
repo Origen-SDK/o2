@@ -16,6 +16,8 @@ pub struct Group {
     pub open_conditions: Option<Vec<usize>>,
     repeat: bool,
     result_options: Option<ResultOptions>,
+    file_beside_caller: bool,
+    file_name: Option<String>,
 }
 
 impl Group {
@@ -24,6 +26,17 @@ impl Group {
         tester: Option<SupportedTester>,
         kind: GroupType,
         flow_id: Option<FlowID>,
+    ) -> Group {
+        Self::new_with_file_options(name, tester, kind, flow_id, false, None)
+    }
+
+    pub fn new_with_file_options(
+        name: String,
+        tester: Option<SupportedTester>,
+        kind: GroupType,
+        flow_id: Option<FlowID>,
+        file_beside_caller: bool,
+        file_name: Option<String>,
     ) -> Group {
         Group {
             name: name,
@@ -34,6 +47,8 @@ impl Group {
             open_conditions: None,
             repeat: false,
             result_options: None,
+            file_beside_caller,
+            file_name,
         }
     }
 
@@ -51,6 +66,8 @@ impl Group {
             open_conditions: None,
             repeat: true,
             result_options: Some(result_options),
+            file_beside_caller: false,
+            file_name: None,
         }
     }
 }
@@ -61,11 +78,13 @@ impl Group {
         if self.repeat {
             self.ref_id = flow_api::start_repeat_sub_flow(&self.name, self.flow_id.clone(), None)?;
         } else {
-            self.ref_id = flow_api::start_group(
+            self.ref_id = flow_api::start_group_with_options(
                 self.name.clone(),
                 self.tester.clone(),
                 self.kind.clone(),
                 self.flow_id.clone(),
+                self.file_beside_caller,
+                self.file_name.clone(),
                 None,
             )?;
         }

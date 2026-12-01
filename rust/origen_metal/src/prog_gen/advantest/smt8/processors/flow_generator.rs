@@ -90,7 +90,9 @@ struct FlowGenerator {
     sub_flow_open: bool,
     bypass_sub_flows: bool,
     output_dir: PathBuf,
+    limits_dir: PathBuf,
     generated_files: Vec<PathBuf>,
+    written_paths: HashSet<PathBuf>,
     model: Model,
     test_methods: BTreeMap<String, usize>,
     test_suites: BTreeMap<String, usize>,
@@ -106,18 +108,30 @@ struct FlowGenerator {
     o1_formatting: bool,
     /// Keep the case of sub-flow instance names, see Config::set_smt8_keep_sub_flow_instance_case
     keep_sub_flow_instance_case: bool,
+    /// Flow root package path (dotted, e.g. `flows` or `pkg.sub.flows`)
+    flow_package: String,
+    /// Optional package prefix prepended to generated flow `calls` references
+    calls_package_prefix: Option<String>,
     writer: FileWriter,
 }
 
 /// Contains the data for a .flow file
 #[derive(Default)]
 struct FlowFile {
-    /// The name of the flow, its file and its definition
+    /// The name of the flow file and its `flow <name> {` definition (explicit `file_name` if set,
+    /// otherwise `logical_name`)
     name: String,
-    /// The name of the instance of the flow which its parent calls, the same as its name unless
-    /// the case of instance names is kept
+    /// The normalized uppercase logical flow name (including `_1`, `_2` deduplication suffixes),
+    /// used for child subdirectories and repeated sub-flow lookup
+    logical_name: String,
+    /// The name of the instance of the flow which its parent calls, the same as `logical_name`
+    /// unless the case of instance names is kept
     instance: String,
     path: PathBuf,
+    /// Directory for this flow's default (non-`file_beside_caller`) child sub-flows
+    child_dir: PathBuf,
+    /// Omit writing this top-level flow file if both its `setup` and `execute` blocks are empty
+    omit_if_empty: bool,
     indent: usize,
     execute_lines: Vec<String>,
     execute_line_buffers: Vec<Vec<String>>,
@@ -141,7 +155,8 @@ struct FlowFile {
 }
 
 enum SubFlowTarget {
-    /// A generated child sub-flow in the current flow's subdirectory (uppercase flow name)
+    /// A generated child sub-flow, storing its dotted path relative to the flow root without
+    /// the `.flow` extension (e.g. `main.SUB`, `EMPTY`, or `main.CUSTOM_FILE`)
     Local(String),
     /// An external SMT8 flow referenced by its exact qualified package path
     External(String),
@@ -227,18 +242,23 @@ impl FlowFile {
     }
 }
 
+#[cfg(test)]
 pub fn run(ast: &Node<PGM>, output_dir: &Path, model: Model) -> Result<(Model, Vec<PathBuf>)> {
     run_with_options(ast, output_dir, model, &Options::from_config())
 }
 
 /// The rendering options which are taken from the config
-struct Options {
+pub(crate) struct Options {
     /// See Config::set_smt8_empty_else
-    empty_else: bool,
+    pub(crate) empty_else: bool,
     /// See Config::set_smt8_o1_formatting
-    o1_formatting: bool,
+    pub(crate) o1_formatting: bool,
     /// See Config::set_smt8_keep_sub_flow_instance_case
-    keep_sub_flow_instance_case: bool,
+    pub(crate) keep_sub_flow_instance_case: bool,
+    /// Custom relative flow package (dotted, e.g. `pkg.sub.flows`); defaults to `flows`
+    pub(crate) flow_path: Option<String>,
+    /// Optional package prefix prepended to generated flow `calls` references
+    pub(crate) calls_package_prefix: Option<String>,
 }
 
 impl Default for Options {
@@ -248,17 +268,33 @@ impl Default for Options {
             empty_else: true,
             o1_formatting: false,
             keep_sub_flow_instance_case: false,
+            flow_path: None,
+            calls_package_prefix: None,
         }
     }
 }
 
 impl Options {
-    fn from_config() -> Options {
+    pub(crate) fn from_config() -> Options {
         Options {
             empty_else: crate::PROG_GEN_CONFIG.smt8_empty_else(),
             o1_formatting: crate::PROG_GEN_CONFIG.smt8_o1_formatting(),
             keep_sub_flow_instance_case: crate::PROG_GEN_CONFIG.smt8_keep_sub_flow_instance_case(),
+            flow_path: crate::PROG_GEN_CONFIG.smt8_flow_path(),
+            calls_package_prefix: crate::PROG_GEN_CONFIG.smt8_calls_package_prefix(),
         }
+    }
+
+    pub(crate) fn flow_package(&self) -> &str {
+        self.flow_path.as_deref().unwrap_or("flows")
+    }
+
+    pub(crate) fn flow_root_dir(&self, program_dir: &Path) -> PathBuf {
+        let mut dir = program_dir.to_path_buf();
+        for segment in self.flow_package().split('.') {
+            dir.push(segment);
+        }
+        dir
     }
 }
 
@@ -278,16 +314,45 @@ fn run_with_empty_else(
 }
 
 /// As run, with the options given, rather than taken from the config
+#[cfg(test)]
 fn run_with_options(
     ast: &Node<PGM>,
     output_dir: &Path,
     model: Model,
     options: &Options,
 ) -> Result<(Model, Vec<PathBuf>)> {
+    let limits_dir = output_dir.parent().unwrap().join("limits");
+    let mut written_paths = HashSet::new();
+    run_with_layout(
+        ast,
+        output_dir,
+        &limits_dir,
+        model,
+        options,
+        &mut written_paths,
+    )
+}
+
+/// Renders one top-level flow AST into `output_dir` (the flow root directory) with limits files
+/// placed under `limits_dir`, sharing `written_paths` across top-level flows to detect collisions.
+pub(crate) fn run_with_layout(
+    ast: &Node<PGM>,
+    output_dir: &Path,
+    limits_dir: &Path,
+    model: Model,
+    options: &Options,
+    written_paths: &mut HashSet<PathBuf>,
+) -> Result<(Model, Vec<PathBuf>)> {
     // For debugging
     //ast.to_file("smt8_flow.txt")?;
 
-    let mut p = FlowGenerator::new(output_dir, model, options);
+    let mut p = FlowGenerator::new_with_layout(
+        output_dir,
+        limits_dir,
+        model,
+        options,
+        std::mem::take(written_paths),
+    );
 
     let mut i = 0;
     for (_, t) in &p.model.tests {
@@ -302,6 +367,7 @@ fn run_with_options(
             .insert(t.get("name")?.unwrap().to_string(), t.id);
     }
     let generated = ast.process(&mut p);
+    *written_paths = std::mem::take(&mut p.written_paths);
     // The files are complete once all of them have been written
     let written = p.writer.finish();
     generated?;
@@ -313,7 +379,19 @@ fn run_with_options(
 }
 
 impl FlowGenerator {
+    #[cfg(test)]
     fn new(output_dir: &Path, model: Model, options: &Options) -> FlowGenerator {
+        let limits_dir = output_dir.parent().unwrap().join("limits");
+        Self::new_with_layout(output_dir, &limits_dir, model, options, HashSet::new())
+    }
+
+    fn new_with_layout(
+        output_dir: &Path,
+        limits_dir: &Path,
+        model: Model,
+        options: &Options,
+        written_paths: HashSet<PathBuf>,
+    ) -> FlowGenerator {
         FlowGenerator {
             name: "".to_string(),
             description: None,
@@ -321,7 +399,9 @@ impl FlowGenerator {
             sub_flow_open: false,
             bypass_sub_flows: false,
             output_dir: output_dir.to_owned(),
+            limits_dir: limits_dir.to_owned(),
             generated_files: vec![],
+            written_paths,
             model: model,
             test_methods: BTreeMap::new(),
             test_suites: BTreeMap::new(),
@@ -334,6 +414,8 @@ impl FlowGenerator {
             empty_else: options.empty_else,
             o1_formatting: options.o1_formatting,
             keep_sub_flow_instance_case: options.keep_sub_flow_instance_case,
+            flow_package: options.flow_package().to_owned(),
+            calls_package_prefix: options.calls_package_prefix.clone(),
             writer: FileWriter::new(),
         }
     }
@@ -555,19 +637,27 @@ impl FlowGenerator {
         let executed = !self.resources_block;
         let (auto_result_branches, auto_result_flags) =
             Self::extract_auto_result_branches(node_children);
+        let rel_dotted = flow
+            .path
+            .strip_prefix(&self.output_dir)
+            .unwrap()
+            .with_extension("")
+            .to_str()
+            .unwrap()
+            .replace('\\', ".")
+            .replace('/', ".");
         {
             let current_flow = self.flow_stack.last_mut().unwrap();
-            current_flow.sub_flows.push((
-                flow.instance.clone(),
-                SubFlowTarget::Local(flow.name.clone()),
-            ));
+            current_flow
+                .sub_flows
+                .push((flow.instance.clone(), SubFlowTarget::Local(rel_dotted)));
             if self.bypass_sub_flows {
                 current_flow
                     .bypassed_sub_flows
                     .insert(flow.instance.clone());
             }
             current_flow.record_declared_sub_flow(
-                flow.name.clone(),
+                flow.logical_name.clone(),
                 DeclaredSubFlow {
                     instance: flow.instance.clone(),
                     flow_data: flow.flow_data.clone(),
@@ -1067,27 +1157,52 @@ impl FlowGenerator {
         }
     }
 
+    #[cfg(test)]
     fn open_flow_file(&mut self, name: &str, flow_data: FlowData) -> Result<()> {
+        self.open_flow_file_with_options(name, flow_data, None)
+    }
+
+    fn open_flow_file_with_options(
+        &mut self,
+        name: &str,
+        flow_data: FlowData,
+        file_options: Option<&crate::ast::FlowFileOptions>,
+    ) -> Result<()> {
+        let file_beside_caller = file_options.map_or(false, |o| o.file_beside_caller);
+        let explicit_file_name = file_options.and_then(|o| o.file_name.clone());
+        if let Some(ref custom) = explicit_file_name {
+            crate::prog_gen::flow_api::validate_flow_file_name(custom)?;
+        }
+        let is_top_level = self.flow_stack.is_empty();
+        let omit_if_empty = is_top_level && file_options.map_or(false, |o| o.omit_if_empty);
+
         // Create a clean name where each run of spaces is an underscore, keeping any underscores
-        // of the name itself, e.g. a MAIN__RETEST sub-flow. The flow's name is upper case, its
-        // instance name keeps its case when asked.
+        // of the name itself, e.g. a MAIN__RETEST sub-flow. The logical flow name is upper case,
+        // its instance name keeps its case when asked.
         let mut instance = name.split_whitespace().collect::<Vec<_>>().join("_");
-        let mut name = instance.to_uppercase();
+        let mut logical_name = instance.to_uppercase();
         if !self.keep_sub_flow_instance_case {
-            instance = name.clone();
+            instance = logical_name.clone();
         }
         if let Some(current_flow) = self.flow_stack.last_mut() {
-            if current_flow.existing_flow_counter.contains_key(&name) {
-                let count = current_flow.existing_flow_counter.get(&name).unwrap() + 1;
+            if current_flow
+                .existing_flow_counter
+                .contains_key(&logical_name)
+            {
+                let count = current_flow
+                    .existing_flow_counter
+                    .get(&logical_name)
+                    .unwrap()
+                    + 1;
                 current_flow
                     .existing_flow_counter
-                    .insert(name.to_owned(), count);
-                name = format!("{}_{}", name, count);
+                    .insert(logical_name.to_owned(), count);
+                logical_name = format!("{}_{}", logical_name, count);
                 instance = format!("{}_{}", instance, count);
             } else {
                 current_flow
                     .existing_flow_counter
-                    .insert(name.to_owned(), 0);
+                    .insert(logical_name.to_owned(), 0);
             }
             if current_flow.declared_external_flows.contains_key(&instance) {
                 bail!(
@@ -1098,20 +1213,44 @@ impl FlowGenerator {
                 );
             }
         }
-        let flow_path = match self.flow_stack.last() {
+        let file_stem = explicit_file_name.unwrap_or_else(|| logical_name.clone());
+        let (flow_path, child_dir) = match self.flow_stack.last() {
             // The directory is created when the file is written, see FileWriter
-            Some(f) => f
-                .path
-                .parent()
-                .unwrap()
-                .join(f.name.to_lowercase())
-                .join(format!("{}.flow", name)),
-            None => self.output_dir.join(format!("{}.flow", name)),
+            Some(f) => {
+                let dir = if file_beside_caller {
+                    f.path.parent().unwrap().to_path_buf()
+                } else {
+                    f.child_dir.clone()
+                };
+                (
+                    dir.join(format!("{}.flow", file_stem)),
+                    f.child_dir.join(logical_name.to_lowercase()),
+                )
+            }
+            None => (
+                self.output_dir.join(format!("{}.flow", file_stem)),
+                self.output_dir.join(logical_name.to_lowercase()),
+            ),
         };
+        if !self.written_paths.insert(flow_path.clone()) {
+            let rel = flow_path
+                .strip_prefix(&self.output_dir)
+                .unwrap_or(&flow_path)
+                .display()
+                .to_string();
+            bail!(
+                "SMT8 flow '{}' cannot write flow file '{}': another flow already writes that path",
+                logical_name,
+                rel
+            );
+        }
         self.flow_stack.push(FlowFile {
-            name: name.to_string(),
+            name: file_stem,
+            logical_name,
             instance,
             path: flow_path,
+            child_dir,
+            omit_if_empty,
             render_bins: true,
             flow_data,
             ..Default::default()
@@ -1122,11 +1261,54 @@ impl FlowGenerator {
     fn close_flow_file(&mut self, namespace: Option<String>) -> Result<FlowFile> {
         let flow_file = self.flow_stack.pop().unwrap();
         flow_file.check_instance_names(self.keep_sub_flow_instance_case)?;
+        let init_flags: Vec<String> = if self.o1_formatting {
+            // Only the flags which this flow sets itself are initialized, as Origen 1 does, not those
+            // which it only declares as outputs, which a test method sets natively. Also a test's
+            // result which this flow holds for a sub-flow which reads it, so that the reader gets
+            // -1 when the sub-flow which runs the test is skipped, unless it is passed in.
+            let data = &flow_file.flow_data;
+            let mut flags: Vec<String> = data
+                .set_flags
+                .iter()
+                .chain(
+                    data.held_for_readers
+                        .iter()
+                        .filter(|v| !data.is_input(v) && !data.set_flags.contains(*v)),
+                )
+                .cloned()
+                .collect();
+            flags.sort();
+            flags
+        } else {
+            let data = &flow_file.flow_data;
+            flow_file
+                .flow_data
+                .sorted_modified_flags()
+                .into_iter()
+                .filter(|v| !(data.held_for_readers.contains(v) && data.is_input(v)))
+                .collect()
+        };
+        let setup_empty = flow_file.test_ids.is_empty() && flow_file.sub_flows.is_empty();
+        let execute_empty = init_flags.is_empty()
+            && flow_file.execute_lines.is_empty()
+            && (self.o1_formatting || flow_file.flow_data.output_flags.is_empty());
+        if flow_file.omit_if_empty
+            && setup_empty
+            && execute_empty
+            && flow_file.flow_data.output_flags.is_empty()
+        {
+            self.written_paths.remove(&flow_file.path);
+            return Ok(flow_file);
+        }
         let namespace = {
             match namespace {
                 Some(n) => format!("{}.", n),
                 None => "".to_string(),
             }
+        };
+        let calls_prefix = match &self.calls_package_prefix {
+            Some(p) => format!("{}.", p),
+            None => String::new(),
         };
         // Written by self.writer once complete
         let mut f: Vec<u8> = Vec::new();
@@ -1202,26 +1384,10 @@ impl FlowGenerator {
         }
         for (instance, target) in &flow_file.sub_flows {
             let call = match target {
-                SubFlowTarget::Local(sub_flow) => {
-                    let relative_path = flow_file
-                        .path
-                        .strip_prefix(&self.output_dir)
-                        .unwrap()
-                        .parent()
-                        .unwrap()
-                        .join(flow_file.name.to_lowercase());
-                    format!(
-                        "        flow {} calls {}flows.{}.{} {{",
-                        instance,
-                        &namespace,
-                        relative_path
-                            .to_str()
-                            .unwrap()
-                            .replace("\\", ".")
-                            .replace("/", "."),
-                        sub_flow
-                    )
-                }
+                SubFlowTarget::Local(rel_dotted) => format!(
+                    "        flow {} calls {}{}{}.{} {{",
+                    instance, calls_prefix, &namespace, self.flow_package, rel_dotted
+                ),
                 SubFlowTarget::External(external_path) => {
                     format!("        flow {} calls {} {{", instance, external_path)
                 }
@@ -1237,41 +1403,15 @@ impl FlowGenerator {
         writeln!(&mut f, "    }}")?;
         writeln!(&mut f, "")?;
         writeln!(&mut f, "    execute {{")?;
+        for v in &init_flags {
+            writeln!(&mut f, "        {} = -1;", v)?;
+        }
         if self.o1_formatting {
-            // Only the flags which this flow sets itself are initialized, as Origen 1 does, not those
-            // which it only declares as outputs, which a test method sets natively. Also a test's
-            // result which this flow holds for a sub-flow which reads it, so that the reader gets
-            // -1 when the sub-flow which runs the test is skipped, unless it is passed in.
-            let data = &flow_file.flow_data;
-            let mut flags: Vec<&String> = data
-                .set_flags
-                .iter()
-                .chain(
-                    data.held_for_readers
-                        .iter()
-                        .filter(|v| !data.is_input(v) && !data.set_flags.contains(*v)),
-                )
-                .collect();
-            flags.sort();
-            for v in &flags {
-                writeln!(&mut f, "        {} = -1;", v)?;
-            }
-            if !flags.is_empty() {
+            if !init_flags.is_empty() {
                 writeln!(&mut f, "")?;
             }
-        } else {
-            let data = &flow_file.flow_data;
-            for v in flow_file.flow_data.sorted_modified_flags() {
-                // A test's result which this flow holds for a reader keeps the value passed in
-                // under its name, for any flow which reads that before the test runs
-                if data.held_for_readers.contains(&v) && data.is_input(&v) {
-                    continue;
-                }
-                writeln!(&mut f, "        {} = -1;", v)?;
-            }
-            if !flow_file.flow_data.output_flags.is_empty() {
-                writeln!(&mut f, "")?;
-            }
+        } else if !flow_file.flow_data.output_flags.is_empty() {
+            writeln!(&mut f, "")?;
         }
         for line in &flow_file.execute_lines {
             writeln!(&mut f, "        {}", line)?;
@@ -1298,9 +1438,9 @@ impl Processor<PGM> for FlowGenerator {
                 log_debug!("Rendering flow '{}' for V93k SMT8", name);
 
                 if self.options.create_limits_file {
-                    let limits_dir = self.output_dir.parent().unwrap().join("limits");
+                    let limits_dir = &self.limits_dir;
                     if !limits_dir.exists() {
-                        std::fs::create_dir_all(&limits_dir)?;
+                        std::fs::create_dir_all(limits_dir)?;
                     }
                     let limits_file = limits_dir.join(format!(
                         "Main.{}_Tests.csv",
@@ -1325,7 +1465,7 @@ impl Processor<PGM> for FlowGenerator {
                 } else {
                     FlowData::default()
                 };
-                self.open_flow_file(name, flow_data)?;
+                self.open_flow_file_with_options(name, flow_data, node.flow_file_options())?;
                 node.process_children(self)?;
                 self.close_flow_file(self.namespaces.last().cloned())?;
 
@@ -1367,7 +1507,7 @@ impl Processor<PGM> for FlowGenerator {
                 } else {
                     FlowData::default()
                 };
-                self.open_flow_file(name, flow_data)?;
+                self.open_flow_file_with_options(name, flow_data, node.flow_file_options())?;
                 let orig = self.sub_flow_open;
                 self.sub_flow_open = true;
                 let flow = self.render_flow_content(node)?;
@@ -1385,7 +1525,7 @@ impl Processor<PGM> for FlowGenerator {
                     } else {
                         FlowData::default()
                     };
-                    self.open_flow_file(name, flow_data)?;
+                    self.open_flow_file_with_options(name, flow_data, node.flow_file_options())?;
                     let flow = self.render_flow_content(node)?;
                     if self.call_flow(&flow, &node.children) {
                         self.render_result_branches(&node.children, &flow.instance, false)?;
@@ -5131,6 +5271,222 @@ mod tests {
             assert!(err.contains("only supported for V93KSMT8"), "{}", err);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn flow_file_placement_naming_and_package_prefixing() -> crate::Result<()> {
+        use crate::ast::FlowFileOptions;
+        use crate::prog_gen::flow_api::external_flow_node;
+        use std::collections::HashSet;
+
+        let grandchild = node!(
+            PGM::Group,
+            "grandchild".to_string(),
+            None,
+            GroupType::Flow,
+            Some(FlowID::from_str("gc")) =>
+                node!(PGM::Log, "gc".to_string())
+        );
+        let beside_sub = node!(PGM::SubFlow, "beside_sub".to_string(), None =>
+            node!(PGM::Log, "beside_sub".to_string())
+        )
+        .with_flow_file_options(FlowFileOptions {
+            file_beside_caller: true,
+            file_name: Some("BESIDE_FILE".to_string()),
+            omit_if_empty: false,
+        });
+        let sub = node!(
+            PGM::Group,
+            "sub".to_string(),
+            None,
+            GroupType::Flow,
+            Some(FlowID::from_str("sub")) =>
+                grandchild,
+                beside_sub
+        )
+        .with_flow_file_options(FlowFileOptions {
+            file_beside_caller: true,
+            file_name: Some("RENAMED_SUB".to_string()),
+            omit_if_empty: false,
+        });
+        let caller = node!(
+            PGM::Group,
+            "caller".to_string(),
+            None,
+            GroupType::Flow,
+            Some(FlowID::from_str("caller")) =>
+                sub
+        );
+        let flow = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Namespace, "ns".to_string()),
+            caller,
+            external_flow_node("ext.pkg.POWERDOWN", None, vec![], None, None)?
+        );
+
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(flow);
+        let (ast, model) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
+        let program_dir = tempdir()?;
+        let options = Options {
+            flow_path: Some("pkg.sub.flows".to_string()),
+            calls_package_prefix: Some("mod_a.ws1".to_string()),
+            keep_sub_flow_instance_case: true,
+            ..Default::default()
+        };
+        let flow_root = options.flow_root_dir(program_dir.path());
+        let limits_dir = program_dir.path().join("limits");
+        let mut written_paths = HashSet::new();
+        let (_model, files) = super::run_with_layout(
+            &ast,
+            &flow_root,
+            &limits_dir,
+            model,
+            &options,
+            &mut written_paths,
+        )?;
+
+        assert!(!program_dir.path().join("flows").exists());
+        let mut rel_files: Vec<String> = files
+            .iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("flow"))
+            .map(|p| {
+                p.strip_prefix(&flow_root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        rel_files.sort();
+        assert_eq!(
+            rel_files,
+            vec![
+                "MAIN.flow",
+                "main/BESIDE_FILE.flow",
+                "main/CALLER.flow",
+                "main/RENAMED_SUB.flow",
+                "main/caller/sub/GRANDCHILD.flow",
+            ]
+        );
+
+        let main = fs::read_to_string(flow_root.join("MAIN.flow"))?;
+        assert!(main.contains("flow caller calls mod_a.ws1.ns.pkg.sub.flows.main.CALLER { }"));
+        assert!(main.contains("flow POWERDOWN calls ext.pkg.POWERDOWN { }"));
+
+        let caller_text = fs::read_to_string(flow_root.join("main/CALLER.flow"))?;
+        assert!(
+            caller_text.contains("flow sub calls mod_a.ws1.ns.pkg.sub.flows.main.RENAMED_SUB { }")
+        );
+
+        let sub_text = fs::read_to_string(flow_root.join("main/RENAMED_SUB.flow"))?;
+        assert!(sub_text.starts_with("flow RENAMED_SUB {"));
+        assert!(sub_text.contains(
+            "flow grandchild calls mod_a.ws1.ns.pkg.sub.flows.main.caller.sub.GRANDCHILD { }"
+        ));
+        assert!(sub_text
+            .contains("flow beside_sub calls mod_a.ws1.ns.pkg.sub.flows.main.BESIDE_FILE { }"));
+
+        let beside_text = fs::read_to_string(flow_root.join("main/BESIDE_FILE.flow"))?;
+        assert!(beside_text.starts_with("flow BESIDE_FILE {"));
+        Ok(())
+    }
+
+    #[test]
+    fn omit_if_empty_suppresses_only_empty_top_level_flows() -> crate::Result<()> {
+        use crate::ast::{FlowFileOptions, Node};
+        use std::collections::HashSet;
+
+        let render_one = |node: Node<PGM>| -> crate::Result<Vec<String>> {
+            let mut flow_ast = crate::ast::AST::new();
+            flow_ast.start(node);
+            let (ast, model) = process_flow(
+                &flow_ast,
+                Model::new(SupportedTester::V93KSMT8),
+                SupportedTester::V93KSMT8,
+                true,
+            )?;
+            let dir = tempdir()?;
+            let flows_dir = dir.path().join("flows");
+            let limits_dir = dir.path().join("limits");
+            let mut written_paths = HashSet::new();
+            let (_m, files) = super::run_with_layout(
+                &ast,
+                &flows_dir,
+                &limits_dir,
+                model,
+                &Options::default(),
+                &mut written_paths,
+            )?;
+            let mut rel: Vec<String> = files
+                .iter()
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("flow"))
+                .map(|p| {
+                    p.strip_prefix(&flows_dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            rel.sort();
+            Ok(rel)
+        };
+
+        let empty_omitted =
+            node!(PGM::Flow, "empty".to_string()).with_flow_file_options(FlowFileOptions {
+                omit_if_empty: true,
+                ..Default::default()
+            });
+        assert!(render_one(empty_omitted)?.is_empty());
+
+        let empty_default = node!(PGM::Flow, "empty".to_string());
+        assert_eq!(render_one(empty_default)?, vec!["EMPTY.flow"]);
+
+        let non_empty_sub = node!(PGM::Flow, "top".to_string() =>
+            node!(PGM::SubFlow, "child".to_string(), None).with_flow_file_options(FlowFileOptions {
+                file_beside_caller: true,
+                omit_if_empty: true,
+                ..Default::default()
+            })
+        )
+        .with_flow_file_options(FlowFileOptions {
+            omit_if_empty: true,
+            ..Default::default()
+        });
+        assert_eq!(render_one(non_empty_sub)?, vec!["CHILD.flow", "TOP.flow"]);
+        Ok(())
+    }
+
+    #[test]
+    fn flow_file_collisions_are_detected() -> crate::Result<()> {
+        use crate::ast::FlowFileOptions;
+
+        let flow = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Group, "parent".to_string(), None, GroupType::Flow, Some(FlowID::from_str("p")) =>
+                node!(PGM::Group, "parent".to_string(), None, GroupType::Flow, Some(FlowID::from_str("c")))
+                    .with_flow_file_options(FlowFileOptions {
+                        file_beside_caller: true,
+                        ..Default::default()
+                    })
+            )
+        );
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(flow);
+        let (ast, model) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
+        let dir = tempdir()?;
+        let err = run(&ast, &dir.path().join("flows"), model)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already writes that path"), "{}", err);
         Ok(())
     }
 }

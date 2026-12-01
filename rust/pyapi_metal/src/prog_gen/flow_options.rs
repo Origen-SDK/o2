@@ -5,7 +5,7 @@ use origen_metal::prog_gen::{flow_api, BinType, FlowCondition, FlowID};
 use origen_metal::Result;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyDict};
+use pyo3::types::{PyAny, PyBool, PyDict, PyString};
 
 #[derive(Debug, Clone, Default)]
 pub struct ResultOptions {
@@ -125,6 +125,24 @@ pub fn get_bool_option(name: &str, kwargs: Option<&PyDict>) -> PyResult<bool> {
         }
     }
     Ok(false)
+}
+
+pub fn get_optional_string_option(name: &str, kwargs: Option<&PyDict>) -> PyResult<Option<String>> {
+    if let Some(kwargs) = kwargs {
+        if let Some(v) = kwargs.get_item(name)? {
+            if v.is_none() {
+                return Ok(None);
+            }
+            if let Ok(s) = v.downcast::<PyString>() {
+                return Ok(Some(s.to_str()?.to_owned()));
+            }
+            return Err(PyTypeError::new_err(format!(
+                "Illegal '{}' value, expected a String or None, got: '{}'",
+                name, v
+            )));
+        }
+    }
+    Ok(None)
 }
 
 pub fn has_explicit_id(kwargs: Option<&PyDict>) -> PyResult<bool> {
@@ -549,7 +567,7 @@ pub fn on_fail(fid: &FlowID, kwargs: Option<&PyDict>) -> Result<()> {
 pub fn on_pass(fid: &FlowID, kwargs: Option<&PyDict>) -> Result<()> {
     if let Some(kwargs) = kwargs {
         if let Some(on_pass) = kwargs.get_item("on_pass")? {
-            let ref_id = flow_api::start_on_passed(fid.to_owned(), None)?;
+            let ref_id = flow_api::start_on_failed(fid.to_owned(), None)?;
             if let Ok(on_pass) = on_pass.downcast::<PyDict>() {
                 for (k, v) in on_pass {
                     if let Ok(k) = k.extract::<String>() {

@@ -21,6 +21,10 @@ pub struct Node<T> {
     /// kept by node-copying methods such as updated() and replace_children()
     #[serde(skip)]
     flow_call: Option<Box<FlowCallKind>>,
+    /// Optional non-serialized flow-file placement, naming, and empty-flow options,
+    /// kept by node-copying methods such as updated() and replace_children()
+    #[serde(skip)]
+    flow_file_options: Option<Box<FlowFileOptions>>,
     pub meta: Option<Meta>,
     pub children: Vec<Box<Node<T>>>,
 }
@@ -35,6 +39,22 @@ pub(crate) enum FlowCallKind {
         params: Vec<(String, String)>,
     },
     Repeat,
+}
+
+/// Non-serialized flow-file placement, naming, and empty-flow suppression options attached to
+/// flow nodes (`PGM::Flow`, `PGM::SubFlow`, `PGM::Group`), preserving exhaustive public AST
+/// enum matches and serialized AST compatibility.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlowFileOptions {
+    pub file_beside_caller: bool,
+    pub file_name: Option<String>,
+    pub omit_if_empty: bool,
+}
+
+impl FlowFileOptions {
+    pub fn is_default(&self) -> bool {
+        !self.file_beside_caller && self.file_name.is_none() && !self.omit_if_empty
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -80,6 +100,7 @@ impl<T: Attrs> Node<T> {
             info: Info::None,
             list_form: false,
             flow_call: None,
+            flow_file_options: None,
             children: Vec::new(),
             meta: None,
         }
@@ -91,6 +112,7 @@ impl<T: Attrs> Node<T> {
             info: Info::None,
             list_form: false,
             flow_call: None,
+            flow_file_options: None,
             children: Vec::new(),
             meta: meta,
         }
@@ -102,6 +124,7 @@ impl<T: Attrs> Node<T> {
             info: Info::None,
             list_form: false,
             flow_call: None,
+            flow_file_options: None,
             children: children.into_iter().map(|n| Box::new(n)).collect(),
             meta: None,
         }
@@ -174,6 +197,44 @@ impl<T: Attrs> Node<T> {
     /// Marks a node as a repeated execution of an already-declared sub-flow.
     pub(crate) fn with_repeated_flow(mut self) -> Node<T> {
         self.flow_call = Some(Box::new(FlowCallKind::Repeat));
+        self
+    }
+
+    /// Returns true if a sub-flow or flow group should be written beside its caller's flow file
+    /// instead of inside its caller's subdirectory.
+    pub fn file_beside_caller(&self) -> bool {
+        self.flow_file_options
+            .as_deref()
+            .map_or(false, |o| o.file_beside_caller)
+    }
+
+    /// Returns the explicit flow file / definition name if set on this flow node.
+    pub fn flow_file_name(&self) -> Option<&str> {
+        self.flow_file_options
+            .as_deref()
+            .and_then(|o| o.file_name.as_deref())
+    }
+
+    /// Returns true if a top-level flow should be omitted when both its `setup` and `execute`
+    /// blocks are empty.
+    pub fn omit_if_empty(&self) -> bool {
+        self.flow_file_options
+            .as_deref()
+            .map_or(false, |o| o.omit_if_empty)
+    }
+
+    /// Returns the non-default flow-file options attached to this node, if any.
+    pub fn flow_file_options(&self) -> Option<&FlowFileOptions> {
+        self.flow_file_options.as_deref()
+    }
+
+    /// Attaches flow-file placement, naming, and empty-flow suppression options to a node.
+    pub(crate) fn with_flow_file_options(mut self, options: FlowFileOptions) -> Node<T> {
+        self.flow_file_options = if options.is_default() {
+            None
+        } else {
+            Some(Box::new(options))
+        };
         self
     }
 
@@ -444,6 +505,7 @@ impl<T: Attrs> Node<T> {
             info: info,
             list_form: false,
             flow_call: None,
+            flow_file_options: None,
             meta: None,
             children: nodes,
         }
@@ -648,6 +710,7 @@ impl<T: Attrs> Node<T> {
             info: self.info,
             list_form: self.list_form,
             flow_call: self.flow_call.clone(),
+            flow_file_options: self.flow_file_options.clone(),
             meta: self.meta.clone(),
             children: nodes,
         };
@@ -662,6 +725,7 @@ impl<T: Attrs> Node<T> {
             info: self.info,
             list_form: self.list_form,
             flow_call: self.flow_call.clone(),
+            flow_file_options: self.flow_file_options.clone(),
             meta: self.meta.clone(),
             children: nodes.into_iter().map(|n| Box::new(n)).collect(),
         };
@@ -676,6 +740,7 @@ impl<T: Attrs> Node<T> {
             info: self.info,
             list_form: self.list_form,
             flow_call: self.flow_call.clone(),
+            flow_file_options: self.flow_file_options.clone(),
             meta: self.meta.clone(),
             children: self.children.clone(),
         };
@@ -706,6 +771,7 @@ impl<T: Attrs> Node<T> {
             info: self.info,
             list_form: self.list_form,
             flow_call: self.flow_call.clone(),
+            flow_file_options: self.flow_file_options.clone(),
             children: match children {
                 Some(x) => x,
                 None => self.children.clone(),
