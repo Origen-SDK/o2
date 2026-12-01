@@ -1420,7 +1420,14 @@ impl Processor<PGM> for FlowGenerator {
                         }
                         (test_name, declared_id)
                     };
-                    self.emit_repeated_suite(node, &test_name, declared_id, bin, softbin, None)?;
+                    self.emit_repeated_suite(
+                        node,
+                        &test_name,
+                        declared_id,
+                        bin,
+                        softbin.or_else(|| node.repeat_softbin()),
+                        node.repeat_number(),
+                    )?;
                     return Ok(Return::ProcessChildren);
                 }
                 let mut test_number = "".to_string();
@@ -1527,8 +1534,8 @@ impl Processor<PGM> for FlowGenerator {
                         name,
                         declared_id,
                         bin.or(child_bin),
-                        softbin.or(child_softbin),
-                        *number,
+                        softbin.or(child_softbin).or_else(|| node.repeat_softbin()),
+                        (*number).or_else(|| node.repeat_number()),
                     )?;
                     return Ok(Return::ProcessChildren);
                 }
@@ -5383,6 +5390,54 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("test method class"), "{}", err);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_suite_str_preserves_explicit_bin_and_honors_continue_on_fail() -> crate::Result<()>
+    {
+        let mut children = suite_def_nodes(10, 1, "probe", Some("pat_a"), None, None);
+        children.push(node!(PGM::Test, 10, FlowID::from_str("t1")));
+        // Direct Rust repeat_test_str with explicit bin/softbin and no continue_on_fail keeps bin
+        children.push(
+            node!(
+                PGM::TestStr,
+                "probe".to_string(),
+                FlowID::from_str("t2"),
+                Some(7),
+                Some(70),
+                Some(200)
+            )
+            .with_repeat(true),
+        );
+        // Repeat with OnFailed + Continue suppresses explicit bin/softbin while keeping number
+        children.push(
+            node!(
+                PGM::TestStr,
+                "probe".to_string(),
+                FlowID::from_str("t3"),
+                Some(7),
+                Some(70),
+                Some(201)
+            )
+            .with_repeat(true),
+        );
+        children.push(crate::ast::Node::new_with_children(
+            PGM::OnFailed(FlowID::from_str("t3")),
+            vec![
+                node!(PGM::Bin, 7, Some(70), crate::prog_gen::BinType::Bad),
+                node!(PGM::Continue),
+            ],
+        ));
+        let files = render_suite_files(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), children),
+            false,
+            true,
+        )?;
+        let limits_lines: Vec<&str> = files["Main.MAIN_Tests.csv"].lines().collect();
+        assert_eq!(limits_lines[2], "probe,probe,,probe,,,,");
+        assert_eq!(limits_lines[3], "probe,probe,200,probe,,,,70");
+        assert_eq!(limits_lines[4], "probe,probe,201,probe,,,,");
         Ok(())
     }
 }

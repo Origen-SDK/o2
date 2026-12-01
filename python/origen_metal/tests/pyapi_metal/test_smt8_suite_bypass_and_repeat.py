@@ -204,6 +204,28 @@ def test_existing_add_test_on_pass_preserves_legacy_branch(tmp_path):
     ) in main
 
 
+def test_repeated_suite_on_pass_attaches_to_passing_result(tmp_path):
+    def build(interface, v93k):
+        ts = _new_suite(v93k, "probe")
+        interface.add_test(ts, id="p0")
+        interface.repeat_test(ts, id="r_obj", on_pass={"set_flag": "OBJ_PASSED"})
+        interface.repeat_test("probe", id="r_name", on_pass={"set_flag": "NAME_PASSED"})
+
+    main = _render_smt8(tmp_path, build, "repeat_on_pass")["MAIN.flow"]
+    assert main.count("suite probe calls ") == 1
+    assert (
+        "        probe.execute();\n"
+        "        probe.execute();\n"
+        "        if (probe.pass) {\n"
+        "            OBJ_PASSED = 1;\n"
+        "        }\n"
+        "        probe.execute();\n"
+        "        if (probe.pass) {\n"
+        "            NAME_PASSED = 1;\n"
+        "        }\n"
+    ) in main
+
+
 def test_repeated_suite_deduplication_same_object_new_object_and_name(tmp_path):
     def build(interface, v93k):
         ts1 = _new_suite(v93k, "probe")
@@ -311,8 +333,8 @@ def test_repeated_suite_raw_ast_preserves_existing_test_tags(tmp_path):
     try:
         ts = _new_suite(v93k, "probe")
         interface.add_test(ts, id="t1")
-        interface.repeat_test(ts, id="t2")
-        interface.repeat_test("probe", id="t3")
+        interface.repeat_test(ts, id="t2", number=200, softbin=60)
+        interface.repeat_test("probe", id="t3", number=200, softbin=60)
     finally:
         om.prog_gen.end_flow(refs)
     raw_ast = pickle.loads(bytes(om.prog_gen.ast()))
@@ -391,6 +413,44 @@ def test_repeated_suite_limits_match_for_name_and_object_and_reject_conflicts(tm
 
     with pytest.raises(RuntimeError, match="test method parameters that conflict"):
         _render_smt8(tmp_path, build_bad_tm_param, "bad_tm_param")
+
+
+def test_repeated_suite_continue_on_fail_and_per_run_overrides_parity(tmp_path):
+    def build(interface, v93k):
+        ts = _new_suite(v93k, "probe")
+        ts.number = 100
+        ts.set_lo_limit(2)
+        ts.set_hi_limit(10)
+        interface.add_test(ts, id="decl")
+        # continue_on_fail=True suppresses failure bin/softbin for both object and name repeats
+        interface.repeat_test(ts, id="cof_obj", bin=7, softbin=70, continue_on_fail=True)
+        interface.repeat_test("probe", id="cof_name", bin=7, softbin=70, continue_on_fail=True)
+        # standalone softbin with continue_on_fail=True is also suppressed for both forms
+        interface.repeat_test(ts, id="cof_sb_obj", softbin=60, continue_on_fail=True)
+        interface.repeat_test("probe", id="cof_sb_name", softbin=60, continue_on_fail=True)
+        # per-run number override differs from declared 100 for both forms
+        interface.repeat_test(ts, id="num_obj", number=200)
+        interface.repeat_test("probe", id="num_name", number=200)
+        # standalone softbin without hard bin for both forms
+        interface.repeat_test(ts, id="sb_obj", softbin=60)
+        interface.repeat_test("probe", id="sb_name", softbin=60)
+        # explicit bin + softbin without continue_on_fail for both forms
+        interface.repeat_test(ts, id="bin_obj", bin=7, softbin=70)
+        interface.repeat_test("probe", id="bin_name", bin=7, softbin=70)
+
+    files = _render_smt8(tmp_path, build, "per_run_parity", create_limits_file=True)
+    limits_lines = files["Main.MAIN_Tests.csv"].splitlines()
+    assert limits_lines[2] == "probe,probe,100,probe,2,10,,"
+    assert limits_lines[3] == "probe,probe,100,probe,2,10,,"
+    assert limits_lines[4] == "probe,probe,100,probe,2,10,,"
+    assert limits_lines[5] == "probe,probe,100,probe,2,10,,"
+    assert limits_lines[6] == "probe,probe,100,probe,2,10,,"
+    assert limits_lines[7] == "probe,probe,200,probe,2,10,,"
+    assert limits_lines[8] == "probe,probe,200,probe,2,10,,"
+    assert limits_lines[9] == "probe,probe,100,probe,2,10,,60"
+    assert limits_lines[10] == "probe,probe,100,probe,2,10,,60"
+    assert limits_lines[11] == "probe,probe,100,probe,2,10,,70"
+    assert limits_lines[12] == "probe,probe,100,probe,2,10,,70"
 
 
 def test_smt7_resources_same_name_repeat_preserves_both_suites(tmp_path):

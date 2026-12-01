@@ -535,7 +535,13 @@ impl PyInterface {
         Ok(flow_options::wrap_in_conditions(kwargs, false, || {
             if let Ok(t) = test_obj.extract::<TestInvocation>() {
                 if repeat {
-                    flow_api::repeat_test(t.id, id.clone(), src_caller_meta())?;
+                    flow_api::repeat_test_with_overrides(
+                        t.id,
+                        id.clone(),
+                        softbin,
+                        number,
+                        src_caller_meta(),
+                    )?;
                 } else {
                     flow_api::execute_test(t.id, id.clone(), src_caller_meta())?;
                 }
@@ -553,7 +559,13 @@ impl PyInterface {
                             )?;
                         }
                         if repeat {
-                            flow_api::repeat_test(flow_line.id, id.clone(), src_caller_meta())?;
+                            flow_api::repeat_test_with_overrides(
+                                flow_line.id,
+                                id.clone(),
+                                softbin,
+                                number,
+                                src_caller_meta(),
+                            )?;
                         } else {
                             flow_api::execute_test(flow_line.id, id.clone(), src_caller_meta())?;
                         }
@@ -607,11 +619,56 @@ impl PyInterface {
                 flow_api::end_block(ref_id)?;
             }
             flow_options::on_fail(&id, kwargs)?;
-            flow_options::on_pass(&id, kwargs)?;
+            if repeat {
+                repeat_on_pass(&id, kwargs)?;
+            } else {
+                flow_options::on_pass(&id, kwargs)?;
+            }
             Ok(())
         })?
         .0)
     }
+}
+
+fn repeat_on_pass(fid: &FlowID, kwargs: Option<&PyDict>) -> origen_metal::Result<()> {
+    if let Some(kwargs) = kwargs {
+        if let Some(on_pass) = kwargs.get_item("on_pass")? {
+            let ref_id = flow_api::start_on_passed(fid.to_owned(), None)?;
+            if let Ok(on_pass) = on_pass.downcast::<PyDict>() {
+                for (k, v) in on_pass {
+                    if let Ok(k) = k.extract::<String>() {
+                        match k.as_str() {
+                            "set_flag" => {
+                                if let Ok(v) = v.extract::<String>() {
+                                    flow_api::set_flag(v, true, src_caller_meta())?;
+                                } else {
+                                    bail!(
+                                        "Illegal value for set_flag, expected a String, got: '{}'",
+                                        v
+                                    );
+                                }
+                            }
+                            _ => {
+                                bail!("Illegal key in 'on_pass' Dict '{}'", k);
+                            }
+                        }
+                    } else {
+                        bail!(
+                            "Illegal key in 'on_pass' Dict, expected a String, got: '{}'",
+                            k
+                        );
+                    }
+                }
+            } else {
+                bail!(
+                    "Illegal 'on_pass' value, expected a Dict, got: '{}'",
+                    on_pass
+                );
+            }
+            flow_api::end_block(ref_id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Returns the count of a loop given as a number, or as the name of a flow variable

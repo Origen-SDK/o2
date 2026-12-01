@@ -279,8 +279,12 @@ fn clear_repeat_flags(node: &Node<PGM>) -> crate::Result<Node<PGM>> {
     struct ClearRepeat;
     impl crate::ast::Processor<PGM> for ClearRepeat {
         fn on_node(&mut self, node: &Node<PGM>) -> crate::Result<crate::ast::Return<PGM>> {
-            if node.repeat() {
-                let updated = node.process_and_update_children(self)?.with_repeat(false);
+            if node.repeat() || node.repeat_number().is_some() || node.repeat_softbin().is_some() {
+                let updated = node
+                    .process_and_update_children(self)?
+                    .with_repeat(false)
+                    .with_repeat_number(None)
+                    .with_repeat_softbin(None);
                 Ok(crate::ast::Return::Replace(updated))
             } else {
                 Ok(crate::ast::Return::ProcessChildren)

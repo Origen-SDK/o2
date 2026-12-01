@@ -21,6 +21,12 @@ pub struct Node<T> {
     /// declaring a new one (e.g. on V93K SMT8), see repeat()
     #[serde(skip)]
     repeat: bool,
+    /// Optional per-run test number override for a repeated suite execution, see repeat_number()
+    #[serde(skip)]
+    repeat_number: Option<usize>,
+    /// Optional per-run softbin override for a repeated suite execution, see repeat_softbin()
+    #[serde(skip)]
+    repeat_softbin: Option<usize>,
     pub meta: Option<Meta>,
     pub children: Vec<Box<Node<T>>>,
 }
@@ -68,6 +74,8 @@ impl<T: Attrs> Node<T> {
             info: Info::None,
             list_form: false,
             repeat: false,
+            repeat_number: None,
+            repeat_softbin: None,
             children: Vec::new(),
             meta: None,
         }
@@ -79,6 +87,8 @@ impl<T: Attrs> Node<T> {
             info: Info::None,
             list_form: false,
             repeat: false,
+            repeat_number: None,
+            repeat_softbin: None,
             children: Vec::new(),
             meta: meta,
         }
@@ -90,6 +100,8 @@ impl<T: Attrs> Node<T> {
             info: Info::None,
             list_form: false,
             repeat: false,
+            repeat_number: None,
+            repeat_softbin: None,
             children: children.into_iter().map(|n| Box::new(n)).collect(),
             meta: None,
         }
@@ -127,6 +139,28 @@ impl<T: Attrs> Node<T> {
     /// see repeat()
     pub fn with_repeat(mut self, repeat: bool) -> Node<T> {
         self.repeat = repeat;
+        self
+    }
+
+    /// Returns the optional per-run test number override on a repeated test execution node.
+    pub fn repeat_number(&self) -> Option<usize> {
+        self.repeat_number
+    }
+
+    /// Returns a copy of the node with the given per-run repeat test number override.
+    pub fn with_repeat_number(mut self, number: Option<usize>) -> Node<T> {
+        self.repeat_number = number;
+        self
+    }
+
+    /// Returns the optional per-run softbin override on a repeated test execution node.
+    pub fn repeat_softbin(&self) -> Option<usize> {
+        self.repeat_softbin
+    }
+
+    /// Returns a copy of the node with the given per-run repeat softbin override.
+    pub fn with_repeat_softbin(mut self, softbin: Option<usize>) -> Node<T> {
+        self.repeat_softbin = softbin;
         self
     }
 
@@ -397,6 +431,8 @@ impl<T: Attrs> Node<T> {
             info: info,
             list_form: false,
             repeat: false,
+            repeat_number: None,
+            repeat_softbin: None,
             meta: None,
             children: nodes,
         }
@@ -601,6 +637,8 @@ impl<T: Attrs> Node<T> {
             info: self.info,
             list_form: self.list_form,
             repeat: self.repeat,
+            repeat_number: self.repeat_number,
+            repeat_softbin: self.repeat_softbin,
             meta: self.meta.clone(),
             children: nodes,
         };
@@ -615,6 +653,8 @@ impl<T: Attrs> Node<T> {
             info: self.info,
             list_form: self.list_form,
             repeat: self.repeat,
+            repeat_number: self.repeat_number,
+            repeat_softbin: self.repeat_softbin,
             meta: self.meta.clone(),
             children: nodes.into_iter().map(|n| Box::new(n)).collect(),
         };
@@ -629,6 +669,8 @@ impl<T: Attrs> Node<T> {
             info: self.info,
             list_form: self.list_form,
             repeat: self.repeat,
+            repeat_number: self.repeat_number,
+            repeat_softbin: self.repeat_softbin,
             meta: self.meta.clone(),
             children: self.children.clone(),
         };
@@ -659,6 +701,8 @@ impl<T: Attrs> Node<T> {
             info: self.info,
             list_form: self.list_form,
             repeat: self.repeat,
+            repeat_number: self.repeat_number,
+            repeat_softbin: self.repeat_softbin,
             children: match children {
                 Some(x) => x,
                 None => self.children.clone(),

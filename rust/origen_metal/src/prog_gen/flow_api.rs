@@ -136,6 +136,22 @@ pub fn repeat_test(id: usize, flow_id: FlowID, meta: Option<Meta>) -> Result<()>
     FLOW.push(n)
 }
 
+/// Re-execute an already-declared test (or invocation) in the current flow with optional per-run
+/// softbin and test-number overrides, without modifying the declared suite.
+pub fn repeat_test_with_overrides(
+    id: usize,
+    flow_id: FlowID,
+    softbin: Option<usize>,
+    number: Option<usize>,
+    meta: Option<Meta>,
+) -> Result<()> {
+    let n = node!(PGM::Test, id, flow_id; meta)
+        .with_repeat(true)
+        .with_repeat_softbin(softbin)
+        .with_repeat_number(number);
+    FLOW.push(n)
+}
+
 /// Execute the given test (or invocation) from the current flow, where the test is a string that
 /// will be rendered verbatim to the flow - no linkage to an actual test object will be checked or
 /// inserted by Origen
