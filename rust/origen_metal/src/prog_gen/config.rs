@@ -22,6 +22,8 @@ pub struct Config {
     smt8_o1_formatting: RwLock<bool>,
     /// Keep the case of V93K SMT8 sub-flow instance names
     smt8_keep_sub_flow_instance_case: RwLock<bool>,
+    /// Render UltraFLEX flows as Basic flow tables, with their test instances inline
+    ultraflex_basic_flow_tables: RwLock<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +57,7 @@ impl Default for Config {
             smt8_empty_else: RwLock::new(true),
             smt8_o1_formatting: RwLock::new(false),
             smt8_keep_sub_flow_instance_case: RwLock::new(false),
+            ultraflex_basic_flow_tables: RwLock::new(false),
         }
     }
 }
@@ -196,6 +199,19 @@ impl Config {
     /// Returns true if a V93K SMT8 sub-flow instance name keeps the case it is given
     pub fn smt8_keep_sub_flow_instance_case(&self) -> bool {
         *self.smt8_keep_sub_flow_instance_case.read()
+    }
+
+    /// Set whether UltraFLEX flows are rendered as Basic flow tables, which they are not by
+    /// default. A Basic flow table (IG-XL's `DTFlowtableBasicSheet`) holds each test's instance
+    /// on its flow line, in the Test Procedure, spec, sheet parameter and Arg columns after the
+    /// flow columns, so that no separate test instance sheet is written for the flow.
+    pub fn set_ultraflex_basic_flow_tables(&self, basic: bool) {
+        *self.ultraflex_basic_flow_tables.write() = basic;
+    }
+
+    /// Returns true if UltraFLEX flows are rendered as Basic flow tables
+    pub fn ultraflex_basic_flow_tables(&self) -> bool {
+        *self.ultraflex_basic_flow_tables.read()
     }
 }
 

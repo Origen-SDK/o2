@@ -21,6 +21,109 @@ const FLOW_HEADER: [&str; 4] = [
     "\tLabel\tEnable\tJob\tPart\tEnv\tOpcode\tParameter\tTName\tTNum\tLoLim\tHiLim\tScale\tUnits\tFormat\tPass\tFail\tPass\tFail\tResult\tPass\tFail\tState\tSpecifier\tSense\tCondition\tName\tSense\tCondition\tName\tAssume\tSites\tComment",
 ];
 
+/// The fields of each line of a Basic flow table: an empty first column, the flow columns
+/// (Label to Sites), the CT Profile Data columns, the test instance columns (Type to
+/// Arg129), the comment and an empty last column
+const BASIC_FLOW_FIELDS: usize = 181;
+
+/// The header of a Basic flow table, each line's titles by their field
+fn basic_flow_header() -> Vec<String> {
+    let mut columns: Vec<String> = [
+        "",
+        "Label",
+        "Enable",
+        "Job",
+        "Part",
+        "Env",
+        "Opcode",
+        "Parameter",
+        "TName",
+        "TNum",
+        "LoLim",
+        "HiLim",
+        "Datalog Display Scale",
+        "Units",
+        "Format",
+        "Pass",
+        "Fail",
+        "Pass",
+        "Fail",
+        "Result",
+        "Pass",
+        "Fail",
+        "State",
+        "Specifier",
+        "Sense",
+        "Condition",
+        "Name",
+        "Sense",
+        "Condition",
+        "Name",
+        "Assume",
+        "Sites",
+        "Elapsed Time (s)",
+        "Background Type",
+        "Serialize",
+        "Resource Lock",
+        "Flow Step Locked",
+        "Type",
+        "Name",
+        "Called As",
+        "Category",
+        "Selector",
+        "Category",
+        "Selector",
+        "Time Sets",
+        "Edge Sets",
+        "Pin Levels",
+        "Mixed Signal Timing",
+        "Overlay",
+    ]
+    .iter()
+    .map(|title| title.to_string())
+    .collect();
+    columns.extend((0..=129).map(|i| format!("Arg{}", i)));
+    columns.push("Comment".to_string());
+    columns.push(String::new());
+
+    let line = |titles: &[(usize, &str)]| -> String {
+        let mut fields = vec![String::new(); BASIC_FLOW_FIELDS];
+        for (field, title) in titles {
+            fields[*field] = title.to_string();
+        }
+        fields.join("\t")
+    };
+    vec![
+        line(&[
+            (
+                0,
+                "DTFlowtableBasicSheet,version=2.0:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1",
+            ),
+            (1, "Flow Table (Basic)"),
+        ]),
+        line(&[(6, "Flow Domain:")]),
+        line(&[
+            (3, "Gate"),
+            (6, "Command"),
+            (10, "Limits"),
+            (12, "Datalog Display Results"),
+            (15, "Bin Number"),
+            (17, "Sort Number"),
+            (20, "Action"),
+            (23, "Group"),
+            (27, "Device"),
+            (30, "Debug"),
+            (32, "CT Profile Data"),
+            (37, "Test Procedure"),
+            (40, "DC Specs"),
+            (42, "AC Specs"),
+            (44, "Sheet Parameters"),
+            (49, "Other Parameters"),
+        ]),
+        columns.join("\t"),
+    ]
+}
+
 /// Render the current program as UltraFLEX IG-XL text worksheets.
 ///
 /// Flow, Test Instances and Pattern Sets are emitted as independent importable
@@ -66,19 +169,45 @@ fn render_flow(
     model: Model,
     flow_name: &str,
 ) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
+    render_flow_as(
+        ast,
+        output_dir,
+        model,
+        flow_name,
+        PROG_GEN_CONFIG.ultraflex_basic_flow_tables(),
+    )
+}
+
+/// As render_flow, as a Basic flow table when `basic`, else as a flow table and its test
+/// instance sheet
+fn render_flow_as(
+    ast: &Node<PGM>,
+    output_dir: &Path,
+    model: Model,
+    flow_name: &str,
+    basic: bool,
+) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
     let mut generator = FlowGenerator::new(model);
     ast.process(&mut generator)?;
 
     let flow_path = output_dir.join(format!("{}_flow.txt", flow_name));
-    write_sheet(&flow_path, &FLOW_HEADER, &generator.rows)?;
-
-    let instance_path = output_dir.join(format!("{}_instances.txt", flow_name));
-    generator.write_instances(&instance_path, flow_name)?;
+    let mut files = vec![flow_path.clone()];
+    if basic {
+        // Its test instances are on its flow lines
+        let header = basic_flow_header();
+        let header: Vec<&str> = header.iter().map(String::as_str).collect();
+        write_sheet(&flow_path, &header, &generator.basic_rows()?)?;
+    } else {
+        write_sheet(&flow_path, &FLOW_HEADER, &generator.classic_rows())?;
+        let instance_path = output_dir.join(format!("{}_instances.txt", flow_name));
+        generator.write_instances(&instance_path, flow_name)?;
+        files.push(instance_path);
+    }
 
     let patset_path = output_dir.join(format!("{}_patsets.txt", flow_name));
     generator.write_patsets(&patset_path)?;
 
-    let mut files = vec![flow_path, instance_path, patset_path];
+    files.push(patset_path);
     let patgroups_path = output_dir.join(format!("{}_patgroups.txt", flow_name));
     if generator.write_patgroups(&patgroups_path)? {
         files.push(patgroups_path);

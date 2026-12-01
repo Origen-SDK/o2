@@ -4,6 +4,7 @@ use crate::prog_gen::{
     LimitType, Model, ParamValue, PatternGroupType, ResourcesType, SupportedTester, PGM,
 };
 use indexmap::IndexMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tempfile::tempdir;
 
@@ -348,26 +349,18 @@ fn renders_supported_control_opcodes_and_rejects_unsupported_ones() -> Result<()
         )
     );
     supported.process(&mut generator)?;
-    assert!(generator
-        .rows
+    let rows = generator.classic_rows();
+    assert!(rows
         .iter()
         .any(|row| row.starts_with("\tRETRY\t") && row.contains("\tnop\t")));
-    assert!(generator
-        .rows
-        .iter()
-        .any(|row| row.contains("\tgoto\tRETRY\t")));
-    assert!(generator.rows.iter().any(|row| row.ends_with("retry loop")));
-    let multi = generator
-        .rows
-        .iter()
-        .find(|row| row.contains("multi flag"))
-        .unwrap();
+    assert!(rows.iter().any(|row| row.contains("\tgoto\tRETRY\t")));
+    assert!(rows.iter().any(|row| row.ends_with("retry loop")));
+    let multi = rows.iter().find(|row| row.contains("multi flag")).unwrap();
     let columns = multi.split('\t').skip(1).collect::<Vec<_>>();
     assert_eq!(columns[22], "any-active");
     assert_eq!(columns[24], "flag-true");
     assert_eq!(columns[25], "FLAG1,FLAG2");
-    let unless_multi = generator
-        .rows
+    let unless_multi = rows
         .iter()
         .find(|row| row.contains("unless multi flag"))
         .unwrap();
@@ -411,13 +404,14 @@ fn the_else_branch_of_combined_conditions_is_rendered_as_the_opposite_condition(
     assert_eq!(ast.to_string().matches("Else").count(), 2, "{}", ast);
     let mut combined = FlowGenerator::new(model);
     ast.process(&mut combined)?;
+    let combined_rows = combined.classic_rows();
 
     for text in ["if F", "unless F", "unless E", "if E"] {
         assert!(
-            combined.rows.iter().any(|row| row.contains(text)),
+            combined_rows.iter().any(|row| row.contains(text)),
             "{}: {:?}",
             text,
-            combined.rows
+            combined_rows
         );
     }
     // The labels of unless_enable skips may be numbered differently
@@ -433,8 +427,8 @@ fn the_else_branch_of_combined_conditions_is_rendered_as_the_opposite_condition(
         rows
     };
     assert_eq!(
-        rows_without_labels(&combined.rows),
-        rows_without_labels(&uncombined.rows)
+        rows_without_labels(&combined_rows),
+        rows_without_labels(&uncombined.classic_rows())
     );
     Ok(())
 }
@@ -543,5 +537,136 @@ fn rejects_ambiguous_specs_and_limit_units() -> Result<()> {
         })
         .collect::<Vec<_>>();
     assert!(leftover_parts.is_empty());
+    Ok(())
+}
+
+#[test]
+fn renders_a_basic_flow_table_with_its_test_instances_inline() -> Result<()> {
+    let volts = |value: f64, kind: LimitType| Limit {
+        kind,
+        value: ParamValue::Float(value),
+        unit: Some("V".to_string()),
+    };
+    let any = |value: &str| Some(ParamValue::Any(value.to_string()));
+    let flow = node!(PGM::Flow, "basic".to_string() =>
+        node!(PGM::DefTest, 1, "func_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "functional".to_string()),
+        node!(PGM::SetAttr, 1, "pattern".to_string(), any("func_pset"), false),
+        node!(PGM::DefTestInv, 2, "func".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 2, 1),
+        node!(PGM::DefSubTest, 1, "lim1".to_string(), Some(1001), Some(volts(-1.0, LimitType::GTE)), Some(volts(1.0, LimitType::LTE))),
+        node!(PGM::DefTest, 3, "dotnet_ins".to_string(), SupportedTester::ULTRAFLEX, "std".to_string(), "custom".to_string()),
+        node!(PGM::SetAttr, 3, "proc_type".to_string(), any(".NET"), false),
+        node!(PGM::SetAttr, 3, "proc_name".to_string(), any("ufp_tml.General.Shell.FlowWait"), false),
+        node!(PGM::SetAttr, 3, "pin_levels".to_string(), any("LEV_shell"), false),
+        node!(PGM::SetAttr, 3, "arg0".to_string(), any("paramRefName,waitTimeSec"), false),
+        node!(PGM::SetAttr, 3, "arg1".to_string(), any("dotnet_ins"), false),
+        node!(PGM::SetAttr, 3, "arg2".to_string(), any("0.1"), false),
+        node!(PGM::DefTestInv, 4, "dotnet".to_string(), SupportedTester::ULTRAFLEX),
+        node!(PGM::AssignTestToInv, 4, 3),
+        node!(PGM::SetAttr, 4, "comment".to_string(), any("waits"), false),
+        node!(PGM::Log, "start".to_string()),
+        node!(PGM::Test, 2, FlowID::from_str("func")),
+        node!(PGM::Test, 4, FlowID::from_str("dotnet") =>
+            node!(PGM::OnFailed, FlowID::from_str("dotnet") =>
+                node!(PGM::Bin, 5, Some(50), BinType::Bad)
+            )
+        ),
+        node!(PGM::TestStr, "by_name".to_string(), FlowID::from_str("by_name"), None, None, Some(10))
+    );
+    let mut source = crate::ast::AST::new();
+    source.start(flow);
+    let render = |basic: bool| -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
+        let (ast, model) = process_flow(
+            &source,
+            Model::new(SupportedTester::ULTRAFLEX),
+            SupportedTester::ULTRAFLEX,
+            true,
+        )?;
+        let dir = tempdir()?;
+        let (_, files, _, _) = render_flow_as(&ast, dir.path(), model, "basic", basic)?;
+        Ok((dir, files))
+    };
+    let (classic_dir, _) = render(false)?;
+    let (basic_dir, basic_files) = render(true)?;
+
+    // No test instance sheet
+    assert!(!basic_dir.path().join("basic_instances.txt").exists());
+    assert!(!basic_files
+        .iter()
+        .any(|file| file.ends_with("basic_instances.txt")));
+    assert!(basic_files
+        .iter()
+        .any(|file| file.ends_with("basic_flow.txt")));
+
+    let basic = std::fs::read_to_string(basic_dir.path().join("basic_flow.txt"))?;
+    let lines: Vec<Vec<&str>> = basic
+        .lines()
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert!(lines.iter().all(|fields| fields.len() == 181), "{}", basic);
+    assert!(lines[0][0].starts_with("DTFlowtableBasicSheet,version=2.0:platform=Jaguar"));
+    assert_eq!(lines[0][1], "Flow Table (Basic)");
+    assert_eq!(lines[1][6], "Flow Domain:");
+    assert_eq!(lines[2][32], "CT Profile Data");
+    assert_eq!(lines[2][37], "Test Procedure");
+    assert_eq!(lines[2][49], "Other Parameters");
+    assert_eq!(lines[3][1], "Label");
+    assert_eq!(lines[3][31], "Sites");
+    assert_eq!(lines[3][32], "Elapsed Time (s)");
+    assert_eq!(lines[3][37], "Type");
+    assert_eq!(lines[3][48], "Overlay");
+    assert_eq!(lines[3][49], "Arg0");
+    assert_eq!(lines[3][178], "Arg129");
+    assert_eq!(lines[3][179], "Comment");
+
+    // Each row is the flow table's, with the instance of the test it runs
+    let classic = std::fs::read_to_string(classic_dir.path().join("basic_flow.txt"))?;
+    let classic_rows: Vec<Vec<&str>> = classic
+        .lines()
+        .skip(4)
+        .map(|line| line.split('\t').skip(1).collect())
+        .collect();
+    let instance_sheet = std::fs::read_to_string(classic_dir.path().join("basic_instances.txt"))?;
+    let instances: HashMap<&str, Vec<&str>> = instance_sheet
+        .lines()
+        .skip(4)
+        .map(|line| line.split('\t').skip(1).collect::<Vec<_>>())
+        .map(|fields| (fields[0], fields))
+        .collect();
+    let basic_rows = &lines[4..];
+    assert_eq!(basic_rows.len(), classic_rows.len());
+    let mut inline = 0;
+    for (basic_row, classic_row) in basic_rows.iter().zip(&classic_rows) {
+        assert_eq!(&basic_row[1..32], &classic_row[..31]);
+        assert!(basic_row[32..37].iter().all(|field| field.is_empty()));
+        assert_eq!(basic_row[179], classic_row[31]);
+        match instances.get(classic_row[6]) {
+            Some(instance) if classic_row[5].starts_with("Test") => {
+                assert_eq!(&basic_row[37..179], &instance[1..143]);
+                inline += 1;
+            }
+            _ => assert!(basic_row[37..179].iter().all(|field| field.is_empty())),
+        }
+    }
+    assert_eq!(inline, 2);
+
+    let dotnet = basic_rows
+        .iter()
+        .find(|row| row[6] == "Test" && row[7] == "dotnet_ins")
+        .expect("the .NET test's row");
+    assert_eq!(dotnet[37], ".NET");
+    assert_eq!(dotnet[38], "ufp_tml.General.Shell.FlowWait");
+    assert_eq!(dotnet[46], "LEV_shell");
+    assert_eq!(
+        &dotnet[49..52],
+        &["paramRefName,waitTimeSec", "dotnet_ins", "0.1"]
+    );
+    assert_eq!(dotnet[179], "waits");
+    // A limit of a test is not a test instance
+    let limit = basic_rows
+        .iter()
+        .find(|row| row[6] == "Use-Limit")
+        .expect("the Use-Limit row");
+    assert!(limit[37..179].iter().all(|field| field.is_empty()));
     Ok(())
 }

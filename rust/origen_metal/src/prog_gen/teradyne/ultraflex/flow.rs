@@ -1,4 +1,4 @@
-use super::instances::build_instance_names;
+use super::instances::{build_instance_names, INSTANCE_FIELDS};
 use super::patterns::{Patset, PatsetPattern};
 use super::resources::ResourceRow;
 use crate::ast::{Node, Processor, Return};
@@ -23,9 +23,26 @@ struct Gate {
     group_name: Option<String>,
 }
 
+/// The flow columns of a row, Label to Comment, of which the last is the comment
+pub(super) const FLOW_COLUMNS: usize = 32;
+/// The CT Profile Data columns of a Basic flow table, after the Sites column
+const CT_PROFILE_COLUMNS: usize = 5;
+
+/// A row of a flow sheet
+pub(super) enum FlowRow {
+    /// Its flow columns, Label to Comment, and the test that it runs, whose instance a Basic
+    /// flow table holds on the row
+    Fields {
+        fields: Vec<String>,
+        test_id: Option<usize>,
+    },
+    /// A line given to render as it is
+    Raw(String),
+}
+
 pub(super) struct FlowGenerator {
     pub(super) model: Model,
-    pub(super) rows: Vec<String>,
+    pub(super) rows: Vec<FlowRow>,
     gates: Vec<Gate>,
     resources: bool,
     pub(super) patsets: IndexMap<usize, Patset>,
@@ -57,11 +74,16 @@ impl FlowGenerator {
         }
     }
 
-    fn emit(&mut self, mut fields: Vec<String>) {
+    fn emit(&mut self, fields: Vec<String>) {
+        self.emit_row(fields, None);
+    }
+
+    /// Emit a row which runs the given test, see `FlowRow::Fields`
+    fn emit_row(&mut self, mut fields: Vec<String>, test_id: Option<usize>) {
         if self.resources {
             return;
         }
-        fields.resize(32, String::new());
+        fields.resize(FLOW_COLUMNS, String::new());
         for gate in &self.gates {
             merge_field(&mut fields[1], gate.enable.as_deref());
             merge_field(&mut fields[2], gate.job.as_deref());
@@ -87,7 +109,50 @@ impl FlowGenerator {
                 merge_field(&mut fields[25], Some(value));
             }
         }
-        self.rows.push(format!("\t{}", fields.join("\t")));
+        self.rows.push(FlowRow::Fields { fields, test_id });
+    }
+
+    /// The flow sheet's rows, as a (classic) flow table writes them
+    pub(super) fn classic_rows(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .map(|row| match row {
+                FlowRow::Fields { fields, .. } => format!("\t{}", fields.join("\t")),
+                FlowRow::Raw(line) => line.clone(),
+            })
+            .collect()
+    }
+
+    /// The flow sheet's rows, as a Basic flow table writes them: the flow columns, the CT
+    /// Profile Data columns, the instance of the test that a row runs (Type to Arg129) and
+    /// the comment
+    pub(super) fn basic_rows(&self) -> Result<Vec<String>> {
+        let mut rows = vec![];
+        for row in &self.rows {
+            match row {
+                FlowRow::Fields { fields, test_id } => {
+                    let mut columns: Vec<String> = vec![String::new()];
+                    columns.extend(fields[..FLOW_COLUMNS - 1].iter().cloned());
+                    columns.extend(vec![String::new(); CT_PROFILE_COLUMNS]);
+                    let instance = match test_id {
+                        Some(id) => self.instance_fields(*id)?,
+                        None => None,
+                    };
+                    match instance {
+                        // Without its name, which is the row's Parameter, and its comment
+                        Some(instance) => {
+                            columns.extend(instance[1..INSTANCE_FIELDS - 1].iter().cloned())
+                        }
+                        None => columns.extend(vec![String::new(); INSTANCE_FIELDS - 2]),
+                    }
+                    columns.push(fields[FLOW_COLUMNS - 1].clone());
+                    columns.push(String::new());
+                    rows.push(columns.join("\t"));
+                }
+                FlowRow::Raw(line) => rows.push(line.clone()),
+            }
+        }
+        Ok(rows)
     }
 
     fn simple_row(&mut self, opcode: &str, parameter: &str) {
@@ -210,6 +275,7 @@ impl FlowGenerator {
             row[20] = format!("{}_FAILED", flow_id.to_str());
         }
         let base_row = row.clone();
+        let test_id: Option<usize> = test.map(|test| test.id);
         let test_name = test
             .map(|test| {
                 self.instance_names
@@ -219,7 +285,7 @@ impl FlowGenerator {
             })
             .unwrap_or_default();
         let invocation_name = invocation.name.clone();
-        self.emit(row);
+        self.emit_row(row, test_id);
         for subtest_id in subtest_ids {
             let subtest = self.model.sub_tests[subtest_id].clone();
             let mut limit_row = vec![String::new(); 32];
@@ -522,7 +588,8 @@ impl Processor<PGM> for FlowGenerator {
             }
             PGM::Render(text) => {
                 if !self.resources {
-                    self.rows.extend(text.lines().map(str::to_string));
+                    self.rows
+                        .extend(text.lines().map(|line| FlowRow::Raw(line.to_string())));
                 }
                 Return::None
             }

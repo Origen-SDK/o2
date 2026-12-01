@@ -83,6 +83,7 @@ pub fn define(py: Python, m: &PyModule) -> PyResult<()> {
     subm.add_wrapped(wrap_pyfunction!(set_namespace))?;
     subm.add_wrapped(wrap_pyfunction!(set_smt7_options))?;
     subm.add_wrapped(wrap_pyfunction!(set_smt8_options))?;
+    subm.add_wrapped(wrap_pyfunction!(set_ultraflex_options))?;
     subm.add_wrapped(wrap_pyfunction!(set_flow_visualization))?;
     m.add_submodule(subm)?;
     Ok(())
@@ -147,6 +148,17 @@ fn set_smt8_options(
 #[pyfunction]
 fn set_flow_visualization(enabled: bool) -> PyResult<()> {
     origen_metal::PROG_GEN_CONFIG.set_flow_visualization_enabled(enabled);
+    Ok(())
+}
+
+/// Sets the UltraFLEX options. With basic_flow_tables=True, each flow is rendered as a Basic
+/// flow table, with its test instances on its flow lines and no separate test instance sheet,
+/// see Config::set_ultraflex_basic_flow_tables. Like the other options, it takes its default,
+/// False, when it is not given.
+#[pyfunction]
+#[pyo3(signature=(basic_flow_tables=false))]
+fn set_ultraflex_options(basic_flow_tables: bool) -> PyResult<()> {
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_basic_flow_tables(basic_flow_tables);
     Ok(())
 }
 
