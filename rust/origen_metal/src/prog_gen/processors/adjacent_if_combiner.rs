@@ -1,8 +1,9 @@
+use super::{allocate_sub_flow_names, normalize_flow_name};
 use crate::ast::{Node, Processor, Return};
 use crate::prog_gen::expressions::expression_variables;
 use crate::prog_gen::{FlowCondition, GroupType, PGM};
 use crate::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// This combines adjacent if flag nodes where the flag is in the opposite state, and likewise
 /// adjacent enable and expression conditions
@@ -245,19 +246,24 @@ impl AdjacentIfCombiner {
     }
 }
 
-fn normalize_flow_name(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join("_")
-        .to_uppercase()
-}
-
 fn contains_repeated_flow_in_scope(node: &Node<PGM>) -> bool {
     for child in &node.children {
         match &child.attrs {
             PGM::SubFlow(_, _) if child.is_repeated_flow() => return true,
-            PGM::SubFlow(_, _) if child.is_external_flow() => {}
-            PGM::SubFlow(_, _) | PGM::Group(_, _, GroupType::Flow, _) => {}
+            PGM::SubFlow(_, _) if child.is_external_flow() => {
+                if contains_repeated_flow_in_scope(child) {
+                    return true;
+                }
+            }
+            PGM::SubFlow(_, _) | PGM::Group(_, _, GroupType::Flow, _) => {
+                for sub_child in &child.children {
+                    if matches!(sub_child.attrs, PGM::OnPassed(_) | PGM::OnFailed(_))
+                        && contains_repeated_flow_in_scope(sub_child)
+                    {
+                        return true;
+                    }
+                }
+            }
             _ => {
                 if contains_repeated_flow_in_scope(child) {
                     return true;
@@ -268,16 +274,32 @@ fn contains_repeated_flow_in_scope(node: &Node<PGM>) -> bool {
     false
 }
 
-fn collect_declared_subflows_in_scope(node: &Node<PGM>, out: &mut HashMap<String, Vec<Node<PGM>>>) {
+fn collect_declared_subflows_in_scope(
+    node: &Node<PGM>,
+    counter: &mut HashMap<String, usize>,
+    out: &mut HashMap<String, Vec<Node<PGM>>>,
+) {
     for child in &node.children {
         match &child.attrs {
-            PGM::SubFlow(_, _) if child.is_repeated_flow() || child.is_external_flow() => {}
-            PGM::SubFlow(name, _) | PGM::Group(name, _, GroupType::Flow, _) => {
+            PGM::SubFlow(_, _) if child.is_repeated_flow() => {
+                collect_declared_subflows_in_scope(child, counter, out);
+            }
+            PGM::SubFlow(name, _) if child.is_external_flow() => {
                 out.entry(normalize_flow_name(name))
                     .or_default()
                     .push((**child).clone());
+                collect_declared_subflows_in_scope(child, counter, out);
             }
-            _ => collect_declared_subflows_in_scope(child, out),
+            PGM::SubFlow(name, _) | PGM::Group(name, _, GroupType::Flow, _) => {
+                let (logical_name, _) = allocate_sub_flow_names(name, false, counter);
+                out.entry(logical_name).or_default().push((**child).clone());
+                for sub_child in &child.children {
+                    if matches!(sub_child.attrs, PGM::OnPassed(_) | PGM::OnFailed(_)) {
+                        collect_declared_subflows_in_scope(sub_child, counter, out);
+                    }
+                }
+            }
+            _ => collect_declared_subflows_in_scope(child, counter, out),
         }
     }
 }
@@ -285,7 +307,8 @@ fn collect_declared_subflows_in_scope(node: &Node<PGM>, out: &mut HashMap<String
 fn collect_declared_subflows_if_needed(node: &Node<PGM>) -> HashMap<String, Vec<Node<PGM>>> {
     let mut out = HashMap::new();
     if contains_repeated_flow_in_scope(node) {
-        collect_declared_subflows_in_scope(node, &mut out);
+        let mut counter = HashMap::new();
+        collect_declared_subflows_in_scope(node, &mut counter, &mut out);
     }
     out
 }
@@ -500,6 +523,7 @@ struct ChangesFlag<'a> {
     is_flag: bool,
     flag_found: bool,
     declared_subflows: Option<&'a HashMap<String, Vec<Node<PGM>>>>,
+    visiting_repeats: HashSet<String>,
 }
 
 impl<'a> ChangesFlag<'a> {
@@ -509,11 +533,22 @@ impl<'a> ChangesFlag<'a> {
         is_flag: bool,
         declared_subflows: Option<&'a HashMap<String, Vec<Node<PGM>>>>,
     ) -> bool {
+        Self::run_with_visiting(node, flag, is_flag, declared_subflows, HashSet::new())
+    }
+
+    fn run_with_visiting(
+        node: &Node<PGM>,
+        flag: &'a str,
+        is_flag: bool,
+        declared_subflows: Option<&'a HashMap<String, Vec<Node<PGM>>>>,
+        visiting_repeats: HashSet<String>,
+    ) -> bool {
         let mut p = ChangesFlag {
             flag_found: false,
             flag: flag,
             is_flag,
             declared_subflows,
+            visiting_repeats,
         };
         let _ = node.process(&mut p);
         p.flag_found
@@ -557,19 +592,57 @@ impl<'a> Processor<PGM> for ChangesFlag<'a> {
                 }
             }
             PGM::SubFlow(name, _) if node.is_repeated_flow() => {
-                if let Some(subflows) = self.declared_subflows {
-                    let key = normalize_flow_name(name);
-                    if let Some(defs) = subflows.get(&key) {
-                        if defs
-                            .iter()
-                            .any(|def| ChangesFlag::run(def, self.flag, self.is_flag, None))
-                        {
-                            self.flag_found = true;
-                            return Ok(Return::None);
+                let key = normalize_flow_name(name);
+                if !self.visiting_repeats.contains(&key) {
+                    let Some(subflows) = self.declared_subflows else {
+                        self.flag_found = true;
+                        return Ok(Return::None);
+                    };
+                    let Some(defs) = subflows.get(&key) else {
+                        // Preserve independent conditions whenever a repeat target's effects
+                        // cannot be resolved in the current scope.
+                        self.flag_found = true;
+                        return Ok(Return::None);
+                    };
+                    self.visiting_repeats.insert(key.clone());
+                    let mut changed = false;
+                    for def in defs {
+                        if ChangesFlag::run_with_visiting(
+                            def,
+                            self.flag,
+                            self.is_flag,
+                            self.declared_subflows,
+                            self.visiting_repeats.clone(),
+                        ) {
+                            changed = true;
+                            break;
                         }
+                    }
+                    self.visiting_repeats.remove(&key);
+                    if changed {
+                        self.flag_found = true;
+                        return Ok(Return::None);
                     }
                 }
                 Return::ProcessChildren
+            }
+            PGM::SubFlow(_, _) | PGM::Group(_, _, GroupType::Flow, _)
+                if !(node.is_external_flow() || node.is_repeated_flow()) =>
+            {
+                let nested = collect_declared_subflows_if_needed(node);
+                for child in &node.children {
+                    if matches!(child.attrs, PGM::OnPassed(_) | PGM::OnFailed(_)) {
+                        let _ = child.process(self);
+                    } else {
+                        if ChangesFlag::run(child, self.flag, self.is_flag, Some(&nested)) {
+                            self.flag_found = true;
+                        }
+                    }
+                    if self.flag_found {
+                        return Ok(Return::None);
+                    }
+                }
+                Return::None
             }
             PGM::SetFlag(flag, _, _)
             | PGM::Enable(flag)
@@ -1420,6 +1493,58 @@ mod tests {
             ),
         );
         assert!(run(&input)?.to_string().contains("Else"));
+        Ok(())
+    }
+
+    #[test]
+    fn numbered_repeated_sub_flow_guards_adjacent_if_combining() -> Result<()> {
+        use crate::prog_gen::flow_api::repeat_sub_flow_node;
+
+        // Two `check` declarations generate CHECK and CHECK_1; repeating CHECK_1 when CHECK_1
+        // clears READY must keep the following UnlessFlag("READY") independent.
+        let input = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Group, "check".to_string(), None, GroupType::Flow, None =>
+                node!(PGM::Log, "first".to_string()),
+            ),
+            node!(PGM::Group, "check".to_string(), None, GroupType::Flow, None =>
+                node!(PGM::SetFlag, "READY".to_string(), false, false),
+            ),
+            node!(PGM::Condition, FlowCondition::IfFlag(vec!["READY".to_string()]) =>
+                repeat_sub_flow_node("CHECK_1", None, None)?,
+            ),
+            node!(PGM::Condition, FlowCondition::UnlessFlag(vec!["READY".to_string()]) =>
+                node!(PGM::SetFlag, "SECOND".to_string(), true, false),
+            ),
+        );
+        assert_eq!(input, run(&input)?);
+
+        // When CHECK modifies READY but CHECK_1 does not, repeating CHECK_1 can still combine.
+        let combinable = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Group, "check".to_string(), None, GroupType::Flow, None =>
+                node!(PGM::SetFlag, "READY".to_string(), false, false),
+            ),
+            node!(PGM::Group, "check".to_string(), None, GroupType::Flow, None =>
+                node!(PGM::Log, "second".to_string()),
+            ),
+            node!(PGM::Condition, FlowCondition::IfFlag(vec!["READY".to_string()]) =>
+                repeat_sub_flow_node("CHECK_1", None, None)?,
+            ),
+            node!(PGM::Condition, FlowCondition::UnlessFlag(vec!["READY".to_string()]) =>
+                node!(PGM::SetFlag, "SECOND".to_string(), true, false),
+            ),
+        );
+        assert!(run(&combinable)?.to_string().contains("Else"));
+
+        // When a repeated target cannot be resolved in scope, preserve independent conditions.
+        let unresolved = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfFlag(vec!["READY".to_string()]) =>
+                repeat_sub_flow_node("MISSING", None, None)?,
+            ),
+            node!(PGM::Condition, FlowCondition::UnlessFlag(vec!["READY".to_string()]) =>
+                node!(PGM::SetFlag, "SECOND".to_string(), true, false),
+            ),
+        );
+        assert_eq!(unresolved, run(&unresolved)?);
         Ok(())
     }
 }

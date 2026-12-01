@@ -471,6 +471,18 @@ def test_filename_collisions_raise_errors(tmp_path):
     om.prog_gen.render_program_for("V93KSMT8", str(out5))
     assert _rel_flow_files(out5) == ["REUSED.flow"]
 
+    # 6. Populated top-level flow followed by an omitted empty top-level flow does not collide
+    om.prog_gen.reset()
+    r1 = om.prog_gen.start_new_flow("f1", file_name="REUSED", omit_if_empty=True)
+    interface.log("one")
+    om.prog_gen.end_flow(r1)
+    r2 = om.prog_gen.start_new_flow("f2", file_name="REUSED", omit_if_empty=True)
+    om.prog_gen.end_flow(r2)
+    out6 = tmp_path / "c6"
+    om.prog_gen.render_program_for("V93KSMT8", str(out6))
+    assert _rel_flow_files(out6) == ["REUSED.flow"]
+    assert 'println("one");' in (out6 / "flows" / "REUSED.flow").read_text()
+
 
 @pytest.mark.parametrize(
     "bad_name",

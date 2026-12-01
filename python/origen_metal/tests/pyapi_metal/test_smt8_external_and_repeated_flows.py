@@ -397,3 +397,53 @@ def test_ast_pickle_remains_backwards_compatible():
     children_attrs = [child["attrs"] for child in unpickled["children"]]
     assert ("SubFlow", ["POWERDOWN", None]) in children_attrs
     assert ("SubFlow", ["sub", None]) in children_attrs
+
+
+def test_external_flow_param_variables_route_from_parent_to_nested_sub_flow(tmp_path):
+    interface = om.interface.PyInterface()
+    refs = om.prog_gen.start_new_flow("param_routing")
+    interface.set_variable("vdd", "1.0")
+    with interface.group("caller"):
+        interface.call_external_flow(
+            "pkg.flows.Configure",
+            params={"voltage": "vdd"},
+        )
+    om.prog_gen.end_flow(refs)
+    om.prog_gen.render_program_for("V93KSMT8", str(tmp_path))
+
+    parent_flow = (tmp_path / "flows" / "PARAM_ROUTING.flow").read_text()
+    caller_flow = (tmp_path / "flows" / "param_routing" / "CALLER.flow").read_text()
+    assert "    in vdd = -1;\n" in parent_flow
+    assert "        CALLER.vdd = vdd;\n" in parent_flow
+    assert "    in vdd = -1;\n" in caller_flow
+    assert "        Configure.voltage = vdd;\n" in caller_flow
+
+
+def test_numbered_repeat_sub_flow_modifying_guard_reevaluates_condition(tmp_path):
+    interface = om.interface.PyInterface()
+    refs = om.prog_gen.start_new_flow("numbered_repeat")
+    interface.set_flag("READY", True)
+    with interface.group("check"):
+        interface.log("first")
+    with interface.group("check"):
+        interface.set_flag("READY", False)
+    with interface.if_flag("READY"):
+        interface.repeat_sub_flow("CHECK_1")
+    with interface.unless_flag("READY"):
+        interface.set_flag("FALLBACK", True)
+    om.prog_gen.end_flow(refs)
+    om.prog_gen.render_program_for("V93KSMT8", str(tmp_path))
+
+    flow = (tmp_path / "flows" / "NUMBERED_REPEAT.flow").read_text()
+    assert (
+        "        if (READY == 1) {\n"
+        "            CHECK_1.execute();\n"
+        "            READY = CHECK_1.READY;\n"
+        "        } else {\n"
+        "        }\n"
+        "        if (READY == 1) {\n"
+        "        } else {\n"
+        "            FALLBACK = 1;\n"
+        "        }\n"
+    ) in flow
+    assert flow.count("if (READY == 1)") == 2

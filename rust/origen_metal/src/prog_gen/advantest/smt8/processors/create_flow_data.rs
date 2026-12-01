@@ -212,6 +212,13 @@ impl Processor<PGM> for Collector {
                 // External flow calls and repeated sub-flows execute in the current flow
                 // without creating a child flow file, so any OnPassed/OnFailed children
                 // apply to the current flow (just like PGM::Test).
+                if let Some(params) = node.external_flow_params() {
+                    for (_, value) in params {
+                        for v in expression_variables(value) {
+                            self.reference_variable(&v);
+                        }
+                    }
+                }
                 let orig = self.processing_subflow;
                 self.processing_subflow = false;
                 let n = node.process_and_update_children(self)?;
