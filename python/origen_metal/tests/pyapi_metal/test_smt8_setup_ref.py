@@ -595,3 +595,108 @@ def test_replacing_aliased_setup_ref_with_legacy_string_and_tname_rejection(tmp_
     om.prog_gen.end_flow(refs)
     with pytest.raises(RuntimeError, match="Cannot assign a setupRef value"):
         om.prog_gen.render_program_for("v93ksmt8", str(tmp_path / "out_tname"))
+
+
+def test_plain_method_measurement_strings_preserve_legacy_assignments(tmp_path):
+    tpl_dir = tmp_path / "templates"
+    _write_template(
+        tpl_dir,
+        "custom_lib",
+        "plain_meas",
+        {
+            "class_name": "example.tm.PlainMeas",
+            "parameters": {
+                "measurement.pattern": {"type": "String"},
+                "measurement.specification": {"type": "String"},
+            },
+        },
+    )
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    om.prog_gen.set_smt8_options(False, False)
+
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(8)
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+
+    tm = v93k.new_test_method("plain_meas", "custom_lib")
+    tm.set_attr("measurement.pattern", "plain_pat")
+    tm.set_attr("measurement.specification", "plain_spec")
+    ts = v93k.new_test_suite("plain_meas_suite")
+    ts.pattern = "LegacyPat"
+    ts.spec = "LegacySpec"
+    ts.test_method = tm
+    interface.add_test(ts, False)
+    om.prog_gen.end_flow(refs)
+
+    rendered = _render_flow(tmp_path)
+    assert (
+        "        suite plain_meas_suite calls example.tm.PlainMeas {\n"
+        "            measurement.pattern = setupRef(patterns.LegacyPat);\n"
+        "            measurement.specification = setupRef(specs.LegacySpec);\n"
+        "            measurement.pattern = \"plain_pat\";\n"
+        "            measurement.specification = \"plain_spec\";\n"
+        "        }\n"
+    ) in rendered, rendered
+
+
+def test_suite_setup_ref_alias_resolves_to_canonical_method_field(tmp_path):
+    tpl_dir = tmp_path / "templates"
+    _write_template(
+        tpl_dir,
+        "custom_lib",
+        "aliased",
+        {
+            "class_name": "example.tm.Aliased",
+            "parameters": {
+                "canonical": {"type": "String"},
+                "measurement.pattern": {"type": "String"},
+            },
+            "aliases": {
+                "alias": "canonical",
+                "pat_alias": "measurement.pattern",
+            },
+        },
+    )
+    om.prog_gen.set_test_template_load_path([str(tpl_dir)])
+    om.prog_gen.set_smt8_options(False, False)
+
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(8)
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+
+    tm = v93k.new_test_method("aliased", "custom_lib")
+    tm.set_attr("canonical", "Plain")
+    ts = v93k.new_test_suite("alias_suite")
+    ts.pattern = "LegacyPat"
+    ts.set_attr("alias", SetupRef("pkg.Special"))
+    ts.set_attr("pat_alias", SetupRef("pkg.patterns.AliasedPat"))
+    ts.test_method = tm
+    interface.add_test(ts, False)
+
+    # Replacing an aliased SetupRef via the canonical name clears the stale alias override
+    tm2 = v93k.new_test_method("aliased", "custom_lib")
+    ts2 = v93k.new_test_suite("replaced_alias_suite")
+    ts2.test_method = tm2
+    ts2.set_attr("alias", SetupRef("pkg.Replaced"))
+    ts2.set_attr("canonical", "PlainAgain")
+    interface.add_test(ts2, False)
+
+    om.prog_gen.end_flow(refs)
+
+    rendered = _render_flow(tmp_path)
+    assert (
+        "        suite alias_suite calls example.tm.Aliased {\n"
+        "            canonical = setupRef(pkg.Special);\n"
+        "            measurement.pattern = setupRef(pkg.patterns.AliasedPat);\n"
+        "        }\n"
+    ) in rendered, rendered
+    assert (
+        "        suite replaced_alias_suite calls example.tm.Aliased {\n"
+        "            canonical = \"PlainAgain\";\n"
+        "        }\n"
+    ) in rendered, rendered
+    assert "alias =" not in rendered
+    assert "pat_alias =" not in rendered
+    assert '"Plain"' not in rendered
+    assert "LegacyPat" not in rendered
+    assert "pkg.Replaced" not in rendered

@@ -337,6 +337,9 @@ fn parameter_details(scope: &str, prefix: &str, test: &Test) -> Vec<ParameterDet
             scope,
             &join_path(prefix, collection_name),
             collection,
+            test.definition
+                .collection_setup_ref_meta
+                .get(collection_name),
             &mut parameters,
         );
     }
@@ -376,13 +379,14 @@ fn collect_collection_parameters(
     scope: &str,
     prefix: &str,
     collection: &super::TestCollection,
+    meta: Option<&super::model::CollectionSetupRefMeta>,
     parameters: &mut Vec<ParameterDetails>,
 ) {
     for (name, kind) in &collection.params {
         parameters.push(ParameterDetails {
             scope: scope.to_string(),
             path: join_path(prefix, name),
-            kind: if collection.setup_ref_params.contains(name) {
+            kind: if meta.is_some_and(|m| m.setup_ref_params.contains(name)) {
                 "SetupRef".to_string()
             } else {
                 parameter_kind(kind)
@@ -393,9 +397,7 @@ fn collect_collection_parameters(
                 .get(name)
                 .map(parameter_value)
                 .or_else(|| {
-                    collection
-                        .default_setup_refs
-                        .get(name)
+                    meta.and_then(|m| m.default_setup_refs.get(name))
                         .map(|d| d.to_string())
                 }),
             configured: false,
@@ -413,7 +415,13 @@ fn collect_collection_parameters(
         });
     }
     for (name, nested) in &collection.collections {
-        collect_collection_parameters(scope, &join_path(prefix, name), nested, parameters);
+        collect_collection_parameters(
+            scope,
+            &join_path(prefix, name),
+            nested,
+            meta.and_then(|m| m.collections.get(name)),
+            parameters,
+        );
     }
 }
 
@@ -473,7 +481,6 @@ fn describe_node(attrs: &PGM, model: &Model) -> Option<(&'static str, String, Op
         | PGM::AssignTestToInv(_, _)
         | PGM::DefTestCollectionItem(_, _, _, _, _)
         | PGM::SetAttr(_, _, _, _)
-        | PGM::SetSetupRefAttr(_, _, _, _)
         | PGM::SetLimit(_, _, _, _)
         | PGM::DefSubTest(_, _, _, _, _)
         | PGM::PatternGroup(_, _, _, _)

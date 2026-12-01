@@ -413,11 +413,18 @@ impl Model {
                 test_id
             );
         }
+        let coerced = {
+            let inv = &self.test_invocations[&inv_id];
+            let test = &self.tests[&test_id];
+            inv.prepare_invocation_setup_refs_for_test(test)?
+        };
         let inv = self.test_invocations.get_mut(&inv_id).unwrap();
+        for (name, value) in coerced {
+            inv.setup_refs.insert(name, value);
+        }
         inv.test_id = Some(test_id);
         let test = self.tests.get_mut(&test_id).unwrap();
         test.test_id = Some(inv_id);
-        inv.validate_invocation_setup_refs_against_test(test)?;
         Ok(())
     }
 
@@ -499,8 +506,13 @@ impl Model {
                 }
             } else {
                 let tid = inv.test_id;
+                let mut canonical_method_param = None;
                 if let Some(tid) = tid {
                     if let Some(test) = self.tests.get_mut(&tid) {
+                        if test.has_param(name) {
+                            canonical_method_param =
+                                test.to_param_name(name).ok().map(|s| s.to_owned());
+                        }
                         test.set(name, value, true)?;
                     } else {
                         bail!("Something has gone wrong, no test exists with ID '{}', it was referened by this test invocation: \n{:?}", id, inv);
@@ -508,6 +520,14 @@ impl Model {
                 }
                 let inv = self.test_invocations.get_mut(&id).unwrap();
                 inv.setup_refs.shift_remove(name);
+                if let (Some(tid), Some(canonical)) = (tid, canonical_method_param) {
+                    let test = &self.tests[&tid];
+                    inv.setup_refs.retain(|k, _| {
+                        inv.definition.params.contains_key(k)
+                            || !test.has_param(k)
+                            || test.to_param_name(k).ok() != Some(canonical.as_str())
+                    });
+                }
             }
             return Ok(());
         }
@@ -635,10 +655,19 @@ impl Model {
                 .collection_defs
                 .get(collection_name)
                 .cloned();
+            let meta = test
+                .definition
+                .collection_setup_ref_meta
+                .get(collection_name)
+                .cloned();
             let item = match schema {
-                Some(schema) => {
-                    TestCollectionItem::from_collection(item_id, parent_id, instance_id, &schema)
-                }
+                Some(schema) => TestCollectionItem::from_collection_with_meta(
+                    item_id,
+                    parent_id,
+                    instance_id,
+                    &schema,
+                    meta.as_ref(),
+                ),
                 None if allow_missing => TestCollectionItem::unavailable(
                     item_id,
                     parent_id,
@@ -665,10 +694,22 @@ impl Model {
             } else {
                 None
             };
+            let meta = if parent.available {
+                parent
+                    .collection_setup_ref_meta
+                    .get(collection_name)
+                    .cloned()
+            } else {
+                None
+            };
             let item = match schema {
-                Some(schema) => {
-                    TestCollectionItem::from_collection(item_id, parent_id, instance_id, &schema)
-                }
+                Some(schema) => TestCollectionItem::from_collection_with_meta(
+                    item_id,
+                    parent_id,
+                    instance_id,
+                    &schema,
+                    meta.as_ref(),
+                ),
                 None if allow_missing || !parent.available => TestCollectionItem::unavailable(
                     item_id,
                     parent_id,

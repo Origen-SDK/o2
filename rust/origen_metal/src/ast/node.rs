@@ -17,6 +17,9 @@ pub struct Node<T> {
     /// a renderer may format differently from a single value, see list_form()
     #[serde(skip)]
     list_form: bool,
+    /// Optional typed setupRef payload attached to a `PGM::SetAttr` node.
+    #[serde(skip)]
+    setup_ref_value: Option<Box<crate::prog_gen::SetupRefValue>>,
     pub meta: Option<Meta>,
     pub children: Vec<Box<Node<T>>>,
 }
@@ -63,6 +66,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            setup_ref_value: None,
             children: Vec::new(),
             meta: None,
         }
@@ -73,6 +77,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            setup_ref_value: None,
             children: Vec::new(),
             meta: meta,
         }
@@ -83,6 +88,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            setup_ref_value: None,
             children: children.into_iter().map(|n| Box::new(n)).collect(),
             meta: None,
         }
@@ -375,6 +381,7 @@ impl<T: Attrs> Node<T> {
             attrs: example_attrs,
             info: info,
             list_form: false,
+            setup_ref_value: None,
             meta: None,
             children: nodes,
         }
@@ -578,6 +585,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            setup_ref_value: self.setup_ref_value.clone(),
             meta: self.meta.clone(),
             children: nodes,
         };
@@ -591,6 +599,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            setup_ref_value: self.setup_ref_value.clone(),
             meta: self.meta.clone(),
             children: nodes.into_iter().map(|n| Box::new(n)).collect(),
         };
@@ -604,6 +613,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: self.info,
             list_form: self.list_form,
+            setup_ref_value: self.setup_ref_value.clone(),
             meta: self.meta.clone(),
             children: self.children.clone(),
         };
@@ -633,6 +643,7 @@ impl<T: Attrs> Node<T> {
             },
             info: self.info,
             list_form: self.list_form,
+            setup_ref_value: self.setup_ref_value.clone(),
             children: match children {
                 Some(x) => x,
                 None => self.children.clone(),
@@ -642,6 +653,19 @@ impl<T: Attrs> Node<T> {
                 None => self.meta.clone(),
             },
         }
+    }
+}
+
+impl Node<crate::prog_gen::PGM> {
+    /// Returns the typed `SetupRefValue` attached to a `PGM::SetAttr` node, if any.
+    pub fn setup_ref_value(&self) -> Option<&crate::prog_gen::SetupRefValue> {
+        self.setup_ref_value.as_deref()
+    }
+
+    /// Returns a copy of this node carrying a typed `SetupRefValue` payload.
+    pub fn with_setup_ref_value(mut self, value: crate::prog_gen::SetupRefValue) -> Self {
+        self.setup_ref_value = Some(Box::new(value));
+        self
     }
 }
 

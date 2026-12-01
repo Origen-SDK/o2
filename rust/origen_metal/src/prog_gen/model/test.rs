@@ -25,10 +25,21 @@ pub struct TestCollection {
     pub aliases: IndexMap<String, String>,
     pub constraints: IndexMap<String, Vec<Constraint>>,
     pub collections: IndexMap<String, TestCollection>,
-    #[serde(skip)]
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CollectionSetupRefMeta {
     pub(crate) setup_ref_params: IndexSet<String>,
-    #[serde(skip)]
     pub(crate) default_setup_refs: IndexMap<String, SetupRefValue>,
+    pub(crate) collections: IndexMap<String, CollectionSetupRefMeta>,
+}
+
+impl CollectionSetupRefMeta {
+    pub(crate) fn has_setup_ref_usage(&self) -> bool {
+        !self.setup_ref_params.is_empty()
+            || !self.default_setup_refs.is_empty()
+            || self.collections.values().any(Self::has_setup_ref_usage)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +62,8 @@ pub struct TestCollectionItem {
     pub(crate) setup_refs: IndexMap<String, SetupRefValue>,
     #[serde(skip)]
     pub(crate) default_setup_refs: IndexMap<String, SetupRefValue>,
+    #[serde(skip)]
+    pub(crate) collection_setup_ref_meta: IndexMap<String, CollectionSetupRefMeta>,
     _private: (),
 }
 
@@ -110,6 +123,8 @@ pub struct TestDefinition {
     pub(crate) setup_ref_params: IndexSet<String>,
     #[serde(skip)]
     pub(crate) default_setup_refs: IndexMap<String, SetupRefValue>,
+    #[serde(skip)]
+    pub(crate) collection_setup_ref_meta: IndexMap<String, CollectionSetupRefMeta>,
 }
 
 impl serde::Serialize for Test {
@@ -190,15 +205,7 @@ impl TestCollection {
             aliases: IndexMap::new(),
             constraints: IndexMap::new(),
             collections: IndexMap::new(),
-            setup_ref_params: IndexSet::new(),
-            default_setup_refs: IndexMap::new(),
         }
-    }
-
-    pub(crate) fn has_setup_ref_usage(&self) -> bool {
-        !self.setup_ref_params.is_empty()
-            || !self.default_setup_refs.is_empty()
-            || self.collections.values().any(Self::has_setup_ref_usage)
     }
 
     pub fn import_test_template(
@@ -206,6 +213,16 @@ impl TestCollection {
         template: &TestTemplateCollection,
         owner_name: &str,
     ) -> Result<()> {
+        let _ = self.import_test_template_with_meta(template, owner_name)?;
+        Ok(())
+    }
+
+    pub(crate) fn import_test_template_with_meta(
+        &mut self,
+        template: &TestTemplateCollection,
+        owner_name: &str,
+    ) -> Result<CollectionSetupRefMeta> {
+        let mut meta = CollectionSetupRefMeta::default();
         if let Some(params) = &template.parameters {
             let mut values = IndexMap::new();
             let mut setup_refs = IndexMap::new();
@@ -217,9 +234,9 @@ impl TestCollection {
                     &mut self.params,
                     &mut values,
                     &mut self.default_values,
-                    &mut self.setup_ref_params,
+                    &mut meta.setup_ref_params,
                     &mut setup_refs,
-                    &mut self.default_setup_refs,
+                    &mut meta.default_setup_refs,
                     &mut self.aliases,
                     &mut self.constraints,
                 )?;
@@ -228,11 +245,14 @@ impl TestCollection {
         if let Some(collections) = &template.collections {
             for (name, collection) in collections {
                 let mut c = TestCollection::new(name);
-                c.import_test_template(collection, owner_name)?;
+                let child_meta = c.import_test_template_with_meta(collection, owner_name)?;
                 self.collections.insert(name.to_owned(), c);
+                if child_meta.has_setup_ref_usage() {
+                    meta.collections.insert(name.to_owned(), child_meta);
+                }
             }
         }
-        Ok(())
+        Ok(meta)
     }
 }
 
@@ -243,6 +263,21 @@ impl TestCollectionItem {
         instance_id: &str,
         collection: &TestCollection,
     ) -> Self {
+        Self::from_collection_with_meta(id, parent_id, instance_id, collection, None)
+    }
+
+    pub(crate) fn from_collection_with_meta(
+        id: usize,
+        parent_id: usize,
+        instance_id: &str,
+        collection: &TestCollection,
+        meta: Option<&CollectionSetupRefMeta>,
+    ) -> Self {
+        let setup_ref_params = meta.map(|m| m.setup_ref_params.clone()).unwrap_or_default();
+        let default_setup_refs = meta
+            .map(|m| m.default_setup_refs.clone())
+            .unwrap_or_default();
+        let collection_setup_ref_meta = meta.map(|m| m.collections.clone()).unwrap_or_default();
         Self {
             id,
             parent_id,
@@ -256,9 +291,10 @@ impl TestCollectionItem {
             constraints: collection.constraints.clone(),
             collection_defs: collection.collections.clone(),
             collections: IndexMap::new(),
-            setup_ref_params: collection.setup_ref_params.clone(),
-            setup_refs: collection.default_setup_refs.clone(),
-            default_setup_refs: collection.default_setup_refs.clone(),
+            setup_ref_params,
+            setup_refs: default_setup_refs.clone(),
+            default_setup_refs,
+            collection_setup_ref_meta,
             _private: (),
         }
     }
@@ -285,6 +321,7 @@ impl TestCollectionItem {
             setup_ref_params: IndexSet::new(),
             setup_refs: IndexMap::new(),
             default_setup_refs: IndexMap::new(),
+            collection_setup_ref_meta: IndexMap::new(),
             _private: (),
         }
     }
@@ -298,9 +335,9 @@ impl TestCollectionItem {
             || !self.setup_ref_params.is_empty()
             || !self.default_setup_refs.is_empty()
             || self
-                .collection_defs
+                .collection_setup_ref_meta
                 .values()
-                .any(TestCollection::has_setup_ref_usage)
+                .any(CollectionSetupRefMeta::has_setup_ref_usage)
     }
 
     pub fn get_setup_ref(&self, param_name_or_alias: &str) -> Result<Option<&SetupRefValue>> {
@@ -465,8 +502,9 @@ impl TestCollectionItem {
         let kind = definition.params[&field].clone();
         let default = definition.default_values.get(&field).cloned();
         let constraints = definition.constraints.get(&field).cloned();
-        let is_setup_ref = definition.setup_ref_params.contains(&field);
-        let default_setup_ref = definition.default_setup_refs.get(&field).cloned();
+        let group_meta = self.collection_setup_ref_meta.get(group);
+        let is_setup_ref = group_meta.is_some_and(|m| m.setup_ref_params.contains(&field));
+        let default_setup_ref = group_meta.and_then(|m| m.default_setup_refs.get(&field).cloned());
         self.params.insert(param_name.clone(), kind);
         // Like other defaults, a value equal to it is not written, but no value is written
         // for a field which is not set
@@ -570,9 +608,9 @@ impl Test {
             || !self.definition.default_setup_refs.is_empty()
             || self
                 .definition
-                .collection_defs
+                .collection_setup_ref_meta
                 .values()
-                .any(TestCollection::has_setup_ref_usage)
+                .any(CollectionSetupRefMeta::has_setup_ref_usage)
     }
 
     /// Applies the values read from a test template file (e.g. JSON) to the current test object
@@ -599,10 +637,14 @@ impl Test {
         if let Some(collections) = &test_template.collections {
             for (name, collection) in collections {
                 let mut c = TestCollection::new(name);
-                c.import_test_template(collection, &self.name)?;
-                self.definition_mut()
-                    .collection_defs
-                    .insert(name.to_owned(), c);
+                let child_meta = c.import_test_template_with_meta(collection, &self.name)?;
+                let definition = self.definition_mut();
+                definition.collection_defs.insert(name.to_owned(), c);
+                if child_meta.has_setup_ref_usage() {
+                    definition
+                        .collection_setup_ref_meta
+                        .insert(name.to_owned(), child_meta);
+                }
             }
         }
         if let Some(params) = &test_template.parameter_list {
@@ -883,11 +925,12 @@ impl Test {
     }
 
     /// Re-validate any non-invocation setupRef overrides already set on this invocation
-    /// against a newly attached test method's parameter schema.
-    pub(crate) fn validate_invocation_setup_refs_against_test(
-        &mut self,
+    /// against a test method's parameter schema, returning the coerced entries without
+    /// mutating either object so callers can fail atomically before linking.
+    pub(crate) fn prepare_invocation_setup_refs_for_test(
+        &self,
         test: &Test,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, SetupRefValue)>> {
         let mut updated: Vec<(String, SetupRefValue)> = Vec::new();
         for (name, value) in &self.setup_refs {
             if !self.definition.params.contains_key(name) {
@@ -895,10 +938,7 @@ impl Test {
                 updated.push((name.clone(), coerced));
             }
         }
-        for (name, coerced) in updated {
-            self.setup_refs.insert(name, coerced);
-        }
-        Ok(())
+        Ok(updated)
     }
 
     /// Returns the type of the given parameter name (or alias), returns an error if the
@@ -2162,11 +2202,12 @@ mod tests {
         assert!(SetupRefValue::setup_ref("bad..ref").is_err());
 
         // Collection items support both declared and arbitrary SetupRef attributes
-        let mut item = TestCollectionItem::from_collection(
+        let mut item = TestCollectionItem::from_collection_with_meta(
             2,
             1,
             "0",
             &test.definition.collection_defs["entries"],
+            test.definition.collection_setup_ref_meta.get("entries"),
         );
         item.set_setup_ref(
             "spec",
@@ -2324,6 +2365,7 @@ mod tests {
         .unwrap();
 
         // Case 1: set suite SetupRef BEFORE attaching method -> assign_test_to_inv rejects it
+        // without mutating either link.
         let mut model = Model::new(SupportedTester::V93KSMT8);
         model.create_flow("main").unwrap();
         let mut tm = Test::new("tm", 10, SupportedTester::V93KSMT8);
@@ -2341,6 +2383,29 @@ mod tests {
             )
             .unwrap();
         assert!(model.assign_test_to_inv(11, 10).is_err());
+        assert_eq!(model.test_invocations[&11].test_id, None);
+        assert_eq!(model.tests[&10].test_id, None);
+
+        // Failed reassignment also preserves any existing valid link on the suite.
+        let compat_template: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.Compat",
+                "parameters": {
+                    "tries": { "type": "String" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut tm_compat = Test::new("tm_compat", 12, SupportedTester::V93KSMT8);
+        tm_compat.import_test_template(&compat_template).unwrap();
+        model.tests.insert(12, tm_compat);
+        model.assign_test_to_inv(11, 12).unwrap();
+        assert_eq!(model.test_invocations[&11].test_id, Some(12));
+        assert_eq!(model.tests[&12].test_id, Some(11));
+        assert!(model.assign_test_to_inv(11, 10).is_err());
+        assert_eq!(model.test_invocations[&11].test_id, Some(12));
+        assert_eq!(model.tests[&12].test_id, Some(11));
+        assert_eq!(model.tests[&10].test_id, None);
 
         // Case 2: attach method BEFORE setting suite SetupRef -> set_test_setup_ref_attr rejects it
         let mut model2 = Model::new(SupportedTester::V93KSMT8);
@@ -2383,5 +2448,18 @@ mod tests {
                 .get("specification"),
             Some(&SetupRefValue::setup_ref("pkg.specs.Ok").unwrap())
         );
+    }
+
+    #[test]
+    fn test_collection_struct_literal_construction_is_preserved() {
+        let collection = TestCollection {
+            name: "entries".to_string(),
+            params: IndexMap::new(),
+            default_values: IndexMap::new(),
+            aliases: IndexMap::new(),
+            constraints: IndexMap::new(),
+            collections: IndexMap::new(),
+        };
+        assert_eq!(collection.name, "entries");
     }
 }

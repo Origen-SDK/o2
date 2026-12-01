@@ -30,6 +30,7 @@ pub use sub_test::SubTest;
 pub use template_loader::{
     load_test_from_lib, TestTemplate, TestTemplateCollection, TestTemplateParameter,
 };
+pub(crate) use test::CollectionSetupRefMeta;
 pub use test::{Test, TestCollection, TestCollectionItem};
 pub use variable::Variable;
 pub use variable::VariableOperation;

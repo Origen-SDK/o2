@@ -119,23 +119,23 @@ impl Processor<PGM> for ExtractToModel {
                     Return::Unmodified
                 }
                 PGM::SetAttr(id, name, value, allow_missing) => {
-                    trace!(
-                        self.model
-                            .set_test_attr(*id, name, value.to_owned(), *allow_missing),
-                        node
-                    );
-                    Return::None
-                }
-                PGM::SetSetupRefAttr(id, name, value, allow_missing) => {
-                    trace!(
-                        self.model.set_test_setup_ref_attr(
-                            *id,
-                            name,
-                            value.to_owned(),
-                            *allow_missing
-                        ),
-                        node
-                    );
+                    if let Some(sr_value) = node.setup_ref_value() {
+                        trace!(
+                            self.model.set_test_setup_ref_attr(
+                                *id,
+                                name,
+                                sr_value.to_owned(),
+                                *allow_missing
+                            ),
+                            node
+                        );
+                    } else {
+                        trace!(
+                            self.model
+                                .set_test_attr(*id, name, value.to_owned(), *allow_missing),
+                            node
+                        );
+                    }
                     Return::None
                 }
                 PGM::SetLimit(test_id, inv_id, selector, value) => {

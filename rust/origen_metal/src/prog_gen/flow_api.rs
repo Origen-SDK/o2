@@ -70,7 +70,8 @@ pub fn set_test_setup_ref_attr(
     allow_missing: bool,
     meta: Option<Meta>,
 ) -> Result<()> {
-    let n = node!(PGM::SetSetupRefAttr, id, name.to_owned(), value, allow_missing; meta);
+    let n = node!(PGM::SetAttr, id, name.to_owned(), None, allow_missing; meta)
+        .with_setup_ref_value(value);
     FLOW.push(n)?;
     Ok(())
 }
