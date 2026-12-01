@@ -1,5 +1,5 @@
 use crate::prog_gen::IGXLResourceKind;
-use crate::utils::file::{anchor_path, HashingWriter};
+use crate::utils::file::{HashingWriter, PathAnchorContext};
 use crate::Result;
 use indexmap::{IndexMap, IndexSet};
 use std::io::Write;
@@ -28,6 +28,13 @@ pub(super) struct ResourceGenerator {
     rows: Vec<ResourceRow>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ResolvedResourceSheet {
+    pub(super) sheet: String,
+    pub(super) io_path: PathBuf,
+    pub(super) display_path: PathBuf,
+}
+
 impl ResourceGenerator {
     pub(super) fn new(rows: Vec<ResourceRow>) -> Self {
         Self { rows }
@@ -35,11 +42,14 @@ impl ResourceGenerator {
 
     /// Resolves a resource sheet name to `(io_path, display_path)`.
     ///
-    /// Relative sheet names are joined onto `io_output_dir` for I/O and `display_output_dir` for
-    /// the returned path. Explicitly absolute sheet paths keep their exact absolute spelling for
-    /// both I/O and display even when they happen to reside beneath `io_output_dir`.
+    /// Relative sheet names are joined onto `anchor.io_output_dir()` for I/O and
+    /// `display_output_dir` for the returned path. Explicitly absolute sheet paths keep their
+    /// exact absolute spelling for both I/O and display even when they happen to reside beneath
+    /// `anchor.io_output_dir()`. Windows drive-relative sheet names (e.g. `C:specs.txt`) are
+    /// resolved against the render-entry directory snapshot in `anchor` while preserving the
+    /// caller-configured spelling for display.
     pub(super) fn resolve_sheet_paths(
-        io_output_dir: &Path,
+        anchor: &PathAnchorContext,
         display_output_dir: &Path,
         sheet: &str,
     ) -> Result<(PathBuf, PathBuf)> {
@@ -50,29 +60,42 @@ impl ResourceGenerator {
         if sheet_path.is_absolute() {
             return Ok((sheet_path.clone(), sheet_path));
         }
-        let io_joined = io_output_dir.join(&sheet_path);
+        let io_joined = anchor.io_output_dir().join(&sheet_path);
         if io_joined.is_absolute() {
             return Ok((io_joined, display_output_dir.join(&sheet_path)));
         }
         // Windows drive-relative sheet path (e.g. `C:specs.txt`): resolve to a full absolute I/O
-        // path while preserving the caller-configured spelling for display.
-        let io_path = anchor_path(&sheet_path, None)?;
+        // path using the render-entry directory snapshot while preserving the caller-configured
+        // spelling for display.
+        let io_path = anchor.resolve_drive_relative(&sheet_path)?;
         Ok((io_path, sheet_path))
     }
 
-    pub(super) fn sheet_paths(&self, io_output_dir: &Path) -> Result<Vec<PathBuf>> {
+    /// Resolves all unique resource sheet names once against `anchor` in first-seen order so the
+    /// exact same absolute `io_path` is used for locking, file publication, and digest
+    /// deduplication alongside `display_path`.
+    pub(super) fn resolve_sheets(
+        &self,
+        anchor: &PathAnchorContext,
+        display_output_dir: &Path,
+    ) -> Result<Vec<ResolvedResourceSheet>> {
         let mut resource_sheets = vec![];
         for row in &self.rows {
             if !resource_sheets.contains(&row.sheet) {
                 resource_sheets.push(row.sheet.clone());
             }
         }
-        let mut paths = Vec::with_capacity(resource_sheets.len());
+        let mut resolved = Vec::with_capacity(resource_sheets.len());
         for sheet in resource_sheets {
-            let (io_path, _) = Self::resolve_sheet_paths(io_output_dir, io_output_dir, &sheet)?;
-            paths.push(io_path);
+            let (io_path, display_path) =
+                Self::resolve_sheet_paths(anchor, display_output_dir, &sheet)?;
+            resolved.push(ResolvedResourceSheet {
+                sheet,
+                io_path,
+                display_path,
+            });
         }
-        Ok(paths)
+        Ok(resolved)
     }
 }
 
@@ -115,32 +138,28 @@ impl Drop for PartFileGuard {
 impl ResourceGenerator {
     #[cfg(test)]
     pub(super) fn render(self, output_dir: &Path) -> Result<Vec<PathBuf>> {
+        let anchor = PathAnchorContext::capture(output_dir, None)?;
+        let resolved_sheets = self.resolve_sheets(&anchor, output_dir)?;
         Ok(self
-            .render_with_digests(output_dir, output_dir, false)?
+            .render_resolved_with_digests(anchor.io_output_dir(), &resolved_sheets, false)?
             .into_iter()
             .map(|(_, display_path, _)| display_path)
             .collect())
     }
 
-    pub(super) fn render_with_digests(
+    pub(super) fn render_resolved_with_digests(
         self,
         io_output_dir: &Path,
-        display_output_dir: &Path,
+        resolved_sheets: &[ResolvedResourceSheet],
         compute_digests: bool,
     ) -> Result<Vec<(PathBuf, PathBuf, Option<String>)>> {
         let token = next_temp_token();
         let all_resource_rows = self.rows;
         let mut files = vec![];
-        let mut resource_sheets = vec![];
-        for row in &all_resource_rows {
-            if !resource_sheets.contains(&row.sheet) {
-                resource_sheets.push(row.sheet.clone());
-            }
-        }
-        for (sheet_index, sheet) in resource_sheets.into_iter().enumerate() {
+        for (sheet_index, resolved) in resolved_sheets.iter().enumerate() {
             let rows = all_resource_rows
                 .iter()
-                .filter(|row| row.sheet == sheet)
+                .filter(|row| row.sheet == resolved.sheet)
                 .cloned()
                 .collect::<Vec<_>>();
             let mut parts = PartFileGuard::default();
@@ -187,8 +206,8 @@ impl ResourceGenerator {
                 }
             }
             if !parts.is_empty() {
-                let (io_sheet_path, display_sheet_path) =
-                    Self::resolve_sheet_paths(io_output_dir, display_output_dir, &sheet)?;
+                let io_sheet_path = resolved.io_path.clone();
+                let display_sheet_path = resolved.display_path.clone();
                 if let Some(parent) = io_sheet_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }

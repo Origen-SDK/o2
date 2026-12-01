@@ -450,6 +450,99 @@ pub fn anchor_output_dir(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf
     anchor_path(path, base_dir)
 }
 
+#[cfg(windows)]
+fn windows_disk_drive(path: &Path) -> Option<u8> {
+    use std::path::Prefix;
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d.to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn capture_windows_drive_dirs() -> HashMap<u8, PathBuf> {
+    let mut drive_dirs = HashMap::new();
+    for (key, value) in env::vars_os() {
+        if let Some(key_str) = key.to_str() {
+            let bytes = key_str.as_bytes();
+            if bytes.len() == 3
+                && bytes[0] == b'='
+                && bytes[2] == b':'
+                && bytes[1].is_ascii_alphabetic()
+            {
+                let drive = bytes[1].to_ascii_uppercase();
+                let dir = PathBuf::from(value);
+                if dir.is_absolute() {
+                    drive_dirs.insert(drive, dir);
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        if let Some(drive) = windows_disk_drive(&cwd) {
+            drive_dirs.insert(drive, cwd);
+        }
+    }
+    drive_dirs
+}
+
+/// Snapshot of the render-entry directory context used to anchor output roots and Windows
+/// drive-relative paths once (before releasing the Python GIL or entering background I/O).
+#[derive(Debug, Clone)]
+pub struct PathAnchorContext {
+    io_output_dir: PathBuf,
+    #[cfg(windows)]
+    drive_dirs: HashMap<u8, PathBuf>,
+}
+
+impl PathAnchorContext {
+    /// Captures the anchored output directory and (on Windows) the per-drive current directories
+    /// at render entry.
+    pub fn capture(output_dir: &Path, base_dir: Option<&Path>) -> Result<Self> {
+        let io_output_dir = anchor_output_dir(output_dir, base_dir)?;
+        Ok(Self::from_io_output_dir(io_output_dir))
+    }
+
+    /// Wraps a pre-anchored `io_output_dir` together with the current process drive-directory
+    /// snapshot.
+    pub fn from_io_output_dir(io_output_dir: PathBuf) -> Self {
+        Self {
+            io_output_dir,
+            #[cfg(windows)]
+            drive_dirs: capture_windows_drive_dirs(),
+        }
+    }
+
+    /// Returns the anchored absolute output directory for I/O.
+    pub fn io_output_dir(&self) -> &Path {
+        &self.io_output_dir
+    }
+
+    /// Resolves a Windows drive-relative path (e.g. `C:specs.txt`) against the captured
+    /// render-entry drive directory context without consulting the live process working directory.
+    pub fn resolve_drive_relative(&self, path: &Path) -> Result<PathBuf> {
+        if path.is_absolute() || path.as_os_str().is_empty() {
+            return Ok(path.to_path_buf());
+        }
+        #[cfg(windows)]
+        if let Some(drive) = windows_disk_drive(path) {
+            let mut resolved = self
+                .drive_dirs
+                .get(&drive)
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(format!("{}:\\", drive as char)));
+            for comp in path.components().skip(1) {
+                resolved.push(comp.as_os_str());
+            }
+            return Ok(resolved);
+        }
+        anchor_path(path, None)
+    }
+}
+
 /// Remaps an anchored I/O path back to the caller-supplied `display_root` prefix when `path`
 /// resides under `io_root`. Paths outside `io_root` (such as explicit absolute paths) are
 /// returned unchanged.
@@ -702,6 +795,9 @@ lazy_static! {
         .build()
         .ok();
 }
+
+#[cfg(all(test, windows))]
+pub(crate) static CWD_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// RAII guard that holds exclusive publication rights for a set of resolved destination keys
 /// across concurrent renderers and batch writers.
@@ -1609,6 +1705,7 @@ mod tests {
     ) -> Result<()> {
         use std::path::Prefix;
 
+        let _cwd_lock = CWD_TEST_LOCK.lock();
         struct CwdGuard(PathBuf);
         impl Drop for CwdGuard {
             fn drop(&mut self) {

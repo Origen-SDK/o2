@@ -10,8 +10,8 @@ use crate::prog_gen::process_flow;
 use crate::prog_gen::visualization::build_flow_visualization_files;
 use crate::prog_gen::{process_flow_with_config, Model, SupportedTester, PGM};
 use crate::utils::file::{
-    acquire_destination_locks, anchor_output_dir, dedup_last_write, dest_path_key,
-    remap_anchored_path, write_files_ordered, write_files_parallel, DestPathKey,
+    acquire_destination_locks, dedup_last_write, dest_path_key, remap_anchored_path,
+    write_files_ordered, write_files_parallel, DestPathKey, PathAnchorContext,
 };
 use crate::{Error, Result, FLOW, PROG_GEN_CONFIG};
 use std::collections::HashMap;
@@ -36,8 +36,8 @@ const FLOW_HEADER: [&str; 4] = [
 /// exposing a second UltraFLEX-specific flow API.
 pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let io_output_dir = anchor_output_dir(output_dir, None)?;
-    let (files, model) = render_internal(output_dir, &io_output_dir, &config, false)?;
+    let anchor = PathAnchorContext::capture(output_dir, None)?;
+    let (files, model) = render_internal(output_dir, &anchor, &config, false)?;
     Ok((files.into_iter().map(|(p, _)| p).collect(), model))
 }
 
@@ -45,8 +45,8 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
 /// pairs sorted by path.
 pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>, Model)> {
     let config = PROG_GEN_CONFIG.snapshot();
-    let io_output_dir = anchor_output_dir(output_dir, None)?;
-    let (files, model) = render_internal(output_dir, &io_output_dir, &config, true)?;
+    let anchor = PathAnchorContext::capture(output_dir, None)?;
+    let (files, model) = render_internal(output_dir, &anchor, &config, true)?;
     Ok((
         files
             .into_iter()
@@ -58,11 +58,11 @@ pub fn render_with_digests(output_dir: &Path) -> Result<(Vec<(PathBuf, String)>,
 
 pub(crate) fn render_internal(
     output_dir: &Path,
-    io_output_dir: &Path,
+    anchor: &PathAnchorContext,
     config: &ConfigSnapshot,
     compute_digests: bool,
 ) -> Result<(Vec<(PathBuf, Option<String>)>, Model)> {
-    let io_output_dir = io_output_dir.to_path_buf();
+    let io_output_dir = anchor.io_output_dir().to_path_buf();
     if !compute_digests {
         std::fs::create_dir_all(&io_output_dir)?;
     }
@@ -134,12 +134,16 @@ pub(crate) fn render_internal(
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    if first_error.is_none() {
-        lock_paths.extend(resource_generator.sheet_paths(&io_output_dir)?);
+    let resolved_sheets = if first_error.is_none() {
+        let resolved = resource_generator.resolve_sheets(anchor, output_dir)?;
+        lock_paths.extend(resolved.iter().map(|sheet| sheet.io_path.clone()));
         if !referenced_patterns.is_empty() {
             lock_paths.push(io_output_dir.join("referenced.list"));
         }
-    }
+        resolved
+    } else {
+        vec![]
+    };
     let _pub_guard = acquire_destination_locks(lock_paths.iter().map(PathBuf::as_path))?;
 
     if compute_digests {
@@ -170,9 +174,11 @@ pub(crate) fn render_internal(
             })
             .collect()
     };
-    for (io_path, display_path, digest) in
-        resource_generator.render_with_digests(&io_output_dir, output_dir, compute_digests)?
-    {
+    for (io_path, display_path, digest) in resource_generator.render_resolved_with_digests(
+        &io_output_dir,
+        &resolved_sheets,
+        compute_digests,
+    )? {
         generated.push((io_path, display_path, digest));
     }
     if let Some((path, digest)) =

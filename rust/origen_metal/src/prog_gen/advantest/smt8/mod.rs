@@ -49,13 +49,21 @@ pub(crate) fn render_internal(
         std::fs::create_dir_all(&testflow_dir)?;
     }
 
-    struct PerFlowOutcome {
-        model: Option<Model>,
-        files: Vec<(PathBuf, Vec<u8>)>,
-        error: Option<Error>,
+    struct PendingFlowStage {
+        viz_files: Vec<(PathBuf, Vec<u8>)>,
+        prep_or_viz_error: Option<Error>,
+        limits_file: Option<(PathBuf, Vec<u8>)>,
+        flow_files: Vec<(PathBuf, Vec<u8>)>,
+        traversal_error: Option<Error>,
+        merge_error: Option<Error>,
     }
 
-    let (pending_files, model, first_error) = FLOW.with_all_flows(|flows| {
+    struct PerFlowOutcome {
+        model: Option<Model>,
+        stage: PendingFlowStage,
+    }
+
+    let (flow_stages, model) = FLOW.with_all_flows(|flows| {
         if flows_are_independent(flows, config.flow_visualization_enabled) {
             let flow_entries: Vec<(&String, &AST<PGM>)> = flows.iter().collect();
             let per_flow_outcomes: Vec<PerFlowOutcome> = flow_entries
@@ -73,12 +81,18 @@ pub(crate) fn render_internal(
                         Err(e) => {
                             return PerFlowOutcome {
                                 model: None,
-                                files: vec![],
-                                error: Some(e),
+                                stage: PendingFlowStage {
+                                    viz_files: vec![],
+                                    prep_or_viz_error: Some(e),
+                                    limits_file: None,
+                                    flow_files: vec![],
+                                    traversal_error: None,
+                                    merge_error: None,
+                                },
                             };
                         }
                     };
-                    let mut flow_files = vec![];
+                    let mut viz_files = vec![];
                     if config.flow_visualization_enabled {
                         match build_flow_visualization_files(
                             name,
@@ -87,12 +101,18 @@ pub(crate) fn render_internal(
                             &m,
                             &io_output_dir,
                         ) {
-                            Ok(mut viz_files) => flow_files.append(&mut viz_files),
+                            Ok(mut files) => viz_files.append(&mut files),
                             Err(e) => {
                                 return PerFlowOutcome {
                                     model: None,
-                                    files: flow_files,
-                                    error: Some(e),
+                                    stage: PendingFlowStage {
+                                        viz_files,
+                                        prep_or_viz_error: Some(e),
+                                        limits_file: None,
+                                        flow_files: vec![],
+                                        traversal_error: None,
+                                        merge_error: None,
+                                    },
                                 };
                             }
                         }
@@ -105,33 +125,47 @@ pub(crate) fn render_internal(
                         config,
                         !compute_digests,
                     ) {
-                        Ok(mut out) => {
-                            flow_files.append(&mut out.files);
-                            PerFlowOutcome {
-                                model: out.model,
-                                files: flow_files,
-                                error: out.error,
-                            }
-                        }
+                        Ok(out) => PerFlowOutcome {
+                            model: out.model,
+                            stage: PendingFlowStage {
+                                viz_files,
+                                prep_or_viz_error: None,
+                                limits_file: out.limits_file,
+                                flow_files: out.flow_files,
+                                traversal_error: out.traversal_error,
+                                merge_error: None,
+                            },
+                        },
                         Err(e) => PerFlowOutcome {
                             model: None,
-                            files: flow_files,
-                            error: Some(e),
+                            stage: PendingFlowStage {
+                                viz_files,
+                                prep_or_viz_error: None,
+                                limits_file: None,
+                                flow_files: vec![],
+                                traversal_error: Some(e),
+                                merge_error: None,
+                            },
                         },
                     }
                 })
                 .collect();
 
             let mut merged_model = Model::new(SupportedTester::V93KSMT8);
-            let mut all_files = vec![];
-            let mut first_err: Option<Error> = None;
+            let mut stages = Vec::with_capacity(per_flow_outcomes.len());
             for mut outcome in per_flow_outcomes {
-                all_files.append(&mut outcome.files);
-                if let Some(err) = outcome.error {
+                if outcome.stage.prep_or_viz_error.is_some()
+                    || outcome.stage.traversal_error.is_some()
+                {
                     if compute_digests {
+                        let err = outcome
+                            .stage
+                            .prep_or_viz_error
+                            .or(outcome.stage.traversal_error)
+                            .expect("error present");
                         return Err(err);
                     }
-                    first_err = Some(err);
+                    stages.push(outcome.stage);
                     break;
                 }
                 if let Some(flow_model) = outcome.model {
@@ -139,17 +173,18 @@ pub(crate) fn render_internal(
                         if compute_digests {
                             return Err(err);
                         }
-                        first_err = Some(err);
+                        outcome.stage.merge_error = Some(err);
+                        stages.push(outcome.stage);
                         break;
                     }
                 }
+                stages.push(outcome.stage);
             }
-            return Ok((all_files, merged_model, first_err));
+            return Ok((stages, merged_model));
         }
 
         let mut model = Model::new(SupportedTester::V93KSMT8);
-        let mut pending = vec![];
-        let mut first_err: Option<Error> = None;
+        let mut stages = vec![];
 
         for (name, flow) in flows {
             log_debug!("Preparing flow '{}' for V93k SMT8", name);
@@ -166,10 +201,18 @@ pub(crate) fn render_internal(
                         return Err(err);
                     }
                     model = Model::new(SupportedTester::V93KSMT8);
-                    first_err = Some(err);
+                    stages.push(PendingFlowStage {
+                        viz_files: vec![],
+                        prep_or_viz_error: Some(err),
+                        limits_file: None,
+                        flow_files: vec![],
+                        traversal_error: None,
+                        merge_error: None,
+                    });
                     break;
                 }
             };
+            let mut viz_files = vec![];
             if config.flow_visualization_enabled {
                 match build_flow_visualization_files(
                     name,
@@ -178,13 +221,20 @@ pub(crate) fn render_internal(
                     &m,
                     &io_output_dir,
                 ) {
-                    Ok(mut viz_files) => pending.append(&mut viz_files),
+                    Ok(mut files) => viz_files.append(&mut files),
                     Err(err) => {
                         if compute_digests {
                             return Err(err);
                         }
                         model = m;
-                        first_err = Some(err);
+                        stages.push(PendingFlowStage {
+                            viz_files,
+                            prep_or_viz_error: Some(err),
+                            limits_file: None,
+                            flow_files: vec![],
+                            traversal_error: None,
+                            merge_error: None,
+                        });
                         break;
                     }
                 }
@@ -201,36 +251,72 @@ pub(crate) fn render_internal(
                 config,
                 !compute_digests,
             ) {
-                Ok(mut out) => {
-                    pending.append(&mut out.files);
-                    if let Some(err) = out.error {
+                Ok(out) => {
+                    let had_error = out.traversal_error.is_some();
+                    if had_error {
                         if compute_digests {
-                            return Err(err);
+                            return Err(out.traversal_error.expect("error present"));
                         }
                         model = Model::new(SupportedTester::V93KSMT8);
-                        first_err = Some(err);
+                    } else {
+                        model = out.model.expect("model present on ok");
+                    }
+                    stages.push(PendingFlowStage {
+                        viz_files,
+                        prep_or_viz_error: None,
+                        limits_file: out.limits_file,
+                        flow_files: out.flow_files,
+                        traversal_error: out.traversal_error,
+                        merge_error: None,
+                    });
+                    if had_error {
                         break;
                     }
-                    model = out.model.expect("model present on ok");
                 }
                 Err(err) => {
                     if compute_digests {
                         return Err(err);
                     }
                     model = Model::new(SupportedTester::V93KSMT8);
-                    first_err = Some(err);
+                    stages.push(PendingFlowStage {
+                        viz_files,
+                        prep_or_viz_error: None,
+                        limits_file: None,
+                        flow_files: vec![],
+                        traversal_error: Some(err),
+                        merge_error: None,
+                    });
                     break;
                 }
             }
         }
 
-        Ok((pending, model, first_err))
+        Ok((stages, model))
     })?;
 
-    let _pub_guard = acquire_destination_locks(pending_files.iter().map(|(p, _)| p.as_path()))?;
+    let lock_paths: Vec<&Path> = flow_stages
+        .iter()
+        .flat_map(|stage| {
+            stage
+                .viz_files
+                .iter()
+                .map(|(p, _)| p.as_path())
+                .chain(stage.limits_file.iter().map(|(p, _)| p.as_path()))
+                .chain(stage.flow_files.iter().map(|(p, _)| p.as_path()))
+        })
+        .collect();
+    let _pub_guard = acquire_destination_locks(lock_paths)?;
     if compute_digests {
         // Preserve last-write-wins semantics for colliding flow/limits/visualization paths and
         // return sorted, unique `(path, sha256_hex)` pairs matching the final bytes on disk.
+        let mut pending_files = vec![];
+        for mut stage in flow_stages {
+            pending_files.append(&mut stage.viz_files);
+            if let Some(limits) = stage.limits_file {
+                pending_files.push(limits);
+            }
+            pending_files.append(&mut stage.flow_files);
+        }
         let pending_files = dedup_last_write(pending_files)?;
         preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
         let mut files: Vec<(PathBuf, Option<String>)> = write_files_parallel(pending_files, true)?
@@ -240,12 +326,23 @@ pub(crate) fn render_internal(
         files.sort_by(|a, b| a.0.cmp(&b.0));
         Ok((files, model))
     } else {
-        // Legacy path-only API: preserve original emission order, multiplicity, and fail-fast
-        // ordered write-failure and per-flow error semantics while keeping parallel AST processing
-        // and formatting.
-        let paths = write_files_ordered(pending_files)?;
-        if let Some(err) = first_error {
-            return Err(err);
+        // Legacy path-only API: preserve original emission order, multiplicity, and the 4-stage
+        // per-flow lifecycle (open limits -> traverse -> flush queued flow files -> flush limits
+        // last) while keeping parallel AST processing and formatting.
+        let mut paths = vec![];
+        for stage in flow_stages {
+            paths.extend(write_files_ordered(stage.viz_files)?);
+            if let Some(err) = stage.prep_or_viz_error {
+                return Err(err);
+            }
+            paths.extend(processors::flow_generator::publish_flow_stage_ordered(
+                stage.limits_file,
+                stage.flow_files,
+                stage.traversal_error,
+            )?);
+            if let Some(err) = stage.merge_error {
+                return Err(err);
+            }
         }
         Ok((
             paths
@@ -781,6 +878,58 @@ mod tests {
                 .join("EARLY.flow")
                 .exists(),
             "sub-flow should not be written after limits file fails"
+        );
+
+        // (c) Queued flow-write failure (existing directory at flows/main/EARLY.flow) followed by
+        // a traversal error (loop without iteration count): the traversal error must win over the
+        // queued flow-write error.
+        let dir_c = tempdir()?;
+        std::fs::create_dir_all(dir_c.path().join("flows").join("main").join("EARLY.flow"))?;
+        let err_c = render(dir_c.path()).unwrap_err().to_string();
+        assert!(
+            err_c.contains("only supports loops with an iteration count"),
+            "expected traversal error to take precedence over queued flow-write error, got: {}",
+            err_c
+        );
+
+        FLOW.reset();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_only_render_flushes_limits_last_leaving_completed_flow_files_on_disk() -> Result<()> {
+        let _guard = FLOW_TEST_LOCK.lock();
+        FLOW.reset();
+        FLOW.start("main")?;
+        let sub_ref = crate::prog_gen::flow_api::start_sub_flow("early", None, None)?;
+        crate::prog_gen::flow_api::execute_test_str(
+            "t_early".to_string(),
+            FlowID::from_str("t_early"),
+            None,
+            None,
+            Some(10),
+            None,
+        )?;
+        crate::prog_gen::flow_api::end_block(sub_ref)?;
+        FLOW.end()?;
+
+        let dir = tempdir()?;
+        let limits_dir = dir.path().join("limits");
+        std::fs::create_dir_all(&limits_dir)?;
+        std::os::unix::fs::symlink("/dev/full", limits_dir.join("Main.MAIN_Tests.csv"))?;
+
+        let err = render(dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("Failed to write file") && err.contains("Main.MAIN_Tests.csv"),
+            "expected delayed limits flush I/O error, got: {}",
+            err
+        );
+        let early_flow = dir.path().join("flows").join("main").join("EARLY.flow");
+        assert!(
+            early_flow.is_file(),
+            "expected completed sub-flow {} to remain on disk when limits flush fails",
+            early_flow.display()
         );
 
         FLOW.reset();

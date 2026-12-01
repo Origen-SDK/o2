@@ -3,10 +3,9 @@ use crate::prog_gen::advantest::smt8::processors::create_flow_data::FlowData;
 use crate::prog_gen::config::{ConfigSnapshot, SMT8Config};
 use crate::prog_gen::model::TestCollectionItem;
 use crate::prog_gen::{BinType, FlowCondition, GroupType, LoopCount, Model, ParamValue, PGM};
+use crate::utils::file::write_files_ordered;
 #[cfg(test)]
-use crate::utils::file::{
-    dedup_last_write, preflight_destinations, write_files_ordered, write_files_parallel,
-};
+use crate::utils::file::{dedup_last_write, preflight_destinations, write_files_parallel};
 use crate::{Error, Result};
 use indexmap::IndexMap;
 use rayon::prelude::*;
@@ -162,14 +161,93 @@ pub(crate) fn run_with_digests(
 
 /// Outcome of rendering one top-level SMT8 flow into in-memory file buffers.
 ///
-/// When `preserve_partial_on_error` is true (path-only API), `files` retains any limits buffer
-/// and completed sub-flows produced before `error` occurred, in chronological order, so the
-/// caller can write them before returning `error` (and let any earlier write error take
-/// precedence over a later AST traversal error).
+/// Rendered buffers for a single top-level SMT8 flow.
+///
+/// Keeps the limits buffer distinct from queued `.flow` files so the path-only API can preserve
+/// the legacy 4-stage order: open limits during traversal, finish traversal (returning any
+/// traversal error ahead of queued flow-write errors), flush queued flow files, and flush the
+/// buffered limits last.
 pub(crate) struct FlowRenderOutput {
     pub(crate) model: Option<Model>,
-    pub(crate) files: Vec<(PathBuf, Vec<u8>)>,
-    pub(crate) error: Option<Error>,
+    pub(crate) limits_file: Option<(PathBuf, Vec<u8>)>,
+    pub(crate) flow_files: Vec<(PathBuf, Vec<u8>)>,
+    pub(crate) traversal_error: Option<Error>,
+}
+
+/// Publishes a single SMT8 flow on the legacy path-only API while preserving the 4-stage order:
+/// 1. Open the limits file (failing immediately if creating its directory or file fails).
+/// 2. Flush queued `.flow` files to disk.
+/// 3. Return any traversal/render error before returning a queued `.flow` write error.
+/// 4. Flush buffered limits bytes last so a delayed limits write failure leaves completed
+///    `.flow` files on disk.
+pub(crate) fn publish_flow_stage_ordered(
+    limits_file: Option<(PathBuf, Vec<u8>)>,
+    flow_files: Vec<(PathBuf, Vec<u8>)>,
+    traversal_error: Option<Error>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::with_capacity(flow_files.len() + usize::from(limits_file.is_some()));
+
+    let limits_open: Option<(std::fs::File, PathBuf, Vec<u8>)> =
+        if let Some((limits_path, limits_bytes)) = limits_file {
+            if let Some(parent) = limits_path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        Error::new(&format!(
+                            "Failed to create directory '{}': {}",
+                            parent.display(),
+                            e
+                        ))
+                    })?;
+                }
+            }
+            let file = std::fs::File::create(&limits_path).map_err(|e| {
+                Error::new(&format!(
+                    "Failed to write file '{}': {}",
+                    limits_path.display(),
+                    e
+                ))
+            })?;
+            paths.push(limits_path.clone());
+            Some((file, limits_path, limits_bytes))
+        } else {
+            None
+        };
+
+    let flow_write_result = write_files_ordered(flow_files);
+
+    if let Some(err) = traversal_error {
+        // Match legacy BufWriter drop behavior by best-effort flushing buffered limits before
+        // returning the traversal error.
+        if let Some((mut file, _, limits_bytes)) = limits_open {
+            let _ = file.write_all(&limits_bytes).and_then(|_| file.flush());
+        }
+        return Err(err);
+    }
+
+    let written_flow_paths = match flow_write_result {
+        Ok(written) => written,
+        Err(err) => {
+            if let Some((mut file, _, limits_bytes)) = limits_open {
+                let _ = file.write_all(&limits_bytes).and_then(|_| file.flush());
+            }
+            return Err(err);
+        }
+    };
+    paths.extend(written_flow_paths);
+
+    if let Some((mut file, limits_path, limits_bytes)) = limits_open {
+        file.write_all(&limits_bytes)
+            .and_then(|_| file.flush())
+            .map_err(|e| {
+                Error::new(&format!(
+                    "Failed to write file '{}': {}",
+                    limits_path.display(),
+                    e
+                ))
+            })?;
+    }
+
+    Ok(paths)
 }
 
 pub(crate) fn render_to_buffers(
@@ -269,19 +347,27 @@ fn run_with_options_internal(
     let outcome =
         render_to_buffers_with_options(ast, output_dir, model, options, !compute_digests)?;
     if compute_digests {
-        if let Some(err) = outcome.error {
+        if let Some(err) = outcome.traversal_error {
             return Err(err);
         }
-        let pending_files = dedup_last_write(outcome.files)?;
+        let mut all_files = Vec::with_capacity(
+            outcome.flow_files.len() + usize::from(outcome.limits_file.is_some()),
+        );
+        if let Some(limits) = outcome.limits_file {
+            all_files.push(limits);
+        }
+        all_files.extend(outcome.flow_files);
+        let pending_files = dedup_last_write(all_files)?;
         preflight_destinations(pending_files.iter().map(|(p, _)| p.as_path()))?;
         let mut generated_files = write_files_parallel(pending_files, true)?;
         generated_files.sort_by(|a, b| a.0.cmp(&b.0));
         Ok((outcome.model.expect("model present on ok"), generated_files))
     } else {
-        let paths = write_files_ordered(outcome.files)?;
-        if let Some(err) = outcome.error {
-            return Err(err);
-        }
+        let paths = publish_flow_stage_ordered(
+            outcome.limits_file,
+            outcome.flow_files,
+            outcome.traversal_error,
+        )?;
         Ok((
             outcome.model.expect("model present on ok"),
             paths.into_iter().map(|p| (p, None)).collect(),
@@ -345,15 +431,11 @@ fn render_to_buffers_with_options(
         })
         .collect();
 
-    let mut pending_files =
-        Vec::with_capacity(flow_outcomes.len() + usize::from(limits_buffer.is_some()));
-    if let Some(limits) = limits_buffer {
-        pending_files.push(limits);
-    }
+    let mut flow_files = Vec::with_capacity(flow_outcomes.len());
     let mut render_error: Option<Error> = None;
     for outcome in flow_outcomes {
         match outcome {
-            Ok(file) => pending_files.push(file),
+            Ok(file) => flow_files.push(file),
             Err(err) => {
                 if !preserve_partial_on_error {
                     return Err(err);
@@ -363,12 +445,17 @@ fn render_to_buffers_with_options(
             }
         }
     }
-    let error = render_error.or(ast_error);
-    let model_out = if error.is_none() { Some(model) } else { None };
+    let traversal_error = render_error.or(ast_error);
+    let model_out = if traversal_error.is_none() {
+        Some(model)
+    } else {
+        None
+    };
     Ok(FlowRenderOutput {
         model: model_out,
-        files: pending_files,
-        error,
+        limits_file: limits_buffer,
+        flow_files,
+        traversal_error,
     })
 }
 

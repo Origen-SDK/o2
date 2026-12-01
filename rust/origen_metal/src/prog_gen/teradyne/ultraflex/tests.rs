@@ -635,3 +635,181 @@ fn rejects_ambiguous_specs_and_limit_units() -> Result<()> {
     assert!(leftover_parts.is_empty());
     Ok(())
 }
+
+#[test]
+fn resource_generator_publishes_pre_resolved_sheet_io_paths_without_reresolving() -> Result<()> {
+    let dir = tempdir()?;
+    let dir_a = dir.path().join("a");
+    let dir_b = dir.path().join("b");
+    std::fs::create_dir_all(&dir_a)?;
+    std::fs::create_dir_all(&dir_b)?;
+
+    let rows = vec![ResourceRow {
+        sheet: "specs".to_string(),
+        kind: IGXLResourceKind::GlobalSpecs,
+        name: "VDD".to_string(),
+        values: IndexMap::from([
+            ("job".to_string(), vec![String::new()]),
+            ("value".to_string(), vec!["1.0".to_string()]),
+            ("comment".to_string(), vec!["core supply".to_string()]),
+        ]),
+    }];
+
+    // Resolve once against dir_a, then publish with a different temp-part io_output_dir (dir_b):
+    // publication must write to the pre-resolved io_path under dir_a and never re-resolve into dir_b.
+    let anchor_a =
+        crate::utils::file::PathAnchorContext::capture(Path::new("rel_out"), Some(&dir_a))?;
+    let gen_plain = ResourceGenerator::new(rows.clone());
+    let resolved = gen_plain.resolve_sheets(&anchor_a, Path::new("rel_out"))?;
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].io_path, dir_a.join("rel_out").join("specs.txt"));
+    assert_eq!(
+        resolved[0].display_path,
+        Path::new("rel_out").join("specs.txt")
+    );
+
+    let plain_out = gen_plain.render_resolved_with_digests(&dir_b, &resolved, false)?;
+    assert_eq!(plain_out.len(), 1);
+    assert_eq!(plain_out[0].0, resolved[0].io_path);
+    assert_eq!(plain_out[0].1, resolved[0].display_path);
+    assert!(plain_out[0].2.is_none());
+    assert!(dir_a.join("rel_out").join("specs.txt").is_file());
+    assert!(!dir_b.join("specs.txt").exists());
+    assert!(!dir_b.join("rel_out").join("specs.txt").exists());
+
+    // Digest API: same single-resolution behavior with matching SHA-256 digest.
+    let gen_dig = ResourceGenerator::new(rows);
+    let dig_out = gen_dig.render_resolved_with_digests(&dir_b, &resolved, true)?;
+    assert_eq!(dig_out.len(), 1);
+    assert_eq!(dig_out[0].0, resolved[0].io_path);
+    assert_eq!(dig_out[0].1, resolved[0].display_path);
+    let expected_digest = crate::utils::file::sha256_hex(&std::fs::read(&resolved[0].io_path)?);
+    assert_eq!(dig_out[0].2.as_deref(), Some(expected_digest.as_str()));
+    assert!(!dir_b.join("specs.txt").exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_drive_relative_resource_sheet_locks_and_writes_render_entry_path_across_chdir(
+) -> Result<()> {
+    use std::path::{Component, Prefix};
+
+    let _flow_guard = crate::prog_gen::FLOW_TEST_LOCK.lock();
+    let _cwd_guard = crate::utils::file::CWD_TEST_LOCK.lock();
+
+    struct CwdRestore(PathBuf);
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+    let _restore = CwdRestore(std::env::current_dir()?);
+
+    let dir = tempdir()?;
+    let dir_a = dir.path().join("a");
+    let dir_b = dir.path().join("b");
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&dir_a)?;
+    std::fs::create_dir_all(&dir_b)?;
+    std::fs::create_dir_all(&out_dir)?;
+
+    let drive_letter = match dir_a.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => d as char,
+            _ => bail!("Expected disk prefix on Windows tempdir"),
+        },
+        _ => bail!("Expected drive prefix on Windows tempdir"),
+    };
+    let drive_sheet = format!("{}:specs.txt", drive_letter);
+    let drive_sheet_path = PathBuf::from(&drive_sheet);
+    assert!(!drive_sheet_path.is_absolute());
+
+    // 1. Direct lock-selection -> chdir -> publication check on ResourceGenerator.
+    std::env::set_current_dir(&dir_a)?;
+    let anchor = crate::utils::file::PathAnchorContext::capture(&out_dir, None)?;
+    let rows = vec![ResourceRow {
+        sheet: drive_sheet.clone(),
+        kind: IGXLResourceKind::GlobalSpecs,
+        name: "VDD".to_string(),
+        values: IndexMap::from([
+            ("job".to_string(), vec![String::new()]),
+            ("value".to_string(), vec!["1.0".to_string()]),
+            ("comment".to_string(), vec!["core supply".to_string()]),
+        ]),
+    }];
+    let resource_gen = ResourceGenerator::new(rows);
+    let resolved = resource_gen.resolve_sheets(&anchor, &out_dir)?;
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].io_path, dir_a.join("specs.txt"));
+    assert_eq!(resolved[0].display_path, drive_sheet_path);
+
+    let _lock = crate::utils::file::acquire_destination_locks(
+        resolved.iter().map(|s| s.io_path.as_path()),
+    )?;
+    // Change working directory on the same drive between lock selection and publication.
+    std::env::set_current_dir(&dir_b)?;
+    let published =
+        resource_gen.render_resolved_with_digests(anchor.io_output_dir(), &resolved, true)?;
+    drop(_lock);
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].0, dir_a.join("specs.txt"));
+    assert_eq!(published[0].1, drive_sheet_path);
+    assert!(dir_a.join("specs.txt").is_file());
+    assert!(!dir_b.join("specs.txt").exists());
+    let expected_digest = crate::utils::file::sha256_hex(&std::fs::read(dir_a.join("specs.txt"))?);
+    assert_eq!(published[0].2.as_deref(), Some(expected_digest.as_str()));
+    std::fs::remove_file(dir_a.join("specs.txt"))?;
+
+    // 2. End-to-end render_program_with_config_and_anchor & digests API after chdir on same drive.
+    crate::FLOW.reset();
+    crate::FLOW.start("main")?;
+    crate::prog_gen::flow_api::set_igxl_resources_filename(
+        IGXLResourceKind::References,
+        drive_sheet.clone(),
+        None,
+    )?;
+    crate::prog_gen::flow_api::define_igxl_resource(
+        "references".to_string(),
+        "library.xla".to_string(),
+        IndexMap::from([("comment".to_string(), vec!["shared library".to_string()])]),
+        None,
+    )?;
+    crate::FLOW.end()?;
+
+    let config = crate::PROG_GEN_CONFIG.snapshot();
+    std::env::set_current_dir(&dir_a)?;
+    let anchor_e2e = crate::utils::file::PathAnchorContext::capture(&out_dir, None)?;
+    std::env::set_current_dir(&dir_b)?;
+
+    let (plain_paths, _) = crate::prog_gen::render_program_with_config_and_anchor(
+        SupportedTester::ULTRAFLEX,
+        &out_dir,
+        &anchor_e2e,
+        &config,
+    )?;
+    assert!(plain_paths.iter().any(|p| p == &drive_sheet_path));
+    assert!(dir_a.join("specs.txt").is_file());
+    assert!(!dir_b.join("specs.txt").exists());
+    std::fs::remove_file(dir_a.join("specs.txt"))?;
+
+    let (digest_pairs, _) = crate::prog_gen::render_program_with_digests_and_config_and_anchor(
+        SupportedTester::ULTRAFLEX,
+        &out_dir,
+        &anchor_e2e,
+        &config,
+    )?;
+    let sheet_entry = digest_pairs
+        .iter()
+        .find(|(p, _)| p == &drive_sheet_path)
+        .expect("expected drive-relative sheet in digest output");
+    assert!(dir_a.join("specs.txt").is_file());
+    assert!(!dir_b.join("specs.txt").exists());
+    assert_eq!(
+        crate::utils::file::sha256_hex(&std::fs::read(dir_a.join("specs.txt"))?),
+        sheet_entry.1
+    );
+
+    crate::FLOW.reset();
+    Ok(())
+}
