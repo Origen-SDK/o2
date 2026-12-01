@@ -21,15 +21,6 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
         for (name, flow) in flows {
             log_debug!("Preparing flow '{}' for V93k SMT8", name);
             let (ast, m) = process_flow(flow, model, SupportedTester::V93KSMT8, true)?;
-            if PROG_GEN_CONFIG.flow_visualization_enabled() {
-                files.append(&mut render_flow_visualization(
-                    name,
-                    SupportedTester::V93KSMT8,
-                    &ast,
-                    &m,
-                    output_dir,
-                )?);
-            }
 
             ////////////////////////////////////////////////////////////////////////////////////////////////////////
             // Generate the flow and limits files
@@ -44,6 +35,15 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
                 &mut written_paths,
             )?;
             model = m;
+            if !new_files.is_empty() && PROG_GEN_CONFIG.flow_visualization_enabled() {
+                files.append(&mut render_flow_visualization(
+                    name,
+                    SupportedTester::V93KSMT8,
+                    &ast,
+                    &model,
+                    output_dir,
+                )?);
+            }
             files.append(&mut new_files);
         }
 

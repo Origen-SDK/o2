@@ -7,7 +7,7 @@ use crate::Result;
 use indexmap::IndexMap;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -81,6 +81,11 @@ impl Drop for FileWriter {
     }
 }
 
+struct LimitsFile {
+    path: PathBuf,
+    contents: Vec<u8>,
+}
+
 /// Does the final writing of the flow AST to a SMT7 flow file
 struct FlowGenerator {
     #[allow(dead_code)]
@@ -99,7 +104,7 @@ struct FlowGenerator {
     test_method_names: HashMap<usize, String>,
     resources_block: bool,
     flow_stack: Vec<FlowFile>,
-    limits_file: Option<BufWriter<std::fs::File>>,
+    limits_file: Option<LimitsFile>,
     namespaces: Vec<String>,
     options: SMT8Config,
     /// Render an else branch which has no content, see Config::set_smt8_empty_else
@@ -372,9 +377,6 @@ pub(crate) fn run_with_layout(
     let written = p.writer.finish();
     generated?;
     written?;
-    if let Some(limits_file) = p.limits_file.as_mut() {
-        limits_file.flush()?;
-    }
     Ok((p.model, p.generated_files))
 }
 
@@ -1298,6 +1300,9 @@ impl FlowGenerator {
             && flow_file.flow_data.output_flags.is_empty()
         {
             self.written_paths.remove(&flow_file.path);
+            if self.flow_stack.is_empty() {
+                self.limits_file = None;
+            }
             return Ok(flow_file);
         }
         let namespace = {
@@ -1419,6 +1424,12 @@ impl FlowGenerator {
         writeln!(&mut f, "    }}")?;
         writeln!(&mut f, "}}")?;
         self.writer.write(flow_file.path.clone(), f);
+        if self.flow_stack.is_empty() {
+            if let Some(limits) = self.limits_file.take() {
+                self.generated_files.insert(0, limits.path.clone());
+                self.writer.write(limits.path, limits.contents);
+            }
+        }
         Ok(flow_file)
     }
 }
@@ -1438,24 +1449,17 @@ impl Processor<PGM> for FlowGenerator {
                 log_debug!("Rendering flow '{}' for V93k SMT8", name);
 
                 if self.options.create_limits_file {
-                    let limits_dir = &self.limits_dir;
-                    if !limits_dir.exists() {
-                        std::fs::create_dir_all(limits_dir)?;
-                    }
-                    let limits_file = limits_dir.join(format!(
+                    let path = self.limits_dir.join(format!(
                         "Main.{}_Tests.csv",
                         name.replace(" ", "_").to_uppercase()
                     ));
-
-                    let file = std::fs::File::create(&limits_file)?;
-                    let mut f = BufWriter::new(file);
-                    self.generated_files.push(limits_file.clone());
+                    let mut contents = Vec::new();
                     writeln!(
-                        &mut f,
+                        &mut contents,
                         "Test Suite,Test,Test Number,Test Text,Low Limit,High Limit,Unit,Soft Bin"
                     )?;
-                    writeln!(&mut f, ",,,,default,default")?;
-                    self.limits_file = Some(f);
+                    writeln!(&mut contents, ",,,,default,default")?;
+                    self.limits_file = Some(LimitsFile { path, contents });
                 }
 
                 self.name = name.to_owned();
@@ -1616,7 +1620,7 @@ impl Processor<PGM> for FlowGenerator {
                         test_name.clone()
                     };
                     writeln!(
-                        self.limits_file.as_mut().unwrap(),
+                        &mut self.limits_file.as_mut().unwrap().contents,
                         "{},{},{},{},{},{},,{}",
                         test_path,
                         &tname.as_ref().unwrap_or(&test_name),
@@ -1647,7 +1651,7 @@ impl Processor<PGM> for FlowGenerator {
                         None => name.clone(),
                     };
                     writeln!(
-                        self.limits_file.as_mut().unwrap(),
+                        &mut self.limits_file.as_mut().unwrap().contents,
                         "{},{},{},{},0,0,,{}",
                         test_path,
                         &name,
@@ -5401,7 +5405,7 @@ mod tests {
         use crate::ast::{FlowFileOptions, Node};
         use std::collections::HashSet;
 
-        let render_one = |node: Node<PGM>| -> crate::Result<Vec<String>> {
+        let render_one = |node: Node<PGM>| -> crate::Result<(Vec<String>, bool, bool)> {
             let mut flow_ast = crate::ast::AST::new();
             flow_ast.start(node);
             let (ast, model) = process_flow(
@@ -5424,16 +5428,15 @@ mod tests {
             )?;
             let mut rel: Vec<String> = files
                 .iter()
-                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("flow"))
                 .map(|p| {
-                    p.strip_prefix(&flows_dir)
+                    p.strip_prefix(dir.path())
                         .unwrap()
                         .to_string_lossy()
                         .replace('\\', "/")
                 })
                 .collect();
             rel.sort();
-            Ok(rel)
+            Ok((rel, flows_dir.exists(), limits_dir.exists()))
         };
 
         let empty_omitted =
@@ -5441,10 +5444,19 @@ mod tests {
                 omit_if_empty: true,
                 ..Default::default()
             });
-        assert!(render_one(empty_omitted)?.is_empty());
+        let (files, flows_exists, limits_exists) = render_one(empty_omitted)?;
+        assert!(files.is_empty());
+        assert!(!flows_exists);
+        assert!(!limits_exists);
 
         let empty_default = node!(PGM::Flow, "empty".to_string());
-        assert_eq!(render_one(empty_default)?, vec!["EMPTY.flow"]);
+        let (files, flows_exists, limits_exists) = render_one(empty_default)?;
+        assert_eq!(
+            files,
+            vec!["flows/EMPTY.flow", "limits/Main.EMPTY_Tests.csv"]
+        );
+        assert!(flows_exists);
+        assert!(limits_exists);
 
         let non_empty_sub = node!(PGM::Flow, "top".to_string() =>
             node!(PGM::SubFlow, "child".to_string(), None).with_flow_file_options(FlowFileOptions {
@@ -5457,7 +5469,17 @@ mod tests {
             omit_if_empty: true,
             ..Default::default()
         });
-        assert_eq!(render_one(non_empty_sub)?, vec!["CHILD.flow", "TOP.flow"]);
+        let (files, flows_exists, limits_exists) = render_one(non_empty_sub)?;
+        assert_eq!(
+            files,
+            vec![
+                "flows/CHILD.flow",
+                "flows/TOP.flow",
+                "limits/Main.TOP_Tests.csv"
+            ]
+        );
+        assert!(flows_exists);
+        assert!(limits_exists);
         Ok(())
     }
 

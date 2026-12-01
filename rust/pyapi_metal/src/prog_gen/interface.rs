@@ -195,14 +195,10 @@ impl PyInterface {
                      a repeated group re-executes the declared sub-flow without writing a file",
                 ));
             }
-            if let Some(kwargs) = kwargs {
-                if let Some(v) = kwargs.get_item("bypass")? {
-                    if v.is_truthy()? {
-                        return Err(PyValueError::new_err(
-                            "group(..., repeat=True) does not accept bypass=True; bypass is inherited from the declared sub-flow",
-                        ));
-                    }
-                }
+            if flow_options::get_bool_option("bypass", kwargs)? {
+                return Err(PyValueError::new_err(
+                    "group(..., repeat=True) does not accept bypass=True; bypass is inherited from the declared sub-flow",
+                ));
             }
             let result_options = flow_options::extract_result_options(kwargs)?;
             let flow_id = if flow_options::has_explicit_id(kwargs)? || result_options.has_any() {

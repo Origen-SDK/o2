@@ -263,6 +263,101 @@ def test_omit_if_empty_writes_no_files_or_flows_dir_when_all_omitted(tmp_path):
     assert not (tmp_path / "flows").exists()
 
 
+def test_omit_if_empty_with_create_limits_file_all_omitted(tmp_path):
+    om.prog_gen.set_smt8_options(True, False)
+    r = om.prog_gen.start_new_flow("only_empty", omit_if_empty=True)
+    om.prog_gen.end_flow(r)
+
+    files = om.prog_gen.render_program_for("V93KSMT8", str(tmp_path))
+    assert files == []
+    assert not (tmp_path / "flows").exists()
+    assert not (tmp_path / "limits").exists()
+    assert list(tmp_path.rglob("*")) == []
+
+
+def test_omit_if_empty_with_create_limits_file_mixed_flows(tmp_path):
+    om.prog_gen.set_smt8_options(True, False)
+    interface = om.interface.PyInterface()
+
+    r1 = om.prog_gen.start_new_flow("empty_omitted", omit_if_empty=True)
+    om.prog_gen.end_flow(r1)
+
+    r2 = om.prog_gen.start_new_flow("other_tester_only", omit_if_empty=True)
+    eq_ref, _ = om.prog_gen.start_eq_block(["V93KSMT7"])
+    interface.log("smt7 only")
+    om.prog_gen.end_eq_block(eq_ref)
+    om.prog_gen.end_flow(r2)
+
+    r3 = om.prog_gen.start_new_flow("active_flow", omit_if_empty=True)
+    interface.add_test("t1")
+    om.prog_gen.end_flow(r3)
+
+    r4 = om.prog_gen.start_new_flow("empty_kept")
+    om.prog_gen.end_flow(r4)
+
+    files = om.prog_gen.render_program_for("V93KSMT8", str(tmp_path))
+    rel_returned = sorted(Path(f).relative_to(tmp_path).as_posix() for f in files)
+    rel_on_disk = sorted(
+        p.relative_to(tmp_path).as_posix()
+        for p in tmp_path.rglob("*")
+        if p.is_file()
+    )
+    expected = [
+        "flows/ACTIVE_FLOW.flow",
+        "flows/EMPTY_KEPT.flow",
+        "limits/Main.ACTIVE_FLOW_Tests.csv",
+        "limits/Main.EMPTY_KEPT_Tests.csv",
+    ]
+    assert rel_returned == expected
+    assert rel_on_disk == expected
+
+    active_limits = (tmp_path / "limits" / "Main.ACTIVE_FLOW_Tests.csv").read_text()
+    assert "t1,t1" in active_limits
+    assert not (tmp_path / "limits" / "Main.EMPTY_OMITTED_Tests.csv").exists()
+    assert not (tmp_path / "limits" / "Main.OTHER_TESTER_ONLY_Tests.csv").exists()
+
+
+def test_omit_if_empty_skips_visualization_for_omitted_flows(tmp_path):
+    om.prog_gen.set_smt8_options(True, False)
+    prog_gen.set_flow_visualization(True)
+    try:
+        # All flows omitted -> no flow, limits, or visualization files
+        all_omitted_dir = tmp_path / "all_omitted"
+        r = om.prog_gen.start_new_flow("empty_viz", omit_if_empty=True)
+        om.prog_gen.end_flow(r)
+        files = om.prog_gen.render_program_for("V93KSMT8", str(all_omitted_dir))
+        assert files == []
+        assert not all_omitted_dir.exists()
+
+        # Mixed omitted + non-empty -> visualization emitted only for non-empty flow
+        om.prog_gen.reset()
+        om.prog_gen.set_smt8_options(True, False)
+        mixed_dir = tmp_path / "mixed"
+        interface = om.interface.PyInterface()
+        r1 = om.prog_gen.start_new_flow("omitted_flow", omit_if_empty=True)
+        om.prog_gen.end_flow(r1)
+        r2 = om.prog_gen.start_new_flow("rendered_flow", omit_if_empty=True)
+        interface.log("active")
+        om.prog_gen.end_flow(r2)
+        files = om.prog_gen.render_program_for("V93KSMT8", str(mixed_dir))
+        rel_returned = sorted(Path(f).relative_to(mixed_dir).as_posix() for f in files)
+        rel_on_disk = sorted(
+            p.relative_to(mixed_dir).as_posix()
+            for p in mixed_dir.rglob("*")
+            if p.is_file()
+        )
+        expected = [
+            "flow_visualizations/rendered_flow.flow.html",
+            "flow_visualizations/rendered_flow.flow.json",
+            "flows/RENDERED_FLOW.flow",
+            "limits/Main.RENDERED_FLOW_Tests.csv",
+        ]
+        assert rel_returned == expected
+        assert rel_on_disk == expected
+    finally:
+        prog_gen.set_flow_visualization(False)
+
+
 @pytest.mark.parametrize("flow_path_arg", ["pkg.sub.flows", "pkg/sub/flows"])
 @pytest.mark.parametrize("prefix_arg", ["mod_a.ws1", "mod_a.ws1."])
 def test_flow_path_and_calls_package_prefix_and_interactions(

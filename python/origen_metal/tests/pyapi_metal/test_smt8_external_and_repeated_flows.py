@@ -275,6 +275,8 @@ def test_repeat_group_context_is_exception_safe(tmp_path):
 def test_external_and_repeated_flow_validation_and_error_cases(tmp_path):
     interface = om.interface.PyInterface()
     refs = om.prog_gen.start_new_flow("err_flow", None, None, None)
+    with interface.group("shared"):
+        interface.log("ok")
 
     with pytest.raises(ValueError, match="External flow path"):
         prog_gen.call_external_flow("pkg/flows/CHILD")
@@ -294,9 +296,18 @@ def test_external_and_repeated_flow_validation_and_error_cases(tmp_path):
         prog_gen.call_external_flow("pkg.flows.CHILD", bogus_opt=1)
     with pytest.raises(ValueError, match="does not accept bypass=True"):
         prog_gen.repeat_sub_flow("shared", bypass=True)
+    with pytest.raises(TypeError, match="expected a Boolean"):
+        prog_gen.repeat_sub_flow("shared", bypass="no")
     with pytest.raises(ValueError, match="does not accept bypass=True"):
         with interface.group("shared", repeat=True, bypass=True):
             pass
+    with pytest.raises(TypeError, match="expected a Boolean"):
+        with interface.group("shared", repeat=True, bypass="no"):
+            pass
+    with interface.group("shared", repeat=True, bypass=False):
+        pass
+    with interface.group("shared", repeat=True, bypass=None):
+        pass
     with pytest.raises(TypeError, match="expected a Boolean"):
         with interface.group("shared", repeat="yes"):
             pass
@@ -305,7 +316,7 @@ def test_external_and_repeated_flow_validation_and_error_cases(tmp_path):
     prog_gen.repeat_sub_flow("never_declared")
     om.prog_gen.end_flow(refs)
 
-    with pytest.raises(RuntimeError, match="no sub-flow or flow group with that name"):
+    with pytest.raises(RuntimeError, match="never_declared.*no sub-flow or flow group with that name"):
         om.prog_gen.render_program_for("V93KSMT8", str(tmp_path))
 
 
