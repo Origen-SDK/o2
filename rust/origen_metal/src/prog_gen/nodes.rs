@@ -47,10 +47,19 @@ pub enum PGM {
     DefSubTest(usize, String, Option<usize>, Option<Limit>, Option<Limit>),
     /// Execute a test (or invocation) from the flow
     Test(usize, FlowID),
+    /// Re-execute an already-declared test (or invocation) in the current flow without
+    /// emitting a duplicate test suite declaration on testers with flow-scoped suite blocks
+    /// (e.g. V93K SMT8). On other testers, executes the test normally.
+    RepeatTest(usize, FlowID),
     /// Execute a test (or invocation) from the flow, where the test is simply a string to be inserted
     /// into the flow
     ///                     Bin            Softbin        Number
     TestStr(String, FlowID, Option<usize>, Option<usize>, Option<usize>),
+    /// Re-execute an already-declared test suite by name in the current flow without
+    /// emitting a duplicate suite declaration on testers with flow-scoped suite blocks
+    /// (e.g. V93K SMT8). On other testers, executes the test string normally.
+    ///                           Bin            Softbin        Number
+    RepeatTestStr(String, FlowID, Option<usize>, Option<usize>, Option<usize>),
     /// Defines a new pattern group, also used to model IG-XL pattern sets
     PatternGroup(usize, String, SupportedTester, Option<PatternGroupType>),
     /// Push a pattern to the given pattern group ID

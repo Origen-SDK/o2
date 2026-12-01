@@ -83,10 +83,15 @@ impl PyInterface {
         let bin = flow_options::get_bin(kwargs)?;
         let softbin = flow_options::get_softbin(kwargs)?;
         let number = flow_options::get_number(kwargs)?;
+        let repeat = flow_options::get_repeat(kwargs)?;
 
         Ok(flow_options::wrap_in_conditions(kwargs, false, || {
             if let Ok(t) = test_obj.extract::<TestInvocation>() {
-                flow_api::execute_test(t.id, id.clone(), src_caller_meta())?;
+                if repeat {
+                    flow_api::repeat_test(t.id, id.clone(), src_caller_meta())?;
+                } else {
+                    flow_api::execute_test(t.id, id.clone(), src_caller_meta())?;
+                }
             } else if let Ok(t) = test_obj.extract::<Test>() {
                 match t.tester {
                     SupportedTester::IGXL | SupportedTester::J750 | SupportedTester::ULTRAFLEX => {
@@ -100,7 +105,11 @@ impl PyInterface {
                                 false,
                             )?;
                         }
-                        flow_api::execute_test(flow_line.id, id.clone(), src_caller_meta())?;
+                        if repeat {
+                            flow_api::repeat_test(flow_line.id, id.clone(), src_caller_meta())?;
+                        } else {
+                            flow_api::execute_test(flow_line.id, id.clone(), src_caller_meta())?;
+                        }
                     }
                     SupportedTester::V93K
                     | SupportedTester::V93KSMT7
@@ -115,7 +124,25 @@ impl PyInterface {
                     }
                 }
             } else if let Ok(t) = test_obj.extract::<String>() {
-                flow_api::execute_test_str(t, id.clone(), bin, softbin, number, src_caller_meta())?;
+                if repeat {
+                    flow_api::repeat_test_str(
+                        t,
+                        id.clone(),
+                        bin,
+                        softbin,
+                        number,
+                        src_caller_meta(),
+                    )?;
+                } else {
+                    flow_api::execute_test_str(
+                        t,
+                        id.clone(),
+                        bin,
+                        softbin,
+                        number,
+                        src_caller_meta(),
+                    )?;
+                }
             } else {
                 bail!(
                     "add_test must be given a valid test object, or a String, this is neither: {:?}",

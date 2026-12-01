@@ -60,7 +60,7 @@ impl Processor<PGM> for AddSig {
                 }
                 Return::Replace(n)
             }
-            PGM::Test(id, _) => {
+            PGM::Test(id, _) | PGM::RepeatTest(id, _) => {
                 let t = self.model.test_invocations.get_mut(id).unwrap();
                 let name = t.get("name")?.unwrap().to_string();
                 if self.test_suite_names.contains_key(&name) {

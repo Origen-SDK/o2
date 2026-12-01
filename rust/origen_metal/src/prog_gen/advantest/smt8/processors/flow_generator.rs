@@ -123,6 +123,10 @@ struct FlowFile {
     execute_line_buffers: Vec<Vec<String>>,
     render_bins: bool,
     test_ids: Vec<(String, usize)>,
+    /// Declared test suite names in this flow mapped to their invocation ID
+    declared_suites: HashMap<String, usize>,
+    /// Invocation IDs declared in this flow mapped to their rendered suite name
+    declared_suite_by_id: HashMap<usize, String>,
     existing_test_counter: HashMap<String, usize>,
     existing_flow_counter: HashMap<String, usize>,
     /// The sub-flows which this flow calls, (instance name, flow name)
@@ -846,6 +850,65 @@ impl FlowGenerator {
         Ok(())
     }
 
+    /// Returns the explicit `bypass` boolean set on a test invocation, or `None` if unset.
+    fn explicit_suite_bypass(
+        test_invocation: &crate::prog_gen::model::Test,
+    ) -> Result<Option<bool>> {
+        if !test_invocation.has_param("bypass") {
+            return Ok(None);
+        }
+        match test_invocation.get("bypass")? {
+            Some(v) => Ok(Some(v.to_bool()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns true if the given test invocation has `bypass = true`.
+    fn suite_is_bypassed(test_invocation: &crate::prog_gen::model::Test) -> Result<bool> {
+        Ok(Self::explicit_suite_bypass(test_invocation)?.unwrap_or(false))
+    }
+
+    fn write_test_limits_row(
+        &mut self,
+        test_name: &str,
+        tname: Option<&str>,
+        test_number: &str,
+        lo_limit: &str,
+        hi_limit: &str,
+        bin: Option<usize>,
+        softbin: Option<usize>,
+    ) -> Result<()> {
+        let test_path = match self.current_flow_path() {
+            Some(p) => format!("{}.{}", p, test_name),
+            None => test_name.to_string(),
+        };
+        let b = if let Some(softbin) = softbin {
+            softbin.to_string()
+        } else if let Some(bin) = bin {
+            bin.to_string()
+        } else {
+            "".to_string()
+        };
+        // Test Suite,Test,Test Number,Test Text,Low Limit,High Limit,Unit,Soft Bin
+        let test_text = if let Some(test_name_alt) = tname {
+            format!("{}.{}", test_name, test_name_alt)
+        } else {
+            test_name.to_string()
+        };
+        writeln!(
+            self.limits_file.as_mut().unwrap(),
+            "{},{},{},{},{},{},,{}",
+            test_path,
+            tname.unwrap_or(test_name),
+            test_number,
+            &test_text,
+            lo_limit,
+            hi_limit,
+            b
+        )?;
+        Ok(())
+    }
+
     fn close_flow_file(&mut self, namespace: Option<String>) -> Result<FlowFile> {
         let flow_file = self.flow_stack.pop().unwrap();
         if self.keep_sub_flow_instance_case {
@@ -925,6 +988,9 @@ impl FlowGenerator {
                     &test.definition.default_values,
                     &test.collections,
                 )?;
+                if Self::suite_is_bypassed(test_invocation)? {
+                    writeln!(&mut f, "            bypass = true;")?;
+                }
                 writeln!(&mut f, "        }}")?;
             }
             writeln!(&mut f, "")?;
@@ -1146,6 +1212,11 @@ impl Processor<PGM> for FlowGenerator {
                                 .insert(test_name.to_owned(), 1);
                         }
                         current_flow.test_ids.push((test_name.clone(), *id));
+                        current_flow.declared_suites.insert(test_name.clone(), *id);
+                        current_flow
+                            .declared_suite_by_id
+                            .entry(*id)
+                            .or_insert_with(|| test_name.clone());
                         if let Some(tn) = test_invocation.number {
                             test_number = format!("{}", tn);
                         }
@@ -1168,38 +1239,104 @@ impl Processor<PGM> for FlowGenerator {
                     }
                 };
                 if !self.resources_block && self.options.create_limits_file {
-                    let test_path = match self.current_flow_path() {
-                        Some(p) => format!("{}.{}", p, &test_name),
-                        None => test_name.clone(),
-                    };
-                    let b = if let Some(softbin) = softbin {
-                        softbin.to_string()
-                    } else if let Some(bin) = bin {
-                        bin.to_string()
-                    } else {
-                        "".to_string()
-                    };
-                    // Test Suite,Test,Test Number,Test Text,Low Limit,High Limit,Unit,Soft Bin"
-                    let test_text = if let Some(test_name_alt) = &tname {
-                        format!("{}.{}", test_name, test_name_alt)
-                    } else {
-                        test_name.clone()
-                    };
-                    writeln!(
-                        self.limits_file.as_mut().unwrap(),
-                        "{},{},{},{},{},{},,{}",
-                        test_path,
-                        &tname.as_ref().unwrap_or(&test_name),
-                        test_number,
-                        &test_text,
+                    self.write_test_limits_row(
+                        &test_name,
+                        tname.as_deref(),
+                        &test_number,
                         &lo_limit,
                         &hi_limit,
-                        b
+                        bin,
+                        softbin,
                     )?;
                 }
                 // Record any pattern reference made by this test in the model
                 if let Some(pattern) = pattern {
                     self.model.record_pattern_reference(pattern, None, None);
+                }
+                if !self.resources_block {
+                    self.flow_stack
+                        .last_mut()
+                        .unwrap()
+                        .execute_line(format!("{}.execute();", &test_name));
+                    self.render_result_branches(&node.children, &test_name, true)?;
+                }
+                Return::ProcessChildren
+            }
+            PGM::RepeatTest(id, _flow_id) => {
+                let (bin, softbin) = extract_bin(&node.children);
+                let (test_name, test_number, lo_limit, hi_limit, tname) = {
+                    let test_invocation = self.model.test_invocations.get(id).ok_or_else(|| {
+                        crate::Error::new(&format!("No test invocation exists with ID '{}'", id))
+                    })?;
+                    let current_flow = self.flow_stack.last().unwrap();
+                    let (test_name, declared_id) = if let Some(declared_name) =
+                        current_flow.declared_suite_by_id.get(id)
+                    {
+                        (declared_name.clone(), *id)
+                    } else {
+                        let name = match test_invocation.get("name")? {
+                            Some(name) => name.to_string(),
+                            None => test_invocation.name.clone(),
+                        };
+                        let declared_id = current_flow
+                                .declared_suites
+                                .get(&name)
+                                .copied()
+                                .ok_or_else(|| {
+                                    crate::Error::new(&format!(
+                                        "In SMT8 flow '{}', cannot repeat test suite '{}' because it has not been declared in this flow",
+                                        current_flow.name, name
+                                    ))
+                                })?;
+                        (name, declared_id)
+                    };
+                    let declared_invocation = &self.model.test_invocations[&declared_id];
+                    let declared_bypass = Self::suite_is_bypassed(declared_invocation)?;
+                    if let Some(repeat_bypass) = Self::explicit_suite_bypass(test_invocation)? {
+                        if repeat_bypass != declared_bypass {
+                            bail!(
+                                "In SMT8 flow '{}', repeated test suite '{}' sets bypass = {}, which conflicts with the already-declared suite '{}' (bypass = {})",
+                                current_flow.name,
+                                test_name,
+                                repeat_bypass,
+                                test_name,
+                                declared_bypass
+                            );
+                        }
+                    }
+                    let test_number = test_invocation
+                        .number
+                        .or(declared_invocation.number)
+                        .map(|tn| format!("{}", tn))
+                        .unwrap_or_default();
+                    let lo_limit = test_invocation
+                        .lo_limit
+                        .as_ref()
+                        .or(declared_invocation.lo_limit.as_ref())
+                        .map(|l| format!("{}{}", l.value, l.unit_str()))
+                        .unwrap_or_default();
+                    let hi_limit = test_invocation
+                        .hi_limit
+                        .as_ref()
+                        .or(declared_invocation.hi_limit.as_ref())
+                        .map(|h| format!("{}{}", h.value, h.unit_str()))
+                        .unwrap_or_default();
+                    let tname = test_invocation
+                        .tname
+                        .clone()
+                        .or_else(|| declared_invocation.tname.clone());
+                    (test_name, test_number, lo_limit, hi_limit, tname)
+                };
+                if !self.resources_block && self.options.create_limits_file {
+                    self.write_test_limits_row(
+                        &test_name,
+                        tname.as_deref(),
+                        &test_number,
+                        &lo_limit,
+                        &hi_limit,
+                        bin,
+                        softbin,
+                    )?;
                 }
                 if !self.resources_block {
                     self.flow_stack
@@ -1231,6 +1368,39 @@ impl Processor<PGM> for FlowGenerator {
                     .unwrap()
                     .execute_line(format!("{}.execute();", name));
                 self.render_result_branches(&node.children, name, true)?;
+                Return::ProcessChildren
+            }
+            PGM::RepeatTestStr(name, _flow_id, _bin, softbin, number) => {
+                let current_flow = self.flow_stack.last().unwrap();
+                if !current_flow.declared_suites.contains_key(name) {
+                    bail!(
+                        "In SMT8 flow '{}', cannot repeat test suite '{}' because it has not been declared in this flow",
+                        current_flow.name,
+                        name
+                    );
+                }
+                if !self.resources_block && self.options.create_limits_file {
+                    let test_path = match self.current_flow_path() {
+                        Some(p) => format!("{}.{}", p, &name),
+                        None => name.clone(),
+                    };
+                    writeln!(
+                        self.limits_file.as_mut().unwrap(),
+                        "{},{},{},{},0,0,,{}",
+                        test_path,
+                        &name,
+                        number.as_ref().map(|n| n.to_string()).unwrap_or_default(),
+                        &name,
+                        softbin.as_ref().map(|b| b.to_string()).unwrap_or_default()
+                    )?;
+                }
+                if !self.resources_block {
+                    self.flow_stack
+                        .last_mut()
+                        .unwrap()
+                        .execute_line(format!("{}.execute();", name));
+                    self.render_result_branches(&node.children, name, true)?;
+                }
                 Return::ProcessChildren
             }
             PGM::OnFailed(_) => Return::None, // Handled within the PGMTest handler
@@ -4451,6 +4621,480 @@ mod tests {
         );
         let outer = &flows["OUTER.flow"];
         assert!(!outer.contains("INNER.CHECK_RAN"), "{}", outer);
+        Ok(())
+    }
+
+    /// Builds a test method + suite definition nodes for SMT8 unit tests
+    fn suite_def_nodes(
+        inv_id: usize,
+        method_id: usize,
+        name: &str,
+        pattern: Option<&str>,
+        spec: Option<&str>,
+        bypass: Option<Option<bool>>,
+    ) -> Vec<crate::ast::Node<PGM>> {
+        let mut nodes = vec![
+            node!(
+                PGM::DefTestInv,
+                inv_id,
+                name.to_string(),
+                SupportedTester::V93KSMT8
+            ),
+            node!(PGM::AssignTestToInv, inv_id, method_id),
+            node!(
+                PGM::SetAttr,
+                inv_id,
+                "name".to_string(),
+                Some(ParamValue::String(name.to_string())),
+                false
+            ),
+        ];
+        if let Some(pattern) = pattern {
+            nodes.push(node!(
+                PGM::SetAttr,
+                inv_id,
+                "pattern".to_string(),
+                Some(ParamValue::String(pattern.to_string())),
+                false
+            ));
+        }
+        if let Some(spec) = spec {
+            nodes.push(node!(
+                PGM::SetAttr,
+                inv_id,
+                "spec".to_string(),
+                Some(ParamValue::String(spec.to_string())),
+                false
+            ));
+        }
+        if let Some(bypass) = bypass {
+            nodes.push(node!(
+                PGM::SetAttr,
+                inv_id,
+                "bypass".to_string(),
+                bypass.map(ParamValue::Bool),
+                false
+            ));
+        }
+        nodes
+    }
+
+    fn render_suite_flows(
+        flow: crate::ast::Node<PGM>,
+        o1_formatting: bool,
+    ) -> crate::Result<std::collections::HashMap<String, String>> {
+        let mut model = Model::new(SupportedTester::V93KSMT8);
+        let mut method =
+            crate::prog_gen::model::Test::new("sample_tm", 1, SupportedTester::V93KSMT8);
+        method.class_name = Some("sample_lib.SampleTest".to_string());
+        method.add_param(
+            "pinList",
+            crate::prog_gen::ParamType::String,
+            None,
+            None,
+            None,
+        )?;
+        method.set(
+            "pinList",
+            Some(ParamValue::String("VDD".to_string())),
+            false,
+        )?;
+        model.tests.insert(1, method);
+
+        let mut empty_method =
+            crate::prog_gen::model::Test::new("empty_tm", 2, SupportedTester::V93KSMT8);
+        empty_method.class_name = Some("sample_lib.EmptyTest".to_string());
+        model.tests.insert(2, empty_method);
+
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(flow);
+        let (ast, model) = process_flow(&flow_ast, model, SupportedTester::V93KSMT8, true)?;
+        let output_dir = tempdir()?;
+        let (_model, files) = run_with_options(&ast, output_dir.path(), model, &o1(o1_formatting))?;
+        let mut flows = std::collections::HashMap::new();
+        for path in files {
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            if name.ends_with(".flow") {
+                flows.insert(name, fs::read_to_string(&path)?);
+            }
+        }
+        Ok(flows)
+    }
+
+    #[test]
+    fn suite_bypass_renders_only_when_true_and_preserves_formatting() -> crate::Result<()> {
+        for o1_formatting in [false, true] {
+            let mut baseline_nodes =
+                suite_def_nodes(10, 1, "check_a", Some("pat_a"), Some("spec_a"), None);
+            baseline_nodes.push(node!(PGM::Test, 10, FlowID::from_str("a")));
+            let baseline = render_suite_flows(
+                crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), baseline_nodes),
+                o1_formatting,
+            )?["MAIN.flow"]
+                .clone();
+
+            let mut false_nodes = suite_def_nodes(
+                10,
+                1,
+                "check_a",
+                Some("pat_a"),
+                Some("spec_a"),
+                Some(Some(false)),
+            );
+            false_nodes.push(node!(PGM::Test, 10, FlowID::from_str("a")));
+            let with_false = render_suite_flows(
+                crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), false_nodes),
+                o1_formatting,
+            )?["MAIN.flow"]
+                .clone();
+            assert_eq!(with_false, baseline);
+            assert!(!baseline.contains("bypass"), "{}", baseline);
+
+            // Setting bypass=true then clearing it with None produces byte-identical output
+            let mut cleared_nodes = suite_def_nodes(
+                10,
+                1,
+                "check_a",
+                Some("pat_a"),
+                Some("spec_a"),
+                Some(Some(true)),
+            );
+            cleared_nodes.push(node!(PGM::SetAttr, 10, "bypass".to_string(), None, false));
+            cleared_nodes.push(node!(PGM::Test, 10, FlowID::from_str("a")));
+            let cleared = render_suite_flows(
+                crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), cleared_nodes),
+                o1_formatting,
+            )?["MAIN.flow"]
+                .clone();
+            assert_eq!(cleared, baseline);
+
+            // bypass=true renders at the end of the suite block, including when no params exist
+            let mut bypassed_nodes = suite_def_nodes(
+                10,
+                1,
+                "check_a",
+                Some("pat_a"),
+                Some("spec_a"),
+                Some(Some(true)),
+            );
+            bypassed_nodes.extend(suite_def_nodes(
+                11,
+                2,
+                "empty_bypass",
+                None,
+                None,
+                Some(Some(true)),
+            ));
+            bypassed_nodes.push(node!(PGM::Test, 10, FlowID::from_str("a")));
+            bypassed_nodes.push(node!(PGM::Test, 11, FlowID::from_str("b")));
+            let bypassed = render_suite_flows(
+                crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), bypassed_nodes),
+                o1_formatting,
+            )?["MAIN.flow"]
+                .clone();
+            let expected_check = concat!(
+                "        suite check_a calls sample_lib.SampleTest {\n",
+                "            measurement.pattern = setupRef(patterns.pat_a);\n",
+                "            measurement.specification = setupRef(specs.spec_a);\n",
+                "            pinList = \"VDD\";\n",
+                "            bypass = true;\n",
+                "        }\n",
+            );
+            assert!(bypassed.contains(expected_check), "{}", bypassed);
+            let expected_empty = concat!(
+                "        suite empty_bypass calls sample_lib.EmptyTest {\n",
+                "            bypass = true;\n",
+                "        }\n",
+            );
+            assert!(bypassed.contains(expected_empty), "{}", bypassed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_suite_executes_without_numbered_duplicate_while_default_is_unchanged(
+    ) -> crate::Result<()> {
+        // Default (non-repeat) still creates numbered duplicates check and check_1
+        let mut default_nodes = suite_def_nodes(10, 1, "check", None, None, None);
+        default_nodes.extend(suite_def_nodes(11, 1, "check", None, None, None));
+        default_nodes.push(node!(PGM::Test, 10, FlowID::from_str("t1")));
+        default_nodes.push(node!(PGM::Test, 11, FlowID::from_str("t2")));
+        let default_main = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), default_nodes),
+            false,
+        )?["MAIN.flow"]
+            .clone();
+        assert!(
+            default_main.contains("suite check calls "),
+            "{}",
+            default_main
+        );
+        assert!(
+            default_main.contains("suite check_1 calls "),
+            "{}",
+            default_main
+        );
+        assert!(
+            default_main.contains("        check.execute();\n        check_1.execute();\n"),
+            "{}",
+            default_main
+        );
+
+        // Repeat by same invocation ID, by a second invocation with the same name, and by name string
+        let mut repeat_nodes = suite_def_nodes(10, 1, "check", None, None, None);
+        repeat_nodes.extend(suite_def_nodes(11, 1, "check", None, None, None));
+        repeat_nodes.extend(suite_def_nodes(12, 1, "check", None, None, None));
+        repeat_nodes.push(node!(PGM::Test, 10, FlowID::from_str("t1")));
+        repeat_nodes.push(node!(PGM::RepeatTest, 10, FlowID::from_str("t2")));
+        repeat_nodes.push(node!(PGM::RepeatTest, 11, FlowID::from_str("t3")));
+        repeat_nodes.push(node!(
+            PGM::RepeatTestStr,
+            "check".to_string(),
+            FlowID::from_str("t4"),
+            None,
+            None,
+            None
+        ));
+        // A subsequent non-repeat gets check_1 (no skipped number) and repeating that invocation ID runs check_1
+        repeat_nodes.push(node!(PGM::Test, 12, FlowID::from_str("t5")));
+        repeat_nodes.push(node!(PGM::RepeatTest, 12, FlowID::from_str("t6")));
+        let repeated_main = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), repeat_nodes),
+            false,
+        )?["MAIN.flow"]
+            .clone();
+        assert_eq!(
+            repeated_main.matches("suite check calls ").count(),
+            1,
+            "{}",
+            repeated_main
+        );
+        assert_eq!(
+            repeated_main.matches("suite check_1 calls ").count(),
+            1,
+            "{}",
+            repeated_main
+        );
+        assert!(!repeated_main.contains("check_2"), "{}", repeated_main);
+        assert!(
+            repeated_main.contains(concat!(
+                "        check.execute();\n",
+                "        check.execute();\n",
+                "        check.execute();\n",
+                "        check.execute();\n",
+                "        check_1.execute();\n",
+                "        check_1.execute();\n",
+            )),
+            "{}",
+            repeated_main
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_suite_preserves_conditions_result_branches_and_if_combining() -> crate::Result<()> {
+        let mut nodes = suite_def_nodes(10, 1, "probe", None, None, None);
+        nodes.extend(suite_def_nodes(11, 1, "probe", None, None, None));
+        // First execution with continue on fail
+        nodes.push(node!(PGM::Test, 10, FlowID::from_str("first")));
+        nodes.push(node!(PGM::OnFailed, FlowID::from_str("first") => node!(PGM::Continue)));
+        // Conditional retry on fail, with its own pass/fail branches
+        nodes.push(
+            node!(PGM::Condition, FlowCondition::IfFailed(vec![FlowID::from_str("first")]) =>
+                node!(PGM::RepeatTest, 11, FlowID::from_str("retry")),
+                node!(PGM::OnPassed, FlowID::from_str("retry") =>
+                    node!(PGM::SetFlag, "retry_ok".to_string(), true, false)
+                ),
+                node!(PGM::OnFailed, FlowID::from_str("retry") =>
+                    node!(PGM::Continue),
+                    node!(PGM::SetFlag, "retry_bad".to_string(), true, false)
+                )
+            ),
+        );
+        // Downstream condition reading the repeated test's result
+        nodes.push(
+            node!(PGM::Condition, FlowCondition::IfRan(vec![FlowID::from_str("retry")]) =>
+                node!(PGM::SetFlag, "retry_ran".to_string(), true, false)
+            ),
+        );
+        // Opposite expressions where the first branch repeats probe must NOT be combined into else
+        nodes.push(
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::RepeatTest, 11, FlowID::from_str("recheck"))
+            ),
+        );
+        nodes.push(
+            node!(PGM::Condition, FlowCondition::UnlessExpr("probe.pass".to_string()) =>
+                node!(PGM::SetFlag, "final_fail".to_string(), true, false)
+            ),
+        );
+
+        let main = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+            false,
+        )?["MAIN.flow"]
+            .clone();
+        assert_eq!(main.matches("suite probe calls ").count(), 1, "{}", main);
+        assert!(!main.contains("probe_1"), "{}", main);
+        assert!(
+            main.contains(concat!(
+                "        probe.execute();\n",
+                "        if (!probe.pass) {\n",
+                "            probe.execute();\n",
+                "            if (probe.pass) {\n",
+                "                RETRY_OK = 1;\n",
+                "            } else {\n",
+                "                RETRY_BAD = 1;\n",
+                "            }\n",
+                "            RETRY_RAN = 1;\n",
+                "        }\n",
+            )),
+            "{}",
+            main
+        );
+        // Adjacent opposite conditions on probe.pass were not combined because branch 1 repeats probe
+        assert!(
+            main.contains(concat!(
+                "        if (probe.pass) {\n",
+                "            probe.execute();\n",
+                "        } else {\n",
+                "        }\n",
+                "        if (probe.pass) {\n",
+                "        } else {\n",
+                "            FINAL_FAIL = 1;\n",
+                "        }\n",
+            )),
+            "{}",
+            main
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_suite_enforces_flow_scope_and_supports_resources() -> crate::Result<()> {
+        // Repeating a suite never declared in the flow is an error
+        let mut undeclared = suite_def_nodes(10, 1, "missing", None, None, None);
+        undeclared.push(node!(PGM::RepeatTest, 10, FlowID::from_str("r1")));
+        let err = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), undeclared),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot repeat test suite 'missing'"),
+            "{}",
+            err
+        );
+
+        // Repeating a suite declared only in parent flow inside a sub-flow is an error
+        let mut cross_flow = suite_def_nodes(10, 1, "shared", None, None, None);
+        cross_flow.push(node!(PGM::Test, 10, FlowID::from_str("parent_run")));
+        cross_flow.push(flow_group(
+            "child",
+            vec![node!(PGM::RepeatTest, 10, FlowID::from_str("child_repeat"))],
+        ));
+        let err = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), cross_flow),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("SMT8 flow 'CHILD'"), "{}", err);
+        assert!(err.contains("cannot repeat test suite 'shared'"), "{}", err);
+
+        // Declaring in resources and executing via RepeatTest, plus independent repeat in sub-flow
+        let mut scoped = suite_def_nodes(10, 1, "shared", None, None, Some(Some(true)));
+        scoped.extend(suite_def_nodes(11, 1, "shared", None, None, None));
+        scoped.push(node!(PGM::Resources =>
+            node!(PGM::Test, 10, FlowID::from_str("res_decl"))
+        ));
+        scoped.push(node!(PGM::RepeatTest, 10, FlowID::from_str("main_run")));
+        scoped.push(flow_group(
+            "child",
+            vec![
+                node!(PGM::Test, 11, FlowID::from_str("child_decl")),
+                node!(PGM::RepeatTest, 11, FlowID::from_str("child_run")),
+            ],
+        ));
+        let flows = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), scoped),
+            false,
+        )?;
+        let main = &flows["MAIN.flow"];
+        assert_eq!(main.matches("suite shared calls ").count(), 1, "{}", main);
+        assert!(main.contains("            bypass = true;\n"), "{}", main);
+        assert_eq!(main.matches("shared.execute();").count(), 1, "{}", main);
+        let child = &flows["CHILD.flow"];
+        assert_eq!(child.matches("suite shared calls ").count(), 1, "{}", child);
+        assert!(!child.contains("bypass = true;"), "{}", child);
+        assert_eq!(child.matches("shared.execute();").count(), 2, "{}", child);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_suite_rejects_conflicting_explicit_bypass() -> crate::Result<()> {
+        // Original bypassed, repeat explicitly bypass=false -> error
+        let mut conflict_a = suite_def_nodes(10, 1, "check", None, None, Some(Some(true)));
+        conflict_a.extend(suite_def_nodes(
+            11,
+            1,
+            "check",
+            None,
+            None,
+            Some(Some(false)),
+        ));
+        conflict_a.push(node!(PGM::Test, 10, FlowID::from_str("t1")));
+        conflict_a.push(node!(PGM::RepeatTest, 11, FlowID::from_str("t2")));
+        let err = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), conflict_a),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("conflicts with the already-declared suite"),
+            "{}",
+            err
+        );
+
+        // Original not bypassed, repeat explicitly bypass=true -> error
+        let mut conflict_b = suite_def_nodes(10, 1, "check", None, None, None);
+        conflict_b.extend(suite_def_nodes(
+            11,
+            1,
+            "check",
+            None,
+            None,
+            Some(Some(true)),
+        ));
+        conflict_b.push(node!(PGM::Test, 10, FlowID::from_str("t1")));
+        conflict_b.push(node!(PGM::RepeatTest, 11, FlowID::from_str("t2")));
+        let err = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), conflict_b),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("conflicts with the already-declared suite"),
+            "{}",
+            err
+        );
+
+        // Original bypassed, repeat with unset bypass inherits declared suite cleanly
+        let mut inherit = suite_def_nodes(10, 1, "check", None, None, Some(Some(true)));
+        inherit.extend(suite_def_nodes(11, 1, "check", None, None, None));
+        inherit.push(node!(PGM::Test, 10, FlowID::from_str("t1")));
+        inherit.push(node!(PGM::RepeatTest, 11, FlowID::from_str("t2")));
+        let main = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), inherit),
+            false,
+        )?["MAIN.flow"]
+            .clone();
+        assert_eq!(main.matches("suite check calls ").count(), 1, "{}", main);
+        assert!(main.contains("            bypass = true;\n"), "{}", main);
+        assert_eq!(main.matches("check.execute();").count(), 2, "{}", main);
         Ok(())
     }
 }

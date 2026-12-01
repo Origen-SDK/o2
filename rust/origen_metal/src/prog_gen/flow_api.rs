@@ -128,6 +128,14 @@ pub fn execute_test(id: usize, flow_id: FlowID, meta: Option<Meta>) -> Result<()
     FLOW.push(n)
 }
 
+/// Re-execute an already-declared test (or invocation) in the current flow without
+/// emitting a duplicate suite declaration on testers with flow-scoped suite blocks
+/// (e.g. V93K SMT8).
+pub fn repeat_test(id: usize, flow_id: FlowID, meta: Option<Meta>) -> Result<()> {
+    let n = node!(PGM::RepeatTest, id, flow_id; meta);
+    FLOW.push(n)
+}
+
 /// Execute the given test (or invocation) from the current flow, where the test is a string that
 /// will be rendered verbatim to the flow - no linkage to an actual test object will be checked or
 /// inserted by Origen
@@ -140,6 +148,20 @@ pub fn execute_test_str(
     meta: Option<Meta>,
 ) -> Result<()> {
     let n = node!(PGM::TestStr, name, flow_id, bin, softbin, number; meta);
+    FLOW.push(n)
+}
+
+/// Re-execute an already-declared test suite by name in the current flow without emitting a
+/// duplicate suite declaration on testers with flow-scoped suite blocks (e.g. V93K SMT8).
+pub fn repeat_test_str(
+    name: String,
+    flow_id: FlowID,
+    bin: Option<usize>,
+    softbin: Option<usize>,
+    number: Option<usize>,
+    meta: Option<Meta>,
+) -> Result<()> {
+    let n = node!(PGM::RepeatTestStr, name, flow_id, bin, softbin, number; meta);
     FLOW.push(n)
 }
 

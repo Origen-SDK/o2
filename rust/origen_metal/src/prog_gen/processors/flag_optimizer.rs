@@ -197,9 +197,14 @@ impl FlagOptimizer {
 
     fn can_be_combined(&mut self, node1: &Box<Node<PGM>>, node2: &Box<Node<PGM>>) -> bool {
         // If node1 could have an OnFailed or OnPassed and if node2 is a flag condition
-        if (matches!(node1.attrs, PGM::Test(_, _)) || matches!(node1.attrs, PGM::SubFlow(_, _)))
-            && (matches!(node2.attrs, PGM::Condition(FlowCondition::IfFlag(_)))
-                || matches!(node2.attrs, PGM::Condition(FlowCondition::UnlessFlag(_))))
+        if matches!(
+            node1.attrs,
+            PGM::Test(_, _)
+                | PGM::RepeatTest(_, _)
+                | PGM::RepeatTestStr(_, _, _, _, _)
+                | PGM::SubFlow(_, _)
+        ) && (matches!(node2.attrs, PGM::Condition(FlowCondition::IfFlag(_)))
+            || matches!(node2.attrs, PGM::Condition(FlowCondition::UnlessFlag(_))))
         {
             // Don't optimize tests which are marked as continue if told not to
             let on_failed = node1
