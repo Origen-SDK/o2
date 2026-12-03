@@ -1,7 +1,7 @@
 use super::template_loader::load_test_from_lib;
 use super::{
-    Flow, Limit, ParamValue, Pattern, PatternReferenceType, PatternType, ResourcesType, SubTest,
-    Test, TestCollectionItem, Variable, VariableOperation, VariableType,
+    Flow, Limit, ParamValue, Pattern, PatternReferenceType, PatternType, ResourcesType,
+    SetupRefValue, SubTest, Test, TestCollectionItem, Variable, VariableOperation, VariableType,
 };
 use crate::prog_gen::model::test::TEST_NUMBER_ALIASES;
 use crate::prog_gen::supported_testers::SupportedTester;
@@ -316,6 +316,14 @@ impl Model {
                 .insert(template_name.to_owned(), test);
         }
         let mut test = self.templates[library_name][template_name].clone();
+        if *tester != SupportedTester::V93KSMT8 && test.has_setup_ref_usage() {
+            bail!(
+                "SetupRef parameters or values in test template '{}.{}' are only supported when rendering for V93KSMT8 (target '{}')",
+                library_name,
+                template_name,
+                tester
+            );
+        }
         test.name = name;
         test.id = id;
         test.template_library = Some(library_name.to_string());
@@ -420,7 +428,13 @@ impl Model {
                 test_id
             );
         }
+        let updated_setup_refs = {
+            let inv = &self.test_invocations[&inv_id];
+            let test = &self.tests[&test_id];
+            inv.prepare_invocation_setup_refs_for_test(test)?
+        };
         let inv = self.test_invocations.get_mut(&inv_id).unwrap();
+        inv.setup_refs = updated_setup_refs;
         inv.test_id = Some(test_id);
         let test = self.tests.get_mut(&test_id).unwrap();
         test.test_id = Some(inv_id);
@@ -497,14 +511,35 @@ impl Model {
                     }
                 }
             } else if inv.has_param(name) {
+                let canonical = inv.to_param_name(name).ok().map(|s| s.to_owned());
                 inv.set(name, value, true)?;
+                inv.setup_refs.shift_remove(name);
+                if let Some(canonical) = canonical {
+                    inv.setup_refs.shift_remove(&canonical);
+                }
             } else {
-                if let Some(tid) = inv.test_id {
+                let tid = inv.test_id;
+                let mut canonical_method_param = None;
+                if let Some(tid) = tid {
                     if let Some(test) = self.tests.get_mut(&tid) {
+                        if test.has_param(name) {
+                            canonical_method_param =
+                                test.to_param_name(name).ok().map(|s| s.to_owned());
+                        }
                         test.set(name, value, true)?;
                     } else {
                         bail!("Something has gone wrong, no test exists with ID '{}', it was referened by this test invocation: \n{:?}", id, inv);
                     }
+                }
+                let inv = self.test_invocations.get_mut(&id).unwrap();
+                inv.setup_refs.shift_remove(name);
+                if let (Some(tid), Some(canonical)) = (tid, canonical_method_param) {
+                    let test = &self.tests[&tid];
+                    inv.setup_refs.retain(|k, _| {
+                        inv.definition.params.contains_key(k)
+                            || !test.has_param(k)
+                            || test.to_param_name(k).ok() != Some(canonical.as_str())
+                    });
                 }
             }
             return Ok(());
@@ -546,6 +581,91 @@ impl Model {
         }
     }
 
+    /// Set a typed setupRef attribute (or list containing setupRefs) on a test, invocation, or
+    /// collection item. Only supported when rendering for V93KSMT8.
+    pub fn set_test_setup_ref_attr(
+        &mut self,
+        id: usize,
+        name: &str,
+        value: SetupRefValue,
+        allow_missing: bool,
+    ) -> Result<()> {
+        if self.tester != SupportedTester::V93KSMT8 {
+            bail!(
+                "SetupRef values are only supported when rendering for V93KSMT8 (attribute '{}' on target '{}')",
+                name,
+                self.tester
+            );
+        }
+        if self.test_invocations.contains_key(&id) {
+            let tid = self.test_invocations[&id].test_id;
+            let attached_test = match tid {
+                Some(tid) => match self.tests.get(&tid) {
+                    Some(test) => Some(test),
+                    None => {
+                        let inv = &self.test_invocations[&id];
+                        bail!("Something has gone wrong, no test exists with ID '{}', it was referened by this test invocation: \n{:?}", id, inv);
+                    }
+                },
+                None => None,
+            };
+            let inv = self.test_invocations.get_mut(&id).unwrap();
+            inv.set_invocation_setup_ref(name, value, attached_test)?;
+            return Ok(());
+        }
+        if self.tests.contains_key(&id) {
+            let test = self.tests.get_mut(&id).unwrap();
+            test.set_setup_ref(name, value, allow_missing)?;
+            return Ok(());
+        }
+        if self.test_collection_items.contains_key(&id) {
+            let item = self.test_collection_items.get_mut(&id).unwrap();
+            item.set_setup_ref(name, value, allow_missing)?;
+            return Ok(());
+        }
+        bail!(
+            "Something has gone wrong, no test or invocation exists with ID '{}'",
+            id
+        )
+    }
+
+    /// Validate that no typed setupRef values or parameters are present when targeting a
+    /// renderer that cannot consume them.
+    pub fn validate_setup_refs_for_target(&self) -> Result<()> {
+        if self.tester == SupportedTester::V93KSMT8 {
+            return Ok(());
+        }
+        for inv in self.test_invocations.values() {
+            if inv.has_setup_ref_usage() {
+                bail!(
+                    "SetupRef values on test invocation '{}' are only supported when rendering for V93KSMT8 (target '{}')",
+                    inv.name,
+                    self.tester
+                );
+            }
+        }
+        for test in self.tests.values() {
+            if test.has_setup_ref_usage() {
+                bail!(
+                    "SetupRef values on test '{}' are only supported when rendering for V93KSMT8 (target '{}')",
+                    test.name,
+                    self.tester
+                );
+            }
+        }
+        for item in self.test_collection_items.values() {
+            if item.has_setup_ref_usage() {
+                bail!(
+                    "SetupRef values on collection item '{}[{}]' are only supported when rendering for V93KSMT8 (target '{}')",
+                    item.collection_name,
+                    item.instance_id,
+                    self.tester
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn add_test_collection_item(
         &mut self,
         parent_id: usize,
@@ -569,10 +689,19 @@ impl Model {
                 .collection_defs
                 .get(collection_name)
                 .cloned();
+            let meta = test
+                .definition
+                .collection_setup_ref_meta
+                .get(collection_name)
+                .cloned();
             let item = match schema {
-                Some(schema) => {
-                    TestCollectionItem::from_collection(item_id, parent_id, instance_id, &schema)
-                }
+                Some(schema) => TestCollectionItem::from_collection_with_meta(
+                    item_id,
+                    parent_id,
+                    instance_id,
+                    &schema,
+                    meta.as_ref(),
+                ),
                 None if allow_missing => TestCollectionItem::unavailable(
                     item_id,
                     parent_id,
@@ -599,10 +728,22 @@ impl Model {
             } else {
                 None
             };
+            let meta = if parent.available {
+                parent
+                    .collection_setup_ref_meta
+                    .get(collection_name)
+                    .cloned()
+            } else {
+                None
+            };
             let item = match schema {
-                Some(schema) => {
-                    TestCollectionItem::from_collection(item_id, parent_id, instance_id, &schema)
-                }
+                Some(schema) => TestCollectionItem::from_collection_with_meta(
+                    item_id,
+                    parent_id,
+                    instance_id,
+                    &schema,
+                    meta.as_ref(),
+                ),
                 None if allow_missing || !parent.available => TestCollectionItem::unavailable(
                     item_id,
                     parent_id,

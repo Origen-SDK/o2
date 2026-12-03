@@ -1,6 +1,6 @@
 use super::src_caller_meta;
 use super::Test;
-use super::{to_limit_param_value, to_param_value};
+use super::{set_attr_from_py, to_limit_param_value};
 use crate::prog_gen::flow_options;
 use origen_metal::prog_gen::{flow_api, Limit, LimitSelector, ParamValue, SupportedTester};
 use origen_metal::Result;
@@ -73,20 +73,41 @@ impl TestInvocation {
 
     fn __setattr__(&mut self, name: &str, value: &PyAny) -> PyResult<()> {
         // Specials for platform specific attributes
-        if name == "test_method"
-            && (self.tester == SupportedTester::V93KSMT7
-                || self.tester == SupportedTester::V93KSMT8
-                || self.tester == SupportedTester::V93K)
-        {
+        if name == "test_method" && self.is_v93k() {
             let test = value.extract::<Test>()?;
             return self.set_test_obj(test);
         }
-        self.set_attr(name, to_param_value(value)?, false)?;
+        set_attr_from_py(self.id, name, Some(value), false)?;
+        Ok(())
+    }
+
+    #[pyo3(name = "set_attr", signature=(name, value=None, allow_missing=false))]
+    pub fn py_set_attr(
+        &mut self,
+        name: &str,
+        value: Option<&PyAny>,
+        allow_missing: bool,
+    ) -> PyResult<()> {
+        if name == "test_method" && self.is_v93k() {
+            if let Some(v) = value {
+                if let Ok(test) = v.extract::<Test>() {
+                    return self.set_test_obj(test);
+                }
+            }
+        }
+        set_attr_from_py(self.id, name, value, allow_missing)?;
         Ok(())
     }
 }
 
 impl TestInvocation {
+    fn is_v93k(&self) -> bool {
+        matches!(
+            self.tester,
+            SupportedTester::V93KSMT7 | SupportedTester::V93KSMT8 | SupportedTester::V93K
+        )
+    }
+
     pub fn new(
         name: String,
         tester: SupportedTester,
@@ -133,7 +154,7 @@ impl TestInvocation {
                         } else if name == "hi_limit" {
                             t.set_hi_limit(v)?;
                         } else {
-                            t.set_attr(&name, to_param_value(v)?, allow_missing)?;
+                            set_attr_from_py(t.id, &name, Some(v), allow_missing)?;
                         }
                     }
                 } else {

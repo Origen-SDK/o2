@@ -1,4 +1,4 @@
-use crate::prog_gen::{to_param_value, Test, TestInvocation};
+use crate::prog_gen::{set_attr_from_py, Test, TestInvocation};
 use origen_metal::prog_gen::{ParamValue, SupportedTester};
 use pyo3::types::PyDict;
 use pyo3::{exceptions, prelude::*};
@@ -63,7 +63,7 @@ impl V93K {
         if let Some(kwargs) = kwargs {
             for (k, v) in kwargs {
                 if let Ok(name) = k.extract::<String>() {
-                    t.set_attr(&name, to_param_value(v)?, allow_missing)?;
+                    set_attr_from_py(t.id, &name, Some(v), allow_missing)?;
                 } else {
                     return Err(PyErr::new::<exceptions::PyRuntimeError, _>(format!(
                         "Illegal attribute name type '{}', should be a String",

@@ -1,6 +1,6 @@
 use super::template_loader::{TestTemplate, TestTemplateCollection, TestTemplateParameter};
 use super::Model;
-use super::{Constraint, Limit, ParamType, ParamValue};
+use super::{Constraint, Limit, ParamType, ParamValue, SetupRefListItem, SetupRefValue};
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::Result;
 use indexmap::{IndexMap, IndexSet};
@@ -27,6 +27,21 @@ pub struct TestCollection {
     pub collections: IndexMap<String, TestCollection>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CollectionSetupRefMeta {
+    pub(crate) setup_ref_params: IndexSet<String>,
+    pub(crate) default_setup_refs: IndexMap<String, SetupRefValue>,
+    pub(crate) collections: IndexMap<String, CollectionSetupRefMeta>,
+}
+
+impl CollectionSetupRefMeta {
+    pub fn has_setup_ref_usage(&self) -> bool {
+        !self.setup_ref_params.is_empty()
+            || !self.default_setup_refs.is_empty()
+            || self.collections.values().any(Self::has_setup_ref_usage)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TestCollectionItem {
     pub id: usize,
@@ -41,6 +56,14 @@ pub struct TestCollectionItem {
     pub constraints: IndexMap<String, Vec<Constraint>>,
     pub collection_defs: IndexMap<String, TestCollection>,
     pub collections: IndexMap<String, Vec<usize>>,
+    #[serde(skip)]
+    pub(crate) setup_ref_params: IndexSet<String>,
+    #[serde(skip)]
+    pub(crate) setup_refs: IndexMap<String, SetupRefValue>,
+    #[serde(skip)]
+    pub(crate) default_setup_refs: IndexMap<String, SetupRefValue>,
+    #[serde(skip)]
+    pub(crate) collection_setup_ref_meta: IndexMap<String, CollectionSetupRefMeta>,
     _private: (),
 }
 
@@ -69,6 +92,7 @@ pub struct Test {
     /// otherwise left out unless all defaults are rendered, see render_default(). It only
     /// affects rendering and is not serialized.
     pub render_defaults: IndexSet<String>,
+    pub(crate) setup_refs: IndexMap<String, SetupRefValue>,
     pub collections: IndexMap<String, Vec<usize>>,
     pub tester: SupportedTester,
     pub class_name: Option<String>,
@@ -99,6 +123,12 @@ pub struct TestDefinition {
     pub aliases: IndexMap<String, String>,
     pub constraints: IndexMap<String, Vec<Constraint>>,
     pub collection_defs: IndexMap<String, TestCollection>,
+    #[serde(skip)]
+    pub(crate) setup_ref_params: IndexSet<String>,
+    #[serde(skip)]
+    pub(crate) default_setup_refs: IndexMap<String, SetupRefValue>,
+    #[serde(skip)]
+    pub(crate) collection_setup_ref_meta: IndexMap<String, CollectionSetupRefMeta>,
 }
 
 impl serde::Serialize for Test {
@@ -187,8 +217,28 @@ impl TestCollection {
         template: &TestTemplateCollection,
         owner_name: &str,
     ) -> Result<()> {
+        let mut candidate = self.clone();
+        let meta = candidate.import_test_template_with_meta(template, owner_name)?;
+        if meta.has_setup_ref_usage() {
+            bail!(
+                "Collection '{}' in '{}' uses SetupRef parameters or defaults that cannot be represented by TestCollection::import_test_template; use TestCollection::import_test_template_with_meta and TestCollectionItem::from_collection_with_meta instead",
+                self.name,
+                owner_name
+            );
+        }
+        *self = candidate;
+        Ok(())
+    }
+
+    pub fn import_test_template_with_meta(
+        &mut self,
+        template: &TestTemplateCollection,
+        owner_name: &str,
+    ) -> Result<CollectionSetupRefMeta> {
+        let mut meta = CollectionSetupRefMeta::default();
         if let Some(params) = &template.parameters {
             let mut values = IndexMap::new();
+            let mut setup_refs = IndexMap::new();
             for (name, param) in params {
                 import_template_parameter(
                     name,
@@ -197,6 +247,9 @@ impl TestCollection {
                     &mut self.params,
                     &mut values,
                     &mut self.default_values,
+                    &mut meta.setup_ref_params,
+                    &mut setup_refs,
+                    &mut meta.default_setup_refs,
                     &mut self.aliases,
                     &mut self.constraints,
                 )?;
@@ -205,11 +258,16 @@ impl TestCollection {
         if let Some(collections) = &template.collections {
             for (name, collection) in collections {
                 let mut c = TestCollection::new(name);
-                c.import_test_template(collection, owner_name)?;
+                let child_meta = c.import_test_template_with_meta(collection, owner_name)?;
                 self.collections.insert(name.to_owned(), c);
+                if child_meta.has_setup_ref_usage() {
+                    meta.collections.insert(name.to_owned(), child_meta);
+                } else {
+                    meta.collections.shift_remove(name);
+                }
             }
         }
-        Ok(())
+        Ok(meta)
     }
 }
 
@@ -220,6 +278,21 @@ impl TestCollectionItem {
         instance_id: &str,
         collection: &TestCollection,
     ) -> Self {
+        Self::from_collection_with_meta(id, parent_id, instance_id, collection, None)
+    }
+
+    pub fn from_collection_with_meta(
+        id: usize,
+        parent_id: usize,
+        instance_id: &str,
+        collection: &TestCollection,
+        meta: Option<&CollectionSetupRefMeta>,
+    ) -> Self {
+        let setup_ref_params = meta.map(|m| m.setup_ref_params.clone()).unwrap_or_default();
+        let default_setup_refs = meta
+            .map(|m| m.default_setup_refs.clone())
+            .unwrap_or_default();
+        let collection_setup_ref_meta = meta.map(|m| m.collections.clone()).unwrap_or_default();
         Self {
             id,
             parent_id,
@@ -233,6 +306,10 @@ impl TestCollectionItem {
             constraints: collection.constraints.clone(),
             collection_defs: collection.collections.clone(),
             collections: IndexMap::new(),
+            setup_ref_params,
+            setup_refs: default_setup_refs.clone(),
+            default_setup_refs,
+            collection_setup_ref_meta,
             _private: (),
         }
     }
@@ -256,8 +333,77 @@ impl TestCollectionItem {
             constraints: IndexMap::new(),
             collection_defs: IndexMap::new(),
             collections: IndexMap::new(),
+            setup_ref_params: IndexSet::new(),
+            setup_refs: IndexMap::new(),
+            default_setup_refs: IndexMap::new(),
+            collection_setup_ref_meta: IndexMap::new(),
             _private: (),
         }
+    }
+
+    pub fn setup_refs(&self) -> &IndexMap<String, SetupRefValue> {
+        &self.setup_refs
+    }
+
+    pub(crate) fn has_setup_ref_usage(&self) -> bool {
+        !self.setup_refs.is_empty()
+            || !self.setup_ref_params.is_empty()
+            || !self.default_setup_refs.is_empty()
+            || self
+                .collection_setup_ref_meta
+                .values()
+                .any(CollectionSetupRefMeta::has_setup_ref_usage)
+    }
+
+    pub fn get_setup_ref(&self, param_name_or_alias: &str) -> Result<Option<&SetupRefValue>> {
+        if !self.has_param(param_name_or_alias) {
+            if let Some(value) = self.setup_refs.get(param_name_or_alias) {
+                return Ok(Some(value));
+            }
+        }
+        let param_name = self.to_param_name(param_name_or_alias)?;
+        Ok(self.setup_refs.get(param_name))
+    }
+
+    pub fn set_setup_ref(
+        &mut self,
+        param_name_or_alias: &str,
+        value: SetupRefValue,
+        _allow_missing: bool,
+    ) -> Result<()> {
+        if !self.available {
+            return Ok(());
+        }
+        if !self.has_param(param_name_or_alias) {
+            self.add_group_param(param_name_or_alias);
+        }
+        if !self.has_param(param_name_or_alias) {
+            validate_setup_ref_attr(param_name_or_alias)?;
+            let value = validate_untyped_setup_ref_value(value)?;
+            self.values.shift_remove(param_name_or_alias);
+            self.setup_refs
+                .insert(param_name_or_alias.to_owned(), value);
+            return Ok(());
+        }
+        let param_name = self.to_param_name(param_name_or_alias)?.to_owned();
+        let kind = self.get_type(&param_name)?.clone();
+        let is_setup_ref_param = self.setup_ref_params.contains(&param_name);
+        let owner_desc = format!(
+            "collection item '{}[{}]'",
+            self.collection_name, self.instance_id
+        );
+        let coerced = validate_setup_ref_value_for_param(
+            &param_name,
+            param_name_or_alias,
+            &kind,
+            is_setup_ref_param,
+            self.constraints.get(&param_name),
+            value,
+            &owner_desc,
+        )?;
+        self.values.shift_remove(&param_name);
+        self.setup_refs.insert(param_name, coerced);
+        Ok(())
     }
 
     pub fn set(
@@ -272,10 +418,35 @@ impl TestCollectionItem {
         if !self.has_param(param_name_or_alias) {
             self.add_group_param(param_name_or_alias);
         }
-        if allow_missing && !self.has_param(param_name_or_alias) {
-            return Ok(());
+        if !self.has_param(param_name_or_alias) {
+            if value.is_none() && self.setup_refs.shift_remove(param_name_or_alias).is_some() {
+                return Ok(());
+            }
+            if allow_missing {
+                return Ok(());
+            }
         }
         let param_name = { self.to_param_name(param_name_or_alias)?.to_owned() };
+        if self.setup_ref_params.contains(&param_name) {
+            return match value {
+                Some(ParamValue::String(s)) => {
+                    let sr = SetupRefValue::setup_ref(s)?;
+                    self.set_setup_ref(&param_name, sr, allow_missing)
+                }
+                Some(other) => bail!(
+                    "The type of the given value for '{}' in collection item '{}[{}]' does not match the required type: expected SetupRef, given {:?}",
+                    param_name,
+                    self.collection_name,
+                    self.instance_id,
+                    other
+                ),
+                None => {
+                    self.values.shift_remove(&param_name);
+                    self.setup_refs.shift_remove(&param_name);
+                    Ok(())
+                }
+            };
+        }
         let kind = self.get_type(&param_name)?;
         if let Some(value) = value {
             let value = coerce_param_value(kind, value)?;
@@ -293,7 +464,8 @@ impl TestCollectionItem {
                         }
                     }
                 }
-                self.values.insert(param_name, value);
+                self.values.insert(param_name.clone(), value);
+                self.setup_refs.shift_remove(&param_name);
                 Ok(())
             } else {
                 bail!(
@@ -307,6 +479,7 @@ impl TestCollectionItem {
             }
         } else {
             self.values.shift_remove(&param_name);
+            self.setup_refs.shift_remove(&param_name);
             Ok(())
         }
     }
@@ -344,11 +517,21 @@ impl TestCollectionItem {
         let kind = definition.params[&field].clone();
         let default = definition.default_values.get(&field).cloned();
         let constraints = definition.constraints.get(&field).cloned();
+        let group_meta = self.collection_setup_ref_meta.get(group);
+        let is_setup_ref = group_meta.is_some_and(|m| m.setup_ref_params.contains(&field));
+        let default_setup_ref = group_meta.and_then(|m| m.default_setup_refs.get(&field).cloned());
         self.params.insert(param_name.clone(), kind);
         // Like other defaults, a value equal to it is not written, but no value is written
         // for a field which is not set
         if let Some(default) = default {
             self.default_values.insert(param_name.clone(), default);
+        }
+        if is_setup_ref {
+            self.setup_ref_params.insert(param_name.clone());
+        }
+        if let Some(default_setup_ref) = default_setup_ref {
+            self.default_setup_refs
+                .insert(param_name.clone(), default_setup_ref);
         }
         if let Some(constraints) = constraints {
             self.constraints.insert(param_name.clone(), constraints);
@@ -398,6 +581,7 @@ impl Test {
             definition: Arc::new(TestDefinition::default()),
             values: IndexMap::new(),
             render_defaults: IndexSet::new(),
+            setup_refs: IndexMap::new(),
             collections: IndexMap::new(),
             tester: tester,
             class_name: None,
@@ -430,6 +614,21 @@ impl Test {
         SortedParams::new(&self)
     }
 
+    pub fn setup_refs(&self) -> &IndexMap<String, SetupRefValue> {
+        &self.setup_refs
+    }
+
+    pub(crate) fn has_setup_ref_usage(&self) -> bool {
+        !self.setup_refs.is_empty()
+            || !self.definition.setup_ref_params.is_empty()
+            || !self.definition.default_setup_refs.is_empty()
+            || self
+                .definition
+                .collection_setup_ref_meta
+                .values()
+                .any(CollectionSetupRefMeta::has_setup_ref_usage)
+    }
+
     /// Applies the values read from a test template file (e.g. JSON) to the current test object
     pub fn import_test_template(&mut self, test_template: &TestTemplate) -> Result<()> {
         self.class_name = test_template.class_name.to_owned();
@@ -443,6 +642,9 @@ impl Test {
                     &mut definition.params,
                     &mut self.values,
                     &mut definition.default_values,
+                    &mut definition.setup_ref_params,
+                    &mut self.setup_refs,
+                    &mut definition.default_setup_refs,
                     &mut definition.aliases,
                     &mut definition.constraints,
                 )?;
@@ -451,31 +653,49 @@ impl Test {
         if let Some(collections) = &test_template.collections {
             for (name, collection) in collections {
                 let mut c = TestCollection::new(name);
-                c.import_test_template(collection, &self.name)?;
-                self.definition_mut()
-                    .collection_defs
-                    .insert(name.to_owned(), c);
+                let child_meta = c.import_test_template_with_meta(collection, &self.name)?;
+                let definition = self.definition_mut();
+                definition.collection_defs.insert(name.to_owned(), c);
+                if child_meta.has_setup_ref_usage() {
+                    definition
+                        .collection_setup_ref_meta
+                        .insert(name.to_owned(), child_meta);
+                } else {
+                    definition.collection_setup_ref_meta.shift_remove(name);
+                }
             }
         }
         if let Some(params) = &test_template.parameter_list {
             for (name, type_str) in params {
-                match ParamType::from_str(&type_str) {
-                    Err(msg) => {
-                        bail!(
-                            "{} (for parameter '{}' in test template '{}')",
-                            msg,
-                            name,
-                            &self.name
-                        )
-                    }
-                    Ok(t) => {
-                        let definition: &mut TestDefinition = self.definition_mut();
-                        definition.params.insert(name.to_string(), t);
-                        let clean_name = clean(name);
-                        if &clean_name != name {
-                            definition.aliases.insert(clean_name, name.to_owned());
+                let (t, is_setup_ref) = if is_setup_ref_type_name(type_str) {
+                    (ParamType::String, true)
+                } else {
+                    match ParamType::from_str(&type_str) {
+                        Err(msg) => {
+                            bail!(
+                                "{} (for parameter '{}' in test template '{}')",
+                                msg,
+                                name,
+                                &self.name
+                            )
                         }
+                        Ok(t) => (t, false),
                     }
+                };
+                let definition: &mut TestDefinition = self.definition_mut();
+                definition.params.insert(name.to_string(), t);
+                if is_setup_ref {
+                    definition.setup_ref_params.insert(name.to_string());
+                } else {
+                    definition.setup_ref_params.shift_remove(name);
+                    definition.default_setup_refs.shift_remove(name);
+                }
+                let clean_name = clean(name);
+                if &clean_name != name {
+                    definition.aliases.insert(clean_name, name.to_owned());
+                }
+                if !is_setup_ref {
+                    self.setup_refs.shift_remove(name);
                 }
             }
         }
@@ -493,21 +713,35 @@ impl Test {
         if let Some(values) = &test_template.values {
             for (name, value) in values {
                 let param_name = { self.to_param_name(name)?.to_owned() };
-                let v = import_value(self.get_type(&param_name)?, name, &self.name, value)?;
-                self.values.insert(param_name, v);
+                if self.definition.setup_ref_params.contains(&param_name) {
+                    let sr = import_setup_ref_value(name, &self.name, value)?;
+                    self.values.shift_remove(&param_name);
+                    self.setup_refs.insert(param_name, sr);
+                } else {
+                    let v = import_value(self.get_type(&param_name)?, name, &self.name, value)?;
+                    self.setup_refs.shift_remove(&param_name);
+                    self.values.insert(param_name, v);
+                }
             }
         }
         if let Some(accepted_values) = &test_template.accepted_values {
             for (name, accepted_values) in accepted_values {
                 let param_name = { self.to_param_name(name)?.to_owned() };
                 let mut values: Vec<ParamValue> = vec![];
-                for value in accepted_values {
-                    values.push(import_value(
-                        self.get_type(&param_name)?,
-                        name,
-                        &self.name,
-                        value,
-                    )?);
+                if self.definition.setup_ref_params.contains(&param_name) {
+                    for value in accepted_values {
+                        let sr = import_setup_ref_string(name, &self.name, value)?;
+                        values.push(ParamValue::String(sr));
+                    }
+                } else {
+                    for value in accepted_values {
+                        values.push(import_value(
+                            self.get_type(&param_name)?,
+                            name,
+                            &self.name,
+                            value,
+                        )?);
+                    }
                 }
                 self.definition_mut()
                     .constraints
@@ -528,10 +762,34 @@ impl Test {
         value: Option<ParamValue>,
         allow_mising: bool,
     ) -> Result<()> {
-        if allow_mising && !self.has_param(param_name_or_alias) {
-            return Ok(());
+        if !self.has_param(param_name_or_alias) {
+            if value.is_none() && self.setup_refs.shift_remove(param_name_or_alias).is_some() {
+                return Ok(());
+            }
+            if allow_mising {
+                return Ok(());
+            }
         }
         let param_name = { self.to_param_name(param_name_or_alias)?.to_owned() };
+        if self.definition.setup_ref_params.contains(&param_name) {
+            return match value {
+                Some(ParamValue::String(s)) => {
+                    let sr = SetupRefValue::setup_ref(s)?;
+                    self.set_setup_ref(&param_name, sr, allow_mising)
+                }
+                Some(other) => bail!(
+                    "The type of the given value for '{}' in test '{}' does not match the required type: expected SetupRef, given {:?}",
+                    param_name,
+                    &self.name,
+                    other
+                ),
+                None => {
+                    self.values.shift_remove(&param_name);
+                    self.setup_refs.shift_remove(&param_name);
+                    Ok(())
+                }
+            };
+        }
         let kind = self.get_type(&param_name)?;
         if let Some(value) = value {
             let value = coerce_param_value(kind, value)?;
@@ -548,13 +806,15 @@ impl Test {
                         }
                     }
                 }
-                self.values.insert(param_name, value);
+                self.values.insert(param_name.clone(), value);
+                self.setup_refs.shift_remove(&param_name);
                 Ok(())
             } else {
                 bail!("The type of the given value for '{}' in test '{}' does not match the required type: expected {:?}, given {:?}", param_name, &self.name, kind, value)
             }
         } else {
             self.values.shift_remove(&param_name);
+            self.setup_refs.shift_remove(&param_name);
             Ok(())
         }
     }
@@ -563,6 +823,163 @@ impl Test {
     pub fn get(&self, param_name_or_alias: &str) -> Result<Option<&ParamValue>> {
         let param_name = self.to_param_name(param_name_or_alias)?;
         Ok(self.values.get(param_name))
+    }
+
+    /// Get a typed setupRef value assigned to the given attribute (or alias).
+    pub fn get_setup_ref(&self, param_name_or_alias: &str) -> Result<Option<&SetupRefValue>> {
+        if !self.has_param(param_name_or_alias) {
+            if let Some(value) = self.setup_refs.get(param_name_or_alias) {
+                return Ok(Some(value));
+            }
+        }
+        let param_name = self.to_param_name(param_name_or_alias)?;
+        Ok(self.setup_refs.get(param_name))
+    }
+
+    /// Assign a typed setupRef value (or list containing setupRefs) on a test method.
+    pub fn set_setup_ref(
+        &mut self,
+        param_name_or_alias: &str,
+        value: SetupRefValue,
+        _allow_missing: bool,
+    ) -> Result<()> {
+        if !self.has_param(param_name_or_alias) {
+            validate_setup_ref_attr(param_name_or_alias)?;
+            let value = validate_untyped_setup_ref_value(value)?;
+            self.values.shift_remove(param_name_or_alias);
+            self.setup_refs
+                .insert(param_name_or_alias.to_owned(), value);
+            return Ok(());
+        }
+        let param_name = self.to_param_name(param_name_or_alias)?.to_owned();
+        let kind = self.get_type(&param_name)?.clone();
+        let is_setup_ref_param = self.definition.setup_ref_params.contains(&param_name);
+        let owner_desc = format!("test '{}'", &self.name);
+        let coerced = validate_setup_ref_value_for_param(
+            &param_name,
+            param_name_or_alias,
+            &kind,
+            is_setup_ref_param,
+            self.definition.constraints.get(&param_name),
+            value,
+            &owner_desc,
+        )?;
+        self.values.shift_remove(&param_name);
+        self.setup_refs.insert(param_name, coerced);
+        Ok(())
+    }
+
+    /// Assign a first-class setupRef(...) attribute on a test invocation (e.g. SMT8 test suite).
+    /// Exact parameter keys in the invocation template are type-checked normally (rejecting
+    /// non-string/reference fields such as `bypass` and the suite's own `name`), while arbitrary
+    /// attribute names (including dotted names like `measurement.operatingSequence` or
+    /// `custom.nested.ref`) are stored verbatim without template alias rewriting.
+    /// If an attached test method defines a matching parameter, the value is also validated
+    /// against that parameter's declared type and constraints while keeping suite-local precedence.
+    pub(crate) fn set_invocation_setup_ref(
+        &mut self,
+        name: &str,
+        value: SetupRefValue,
+        attached_test: Option<&Test>,
+    ) -> Result<()> {
+        if name.eq_ignore_ascii_case("name") || name.eq_ignore_ascii_case("tname") {
+            bail!(
+                "Cannot assign a setupRef value to test suite attribute '{}'",
+                name
+            );
+        }
+        if TEST_NUMBER_ALIASES.contains(&name.to_lowercase().as_str()) {
+            bail!(
+                "Cannot assign a setupRef value to test number attribute '{}'",
+                name
+            );
+        }
+        if self.definition.params.contains_key(name) {
+            let kind = self.get_type(name)?.clone();
+            let is_setup_ref_param = self.definition.setup_ref_params.contains(name);
+            let owner_desc = format!("test '{}'", &self.name);
+            let coerced = validate_setup_ref_value_for_param(
+                name,
+                name,
+                &kind,
+                is_setup_ref_param,
+                self.definition.constraints.get(name),
+                value,
+                &owner_desc,
+            )?;
+            self.values.shift_remove(name);
+            self.setup_refs.shift_remove(name);
+            self.setup_refs.insert(name.to_owned(), coerced);
+            Ok(())
+        } else {
+            validate_setup_ref_attr(name)?;
+            let (key, coerced) = if let Some(test) = attached_test {
+                let coerced = test.validate_override_setup_ref(name, value)?;
+                let key = if test.has_param(name) {
+                    test.to_param_name(name)?.to_owned()
+                } else {
+                    name.to_owned()
+                };
+                (key, coerced)
+            } else {
+                (name.to_owned(), validate_untyped_setup_ref_value(value)?)
+            };
+            self.setup_refs.shift_remove(&key);
+            self.setup_refs.insert(key, coerced);
+            Ok(())
+        }
+    }
+
+    /// Validate a suite-level setupRef override against this test method's parameter schema
+    /// if a matching parameter exists.
+    pub(crate) fn validate_override_setup_ref(
+        &self,
+        name: &str,
+        value: SetupRefValue,
+    ) -> Result<SetupRefValue> {
+        if self.has_param(name) {
+            let param_name = self.to_param_name(name)?.to_owned();
+            let kind = self.get_type(&param_name)?.clone();
+            let is_setup_ref_param = self.definition.setup_ref_params.contains(&param_name);
+            let owner_desc = format!("test '{}'", &self.name);
+            validate_setup_ref_value_for_param(
+                &param_name,
+                name,
+                &kind,
+                is_setup_ref_param,
+                self.definition.constraints.get(&param_name),
+                value,
+                &owner_desc,
+            )
+        } else {
+            validate_untyped_setup_ref_value(value)
+        }
+    }
+
+    /// Re-validate any non-invocation setupRef overrides already set on this invocation
+    /// against a test method's parameter schema, returning the coerced entries without
+    /// mutating either object so callers can fail atomically before linking.
+    pub(crate) fn prepare_invocation_setup_refs_for_test(
+        &self,
+        test: &Test,
+    ) -> Result<IndexMap<String, SetupRefValue>> {
+        let mut updated: IndexMap<String, SetupRefValue> = IndexMap::new();
+        for (name, value) in &self.setup_refs {
+            if self.definition.params.contains_key(name) {
+                updated.shift_remove(name);
+                updated.insert(name.clone(), value.clone());
+            } else {
+                let coerced = test.validate_override_setup_ref(name, value.clone())?;
+                let key = if test.has_param(name) {
+                    test.to_param_name(name)?.to_owned()
+                } else {
+                    name.clone()
+                };
+                updated.shift_remove(&key);
+                updated.insert(key, coerced);
+            }
+        }
+        Ok(updated)
     }
 
     /// Returns the type of the given parameter name (or alias), returns an error if the
@@ -702,10 +1119,14 @@ fn import_template_parameter(
     params: &mut IndexMap<String, ParamType>,
     values: &mut IndexMap<String, ParamValue>,
     default_values: &mut IndexMap<String, ParamValue>,
+    setup_ref_params: &mut IndexSet<String>,
+    setup_refs: &mut IndexMap<String, SetupRefValue>,
+    default_setup_refs: &mut IndexMap<String, SetupRefValue>,
     aliases: &mut IndexMap<String, String>,
     constraints: &mut IndexMap<String, Vec<Constraint>>,
 ) -> Result<()> {
-    let kind = match &param.kind {
+    let (kind, is_setup_ref) = match &param.kind {
+        Some(k) if is_setup_ref_type_name(k) => (ParamType::String, true),
         Some(k) => match ParamType::from_str(k) {
             Err(msg) => {
                 bail!(
@@ -715,11 +1136,20 @@ fn import_template_parameter(
                     owner_name
                 )
             }
-            Ok(t) => t,
+            Ok(t) => (t, false),
         },
-        None => ParamType::String,
+        None => (ParamType::String, false),
     };
     params.insert(name.to_owned(), kind.clone());
+    if is_setup_ref {
+        setup_ref_params.insert(name.to_owned());
+        values.shift_remove(name);
+        default_values.shift_remove(name);
+    } else {
+        setup_ref_params.shift_remove(name);
+        setup_refs.shift_remove(name);
+        default_setup_refs.shift_remove(name);
+    }
     let clean_name = clean(name);
     if &clean_name != name {
         aliases.insert(clean_name, name.to_owned());
@@ -730,18 +1160,232 @@ fn import_template_parameter(
         }
     }
     if let Some(value) = &param.value {
-        let v = import_value(&kind, name, owner_name, value)?;
-        values.insert(name.to_owned(), v.clone());
-        default_values.insert(name.to_owned(), v);
+        if is_setup_ref {
+            let v = import_setup_ref_value(name, owner_name, value)?;
+            setup_refs.insert(name.to_owned(), v.clone());
+            default_setup_refs.insert(name.to_owned(), v);
+        } else {
+            let v = import_value(&kind, name, owner_name, value)?;
+            values.insert(name.to_owned(), v.clone());
+            default_values.insert(name.to_owned(), v);
+        }
     }
     if let Some(accepted_values) = &param.accepted_values {
         let mut accepted: Vec<ParamValue> = vec![];
-        for value in accepted_values {
-            accepted.push(import_value(&kind, name, owner_name, value)?);
+        if is_setup_ref {
+            for value in accepted_values {
+                let sr = import_setup_ref_string(name, owner_name, value)?;
+                accepted.push(ParamValue::String(sr));
+            }
+        } else {
+            for value in accepted_values {
+                accepted.push(import_value(&kind, name, owner_name, value)?);
+            }
         }
         constraints.insert(name.to_owned(), vec![Constraint::In(accepted)]);
     }
     Ok(())
+}
+
+fn is_setup_ref_type_name(s: &str) -> bool {
+    s.trim().to_ascii_lowercase().replace('_', "") == "setupref"
+}
+
+fn import_setup_ref_string(
+    name: &str,
+    owner_name: &str,
+    value: &serde_json::Value,
+) -> Result<String> {
+    match value {
+        serde_json::Value::String(x) => {
+            validate_setup_ref(x)?;
+            Ok(x.to_owned())
+        }
+        _ => bail!(
+            "Value given for '{}' in test '{}' is not a setupRef string: '{:?}'",
+            name,
+            owner_name,
+            value
+        ),
+    }
+}
+
+fn import_setup_ref_value(
+    name: &str,
+    owner_name: &str,
+    value: &serde_json::Value,
+) -> Result<SetupRefValue> {
+    let s = import_setup_ref_string(name, owner_name, value)?;
+    SetupRefValue::setup_ref(s)
+}
+
+fn validate_setup_ref(reference: &str) -> Result<()> {
+    if !crate::prog_gen::is_dotted_identifier(reference) {
+        bail!(
+            "Invalid setupRef target '{}': must be a dotted identifier",
+            reference
+        );
+    }
+    Ok(())
+}
+
+fn validate_setup_ref_attr(name: &str) -> Result<()> {
+    if !crate::prog_gen::is_dotted_identifier(name) {
+        bail!(
+            "Invalid setupRef attribute name '{}': must be a dotted identifier",
+            name
+        );
+    }
+    Ok(())
+}
+
+fn validate_untyped_setup_ref_value(value: SetupRefValue) -> Result<SetupRefValue> {
+    match &value {
+        SetupRefValue::Single(sr) => validate_setup_ref(sr.reference())?,
+        SetupRefValue::List(items) => {
+            for item in items {
+                match item {
+                    SetupRefListItem::SetupRef(sr) => validate_setup_ref(sr.reference())?,
+                    SetupRefListItem::Param(ParamValue::List(_)) => {
+                        bail!("Nested parameter lists are not supported")
+                    }
+                    SetupRefListItem::Param(_) => {}
+                }
+            }
+        }
+    }
+    Ok(value)
+}
+
+fn check_setup_ref_constraints(
+    param_name_or_alias: &str,
+    is_setup_ref_param: bool,
+    constraints: Option<&Vec<Constraint>>,
+    value: &SetupRefValue,
+    owner_desc: &str,
+) -> Result<()> {
+    if let Some(constraints) = constraints {
+        for constraint in constraints {
+            if let Constraint::In(permitted) = constraint {
+                let satisfied = match value {
+                    SetupRefValue::Single(sr) if is_setup_ref_param => permitted
+                        .iter()
+                        .any(|v| matches!(v, ParamValue::String(s) if s == sr.reference())),
+                    _ => false,
+                };
+                if !satisfied {
+                    bail!(
+                        "Illegal value applied to attribute '{}' of {}: '{}' is not one of the permitted values: {}",
+                        param_name_or_alias,
+                        owner_desc,
+                        value,
+                        permitted
+                            .iter()
+                            .map(|v| format!("'{}'", v))
+                            .collect::<Vec<String>>()
+                            .join(", ")
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_setup_ref_value_for_param(
+    param_name: &str,
+    param_name_or_alias: &str,
+    kind: &ParamType,
+    is_setup_ref_param: bool,
+    constraints: Option<&Vec<Constraint>>,
+    value: SetupRefValue,
+    owner_desc: &str,
+) -> Result<SetupRefValue> {
+    let coerced = match (kind, value) {
+        (ParamType::String | ParamType::Class | ParamType::Any, SetupRefValue::Single(sr)) => {
+            validate_setup_ref(sr.reference())?;
+            SetupRefValue::Single(sr)
+        }
+        (ParamType::Any, SetupRefValue::List(items)) => {
+            validate_untyped_setup_ref_value(SetupRefValue::List(items))?
+        }
+        (ParamType::ListStrings, SetupRefValue::List(items)) => SetupRefValue::List(
+            items
+                .into_iter()
+                .map(|item| match item {
+                    SetupRefListItem::SetupRef(sr) => {
+                        validate_setup_ref(sr.reference())?;
+                        Ok(SetupRefListItem::SetupRef(sr))
+                    }
+                    SetupRefListItem::Param(v) => match v {
+                        ParamValue::String(s) | ParamValue::Class(s) | ParamValue::Any(s) => {
+                            Ok(SetupRefListItem::Param(ParamValue::String(s)))
+                        }
+                        ParamValue::Bool(b) => {
+                            Ok(SetupRefListItem::Param(ParamValue::String(b.to_string())))
+                        }
+                        ParamValue::Int(i) => {
+                            Ok(SetupRefListItem::Param(ParamValue::String(i.to_string())))
+                        }
+                        ParamValue::UInt(u) => {
+                            Ok(SetupRefListItem::Param(ParamValue::String(u.to_string())))
+                        }
+                        ParamValue::Float(f) => {
+                            Ok(SetupRefListItem::Param(ParamValue::String(f.to_string())))
+                        }
+                        ParamValue::Current(f) => {
+                            Ok(SetupRefListItem::Param(ParamValue::String(f.to_string())))
+                        }
+                        ParamValue::Voltage(f) => {
+                            Ok(SetupRefListItem::Param(ParamValue::String(f.to_string())))
+                        }
+                        ParamValue::Time(f) => {
+                            Ok(SetupRefListItem::Param(ParamValue::String(f.to_string())))
+                        }
+                        ParamValue::Frequency(f) => {
+                            Ok(SetupRefListItem::Param(ParamValue::String(f.to_string())))
+                        }
+                        ParamValue::List(_) => bail!("Nested parameter lists are not supported"),
+                    },
+                })
+                .collect::<Result<Vec<SetupRefListItem>>>()?,
+        ),
+        (ParamType::ListClasses, SetupRefValue::List(items)) => SetupRefValue::List(
+            items
+                .into_iter()
+                .map(|item| match item {
+                    SetupRefListItem::SetupRef(sr) => {
+                        validate_setup_ref(sr.reference())?;
+                        Ok(SetupRefListItem::SetupRef(sr))
+                    }
+                    SetupRefListItem::Param(v) => match v {
+                        ParamValue::String(s) | ParamValue::Class(s) => {
+                            Ok(SetupRefListItem::Param(ParamValue::Class(s)))
+                        }
+                        ParamValue::List(_) => bail!("Nested parameter lists are not supported"),
+                        other => Ok(SetupRefListItem::Param(other)),
+                    },
+                })
+                .collect::<Result<Vec<SetupRefListItem>>>()?,
+        ),
+        (_, other) => {
+            bail!(
+                "The type of the given value for '{}' in {} does not match the required type: expected {:?}, given {:?}",
+                param_name,
+                owner_desc,
+                kind,
+                other
+            );
+        }
+    };
+    check_setup_ref_constraints(
+        param_name_or_alias,
+        is_setup_ref_param,
+        constraints,
+        &coerced,
+        owner_desc,
+    )?;
+    Ok(coerced)
 }
 
 fn coerce_param_value(kind: &ParamType, value: ParamValue) -> Result<ParamValue> {
@@ -1516,5 +2160,567 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Nested parameter lists"));
+    }
+
+    #[test]
+    fn setup_ref_supports_declared_arbitrary_and_collection_attributes() {
+        let template: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.Custom",
+                "parameters": {
+                    "primarySpec": { "type": "SetupRef", "value": "pkg.specs.DefaultSpec" },
+                    "fallbackSpec": { "type": "String", "value": "plain_default" },
+                    "modeClass": { "type": "Class" },
+                    "anyAttr": { "type": "Any" },
+                    "count": { "type": "Int" },
+                    "refList": { "type": "ListStrings" },
+                    "classList": { "type": "ListClasses" }
+                },
+                "collections": {
+                    "entries": {
+                        "parameters": {
+                            "spec": { "type": "String" }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut test = Test::new("custom", 1, SupportedTester::V93KSMT8);
+        test.import_test_template(&template).unwrap();
+
+        assert_eq!(
+            test.get_setup_ref("primarySpec").unwrap(),
+            Some(&SetupRefValue::setup_ref("pkg.specs.DefaultSpec").unwrap())
+        );
+        // String coerces to SetupRef for a SetupRef-typed parameter
+        test.set(
+            "primarySpec",
+            Some(ParamValue::String("other.pkg.specs.Override".to_string())),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            test.get_setup_ref("primarySpec").unwrap(),
+            Some(&SetupRefValue::setup_ref("other.pkg.specs.Override").unwrap())
+        );
+
+        // SetupRef is accepted on String, Class, and Any parameters
+        test.set_setup_ref(
+            "fallbackSpec",
+            SetupRefValue::setup_ref("pkg.sub.specs.AltSpec").unwrap(),
+            false,
+        )
+        .unwrap();
+        test.set_setup_ref(
+            "modeClass",
+            SetupRefValue::setup_ref("pkg.modes.FastMode").unwrap(),
+            false,
+        )
+        .unwrap();
+        test.set_setup_ref(
+            "anyAttr",
+            SetupRefValue::setup_ref("pkg.any.Target").unwrap(),
+            false,
+        )
+        .unwrap();
+
+        // SetupRef is accepted inside list parameters without stringifying
+        test.set_setup_ref(
+            "refList",
+            SetupRefValue::List(vec![
+                SetupRefListItem::SetupRef(crate::prog_gen::SetupRef::new("pkg.specs.A").unwrap()),
+                SetupRefListItem::Param(ParamValue::String("literal".to_string())),
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            test.get_setup_ref("refList").unwrap(),
+            Some(&SetupRefValue::List(vec![
+                SetupRefListItem::SetupRef(crate::prog_gen::SetupRef::new("pkg.specs.A").unwrap()),
+                SetupRefListItem::Param(ParamValue::String("literal".to_string())),
+            ]))
+        );
+        test.set_setup_ref(
+            "classList",
+            SetupRefValue::List(vec![SetupRefListItem::SetupRef(
+                crate::prog_gen::SetupRef::new("pkg.specs.B").unwrap(),
+            )]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            test.get_setup_ref("classList").unwrap(),
+            Some(&SetupRefValue::List(vec![SetupRefListItem::SetupRef(
+                crate::prog_gen::SetupRef::new("pkg.specs.B").unwrap(),
+            )]))
+        );
+
+        // SetupRef is rejected for non-compatible numeric types
+        assert!(test
+            .set_setup_ref(
+                "count",
+                SetupRefValue::setup_ref("pkg.specs.Bad").unwrap(),
+                false
+            )
+            .is_err());
+
+        // Arbitrary undeclared & nested dotted attribute names are accepted regardless of allow_missing
+        test.set_setup_ref(
+            "custom.nested.ref",
+            SetupRefValue::setup_ref("ext.pkg.sub.MySetup").unwrap(),
+            false,
+        )
+        .unwrap();
+        test.set_setup_ref(
+            "operatingSequence",
+            SetupRefValue::setup_ref("ext.opSeqs.burst_0").unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            test.get_setup_ref("custom.nested.ref").unwrap(),
+            Some(&SetupRefValue::setup_ref("ext.pkg.sub.MySetup").unwrap())
+        );
+        assert_eq!(
+            test.get_setup_ref("operatingSequence").unwrap(),
+            Some(&SetupRefValue::setup_ref("ext.opSeqs.burst_0").unwrap())
+        );
+
+        // Clearing an undeclared SetupRef removes it cleanly
+        test.set("custom.nested.ref", None, false).unwrap();
+        assert!(!test.setup_refs().contains_key("custom.nested.ref"));
+
+        // Invalid attribute names or targets are rejected
+        assert!(test
+            .set_setup_ref(
+                "bad attr",
+                SetupRefValue::setup_ref("pkg.specs.Ok").unwrap(),
+                false
+            )
+            .is_err());
+        assert!(SetupRefValue::setup_ref("bad..ref").is_err());
+
+        // Collection items support both declared and arbitrary SetupRef attributes
+        let mut item = TestCollectionItem::from_collection_with_meta(
+            2,
+            1,
+            "0",
+            &test.definition.collection_defs["entries"],
+            test.definition.collection_setup_ref_meta.get("entries"),
+        );
+        item.set_setup_ref(
+            "spec",
+            SetupRefValue::setup_ref("pkg.specs.ItemSpec").unwrap(),
+            false,
+        )
+        .unwrap();
+        item.set_setup_ref(
+            "nested.itemRef",
+            SetupRefValue::setup_ref("pkg.ns.ItemRef").unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            item.setup_refs().get("spec"),
+            Some(&SetupRefValue::setup_ref("pkg.specs.ItemSpec").unwrap())
+        );
+        assert_eq!(
+            item.setup_refs().get("nested.itemRef"),
+            Some(&SetupRefValue::setup_ref("pkg.ns.ItemRef").unwrap())
+        );
+        item.set("nested.itemRef", None, false).unwrap();
+        assert!(!item.setup_refs().contains_key("nested.itemRef"));
+    }
+
+    #[test]
+    fn invocation_setup_ref_preserves_custom_names_and_guards_incompatible_fields() {
+        let mut model = Model::new(SupportedTester::V93KSMT8);
+        model.create_flow("main").unwrap();
+        model
+            .add_test_invocation(1, "suite1".to_string(), &SupportedTester::V93KSMT8)
+            .unwrap();
+        model
+            .set_test_setup_ref_attr(
+                1,
+                "operatingSequence",
+                SetupRefValue::setup_ref("pkg.opSeqs.burst").unwrap(),
+                false,
+            )
+            .unwrap();
+        model
+            .set_test_setup_ref_attr(
+                1,
+                "measurement.specification",
+                SetupRefValue::setup_ref("pkg.sub.specs.Main").unwrap(),
+                false,
+            )
+            .unwrap();
+        // Must not be rewritten via template alias to test_type
+        model
+            .set_test_setup_ref_attr(
+                1,
+                "testType",
+                SetupRefValue::setup_ref("pkg.types.Custom").unwrap(),
+                false,
+            )
+            .unwrap();
+        let inv = &model.test_invocations[&1];
+        assert_eq!(
+            inv.setup_refs().get("operatingSequence"),
+            Some(&SetupRefValue::setup_ref("pkg.opSeqs.burst").unwrap())
+        );
+        assert_eq!(
+            inv.setup_refs().get("measurement.specification"),
+            Some(&SetupRefValue::setup_ref("pkg.sub.specs.Main").unwrap())
+        );
+        assert_eq!(
+            inv.setup_refs().get("testType"),
+            Some(&SetupRefValue::setup_ref("pkg.types.Custom").unwrap())
+        );
+        assert!(!inv.values.contains_key("test_type"));
+
+        // Clearing custom name removes only that key
+        model.set_test_attr(1, "testType", None, false).unwrap();
+        assert!(!model.test_invocations[&1]
+            .setup_refs()
+            .contains_key("testType"));
+
+        // Replacing an aliased SetupRef with a legacy string routes through the alias
+        assert!(model
+            .set_test_setup_ref_attr(
+                1,
+                "seqlbl",
+                SetupRefValue::setup_ref("pkg.Custom").unwrap(),
+                false,
+            )
+            .is_ok());
+        model
+            .set_test_attr(
+                1,
+                "seqlbl",
+                Some(ParamValue::String("Replacement".to_string())),
+                false,
+            )
+            .unwrap();
+        assert!(!model.test_invocations[&1]
+            .setup_refs()
+            .contains_key("seqlbl"));
+        assert_eq!(
+            model.test_invocations[&1].get("pattern").unwrap(),
+            Some(&ParamValue::String("Replacement".to_string()))
+        );
+
+        // Suite name, tname, test number, and bool fields reject SetupRef without clearing prior tname
+        model
+            .set_test_attr(
+                1,
+                "tname",
+                Some(ParamValue::String("LimitsName".to_string())),
+                false,
+            )
+            .unwrap();
+        assert!(model
+            .set_test_setup_ref_attr(
+                1,
+                "tname",
+                SetupRefValue::setup_ref("pkg.specs.S").unwrap(),
+                false
+            )
+            .is_err());
+        assert_eq!(
+            model.test_invocations[&1].tname.as_deref(),
+            Some("LimitsName")
+        );
+        assert!(model
+            .set_test_setup_ref_attr(
+                1,
+                "name",
+                SetupRefValue::setup_ref("pkg.specs.S").unwrap(),
+                false
+            )
+            .is_err());
+        assert!(model
+            .set_test_setup_ref_attr(
+                1,
+                "bypass",
+                SetupRefValue::setup_ref("pkg.specs.S").unwrap(),
+                false
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn suite_setup_ref_validates_against_attached_method_schema_in_either_order() {
+        let template: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.Schema",
+                "parameters": {
+                    "tries": { "type": "Int" },
+                    "mode": { "type": "String", "accepted_values": ["FAST", "SLOW"] },
+                    "specification": { "type": "String" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Case 1: set suite SetupRef BEFORE attaching method -> assign_test_to_inv rejects it
+        // without mutating either link.
+        let mut model = Model::new(SupportedTester::V93KSMT8);
+        model.create_flow("main").unwrap();
+        let mut tm = Test::new("tm", 10, SupportedTester::V93KSMT8);
+        tm.import_test_template(&template).unwrap();
+        model.tests.insert(10, tm);
+        model
+            .add_test_invocation(11, "suite_before".to_string(), &SupportedTester::V93KSMT8)
+            .unwrap();
+        model
+            .set_test_setup_ref_attr(
+                11,
+                "tries",
+                SetupRefValue::setup_ref("pkg.Custom").unwrap(),
+                false,
+            )
+            .unwrap();
+        assert!(model.assign_test_to_inv(11, 10).is_err());
+        assert_eq!(model.test_invocations[&11].test_id, None);
+        assert_eq!(model.tests[&10].test_id, None);
+
+        // Failed reassignment also preserves any existing valid link on the suite.
+        let compat_template: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.Compat",
+                "parameters": {
+                    "tries": { "type": "String" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut tm_compat = Test::new("tm_compat", 12, SupportedTester::V93KSMT8);
+        tm_compat.import_test_template(&compat_template).unwrap();
+        model.tests.insert(12, tm_compat);
+        model.assign_test_to_inv(11, 12).unwrap();
+        assert_eq!(model.test_invocations[&11].test_id, Some(12));
+        assert_eq!(model.tests[&12].test_id, Some(11));
+        assert!(model.assign_test_to_inv(11, 10).is_err());
+        assert_eq!(model.test_invocations[&11].test_id, Some(12));
+        assert_eq!(model.tests[&12].test_id, Some(11));
+        assert_eq!(model.tests[&10].test_id, None);
+
+        // Case 2: attach method BEFORE setting suite SetupRef -> set_test_setup_ref_attr rejects it
+        let mut model2 = Model::new(SupportedTester::V93KSMT8);
+        model2.create_flow("main").unwrap();
+        let mut tm2 = Test::new("tm2", 20, SupportedTester::V93KSMT8);
+        tm2.import_test_template(&template).unwrap();
+        model2.tests.insert(20, tm2);
+        model2
+            .add_test_invocation(21, "suite_after".to_string(), &SupportedTester::V93KSMT8)
+            .unwrap();
+        model2.assign_test_to_inv(21, 20).unwrap();
+        assert!(model2
+            .set_test_setup_ref_attr(
+                21,
+                "tries",
+                SetupRefValue::setup_ref("pkg.Custom").unwrap(),
+                false,
+            )
+            .is_err());
+        assert!(model2
+            .set_test_setup_ref_attr(
+                21,
+                "mode",
+                SetupRefValue::setup_ref("pkg.Custom").unwrap(),
+                false,
+            )
+            .is_err());
+        // Compatible parameter succeeds and stays suite-local
+        model2
+            .set_test_setup_ref_attr(
+                21,
+                "specification",
+                SetupRefValue::setup_ref("pkg.specs.Ok").unwrap(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            model2.test_invocations[&21]
+                .setup_refs()
+                .get("specification"),
+            Some(&SetupRefValue::setup_ref("pkg.specs.Ok").unwrap())
+        );
+    }
+
+    #[test]
+    fn test_collection_struct_literal_construction_is_preserved() {
+        let collection = TestCollection {
+            name: "entries".to_string(),
+            params: IndexMap::new(),
+            default_values: IndexMap::new(),
+            aliases: IndexMap::new(),
+            constraints: IndexMap::new(),
+            collections: IndexMap::new(),
+        };
+        assert_eq!(collection.name, "entries");
+    }
+
+    #[test]
+    fn suite_setup_ref_latest_assignment_wins_across_equivalent_keys_in_both_orders() {
+        let template: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.Aliased",
+                "parameters": {
+                    "canonical": { "type": "String" }
+                },
+                "aliases": {
+                    "alias": "canonical"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        for attach_first in [true, false] {
+            let mut model = Model::new(SupportedTester::V93KSMT8);
+            model.create_flow("main").unwrap();
+            let mut tm = Test::new("tm", 10, SupportedTester::V93KSMT8);
+            tm.import_test_template(&template).unwrap();
+            model.tests.insert(10, tm);
+            model
+                .add_test_invocation(
+                    11,
+                    "suite_alias_order".to_string(),
+                    &SupportedTester::V93KSMT8,
+                )
+                .unwrap();
+
+            if attach_first {
+                model.assign_test_to_inv(11, 10).unwrap();
+            }
+            model
+                .set_test_setup_ref_attr(
+                    11,
+                    "alias",
+                    SetupRefValue::setup_ref("pkg.First").unwrap(),
+                    false,
+                )
+                .unwrap();
+            model
+                .set_test_setup_ref_attr(
+                    11,
+                    "canonical",
+                    SetupRefValue::setup_ref("pkg.Middle").unwrap(),
+                    false,
+                )
+                .unwrap();
+            model
+                .set_test_setup_ref_attr(
+                    11,
+                    "alias",
+                    SetupRefValue::setup_ref("pkg.Last").unwrap(),
+                    false,
+                )
+                .unwrap();
+            if !attach_first {
+                model.assign_test_to_inv(11, 10).unwrap();
+            }
+
+            let setup_refs = model.test_invocations[&11].setup_refs();
+            assert_eq!(setup_refs.len(), 1, "attach_first={}", attach_first);
+            assert_eq!(
+                setup_refs.get("canonical"),
+                Some(&SetupRefValue::setup_ref("pkg.Last").unwrap()),
+                "attach_first={}",
+                attach_first
+            );
+        }
+    }
+
+    #[test]
+    fn collection_import_and_replacement_preserve_and_clear_setup_ref_meta() {
+        let typed_collection_tpl: TestTemplateCollection = serde_json::from_str(
+            r#"{
+                "parameters": {
+                    "spec": { "type": "SetupRef", "value": "pkg.Default" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Standalone TestCollection::import_test_template rejects typed SetupRef schemas cleanly
+        let mut standalone = TestCollection::new("entries");
+        assert!(standalone
+            .import_test_template(&typed_collection_tpl, "owner")
+            .is_err());
+        assert!(standalone.params.is_empty());
+        assert!(standalone.default_values.is_empty());
+
+        // Public import_test_template_with_meta + from_collection_with_meta carries typed defaults
+        let mut with_meta = TestCollection::new("entries");
+        let meta = with_meta
+            .import_test_template_with_meta(&typed_collection_tpl, "owner")
+            .unwrap();
+        assert!(meta.has_setup_ref_usage());
+        let item =
+            TestCollectionItem::from_collection_with_meta(1, 0, "e0", &with_meta, Some(&meta));
+        assert_eq!(
+            item.get_setup_ref("spec").unwrap(),
+            Some(&SetupRefValue::setup_ref("pkg.Default").unwrap())
+        );
+        assert_eq!(item.values.get("spec"), None);
+
+        // Replacing a typed collection definition on Test with a plain-string schema removes stale metadata
+        let typed_test_tpl: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.ColReplace",
+                "collections": {
+                    "entries": {
+                        "parameters": {
+                            "spec": { "type": "SetupRef", "value": "pkg.Default" }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let plain_test_tpl: TestTemplate = serde_json::from_str(
+            r#"{
+                "class_name": "example.tm.ColReplace",
+                "collections": {
+                    "entries": {
+                        "parameters": {
+                            "spec": { "type": "String", "value": "plain_default" }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut test = Test::new("tm_replace", 1, SupportedTester::V93KSMT8);
+        test.import_test_template(&typed_test_tpl).unwrap();
+        assert!(test
+            .definition
+            .collection_setup_ref_meta
+            .contains_key("entries"));
+
+        test.import_test_template(&plain_test_tpl).unwrap();
+        assert!(
+            !test
+                .definition
+                .collection_setup_ref_meta
+                .contains_key("entries"),
+            "stale typed collection metadata must be removed when replaced by a plain schema"
+        );
+        let replaced_item = TestCollectionItem::from_collection_with_meta(
+            2,
+            1,
+            "e0",
+            &test.definition.collection_defs["entries"],
+            test.definition.collection_setup_ref_meta.get("entries"),
+        );
+        assert_eq!(replaced_item.get_setup_ref("spec").unwrap(), None);
+        assert_eq!(
+            replaced_item.values.get("spec"),
+            Some(&ParamValue::String("plain_default".to_string()))
+        );
     }
 }

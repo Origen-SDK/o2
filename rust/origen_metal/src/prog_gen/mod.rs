@@ -15,6 +15,7 @@ pub mod visualization;
 use std::path::Path;
 use std::path::PathBuf;
 
+pub use flow_api::is_dotted_identifier;
 pub use flow_manager::FlowManager;
 
 /// The placeholder name of an IG-XL flow line created without an explicit name, e.g. by the IGXL
@@ -28,6 +29,7 @@ pub const UNNAMED_FLOW_LINE: &str = "_";
 use model::load_test_from_lib;
 pub use model::Bin;
 pub use model::BinType;
+pub use model::CollectionSetupRefMeta;
 pub use model::FlowCondition;
 pub use model::FlowID;
 pub use model::GroupType;
@@ -41,6 +43,9 @@ pub use model::Pattern;
 pub use model::PatternGroupType;
 pub use model::PatternReferenceType;
 pub use model::PatternType;
+pub use model::SetupRef;
+pub use model::SetupRefListItem;
+pub use model::SetupRefValue;
 pub use model::Test;
 pub use model::TestCollection;
 pub use model::TestCollectionItem;
