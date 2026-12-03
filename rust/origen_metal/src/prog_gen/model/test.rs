@@ -1290,12 +1290,21 @@ mod tests {
             .unwrap();
         model.assign_test_to_inv(2, 1).unwrap();
 
-        // Given by alias, through the invocation of the test, and an unknown name is ignored
+        // Given by alias and by name, and an unknown name is ignored
         model.render_test_attr_default(1, "all_pass").unwrap();
         model
-            .render_test_attr_default(2, "specSearch.valid_allP")
+            .render_test_attr_default(1, "specSearch.valid_allP")
             .unwrap();
         model.render_test_attr_default(1, "unknown").unwrap();
+        // Only a test method's attributes are rendered this way, not an invocation's
+        let error = model
+            .render_test_attr_default(2, "specSearch.allPass")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("is not a test method"),
+            "{}",
+            error
+        );
 
         let test = &model.tests[&1];
         assert!(test.renders_default("specSearch.allPass"));

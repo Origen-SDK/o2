@@ -4593,6 +4593,18 @@ mod tests {
             ),
             node!(PGM::Loop, Some(LoopCount::Variable("count".to_string())), Some("i".to_string()), true, 1 =>
                 test_str("counted")
+            ),
+            // Nested in a condition, and the first of a combined pair being a whenever
+            node!(PGM::Condition, FlowCondition::IfFlag(vec!["OUTER".to_string()]) =>
+                node!(PGM::Condition, FlowCondition::IfExpr("F == 1".to_string()) =>
+                    test_str("nested")
+                ).with_whenever(true)
+            ),
+            node!(PGM::Condition, FlowCondition::IfExpr("G == 1".to_string()) =>
+                test_str("when_g")
+            ).with_whenever(true),
+            node!(PGM::Condition, FlowCondition::UnlessExpr("G == 1".to_string()) =>
+                test_str("unless_g")
             )
         )
     }
@@ -4640,6 +4652,20 @@ mod tests {
             assert!(
                 flow.contains(
                     "        for (i : count .. 1)\n        {\n            counted.execute();\n        }\n"
+                ),
+                "{}",
+                flow
+            );
+            assert!(
+                flow.contains(
+                    "        if (OUTER == 1) {\n            if (F == 1)\n            {\n                nested.execute();\n            }\n"
+                ),
+                "{}",
+                flow
+            );
+            assert!(
+                flow.contains(
+                    "        if (G == 1)\n        {\n            when_g.execute();\n        }\n        else\n        {\n            unless_g.execute();\n        }\n"
                 ),
                 "{}",
                 flow
