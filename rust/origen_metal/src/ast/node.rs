@@ -28,6 +28,16 @@ pub struct Node<T> {
     /// Optional typed setupRef payload attached to a `PGM::SetAttr` node.
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_ref_value: Option<Box<crate::prog_gen::SetupRefValue>>,
+    /// True when a test execution node repeats an already-declared test suite rather than
+    /// declaring a new one (e.g. on V93K SMT8), see repeat()
+    #[serde(skip)]
+    repeat: bool,
+    /// Optional per-run test number override for a repeated suite execution, see repeat_number()
+    #[serde(skip)]
+    repeat_number: Option<usize>,
+    /// Optional per-run softbin override for a repeated suite execution, see repeat_softbin()
+    #[serde(skip)]
+    repeat_softbin: Option<usize>,
     pub meta: Option<Meta>,
     pub children: Vec<Box<Node<T>>>,
 }
@@ -77,6 +87,9 @@ impl<T: Attrs> Node<T> {
             whenever: false,
             unnamed: false,
             setup_ref_value: None,
+            repeat: false,
+            repeat_number: None,
+            repeat_softbin: None,
             children: Vec::new(),
             meta: None,
         }
@@ -90,6 +103,9 @@ impl<T: Attrs> Node<T> {
             whenever: false,
             unnamed: false,
             setup_ref_value: None,
+            repeat: false,
+            repeat_number: None,
+            repeat_softbin: None,
             children: Vec::new(),
             meta: meta,
         }
@@ -103,6 +119,9 @@ impl<T: Attrs> Node<T> {
             whenever: false,
             unnamed: false,
             setup_ref_value: None,
+            repeat: false,
+            repeat_number: None,
+            repeat_softbin: None,
             children: children.into_iter().map(|n| Box::new(n)).collect(),
             meta: None,
         }
@@ -153,6 +172,42 @@ impl<T: Attrs> Node<T> {
     /// Returns a copy of the node, marked as unnamed or not, see unnamed()
     pub fn with_unnamed(mut self, unnamed: bool) -> Node<T> {
         self.unnamed = unnamed;
+        self
+    }
+
+    /// Returns true if the node marks a repeated execution of an already-declared test suite,
+    /// e.g. on V93K SMT8. It is false by default, it is kept by the methods which copy a node,
+    /// e.g. updated(), and not by those which make a new one.
+    pub fn repeat(&self) -> bool {
+        self.repeat
+    }
+
+    /// Returns a copy of the node, marked as repeating an already-declared test suite or not,
+    /// see repeat()
+    pub fn with_repeat(mut self, repeat: bool) -> Node<T> {
+        self.repeat = repeat;
+        self
+    }
+
+    /// Returns the optional per-run test number override on a repeated test execution node.
+    pub fn repeat_number(&self) -> Option<usize> {
+        self.repeat_number
+    }
+
+    /// Returns a copy of the node with the given per-run repeat test number override.
+    pub fn with_repeat_number(mut self, number: Option<usize>) -> Node<T> {
+        self.repeat_number = number;
+        self
+    }
+
+    /// Returns the optional per-run softbin override on a repeated test execution node.
+    pub fn repeat_softbin(&self) -> Option<usize> {
+        self.repeat_softbin
+    }
+
+    /// Returns a copy of the node with the given per-run repeat softbin override.
+    pub fn with_repeat_softbin(mut self, softbin: Option<usize>) -> Node<T> {
+        self.repeat_softbin = softbin;
         self
     }
 
@@ -425,6 +480,9 @@ impl<T: Attrs> Node<T> {
             whenever: false,
             unnamed: false,
             setup_ref_value: None,
+            repeat: false,
+            repeat_number: None,
+            repeat_softbin: None,
             meta: None,
             children: nodes,
         }
@@ -631,6 +689,9 @@ impl<T: Attrs> Node<T> {
             whenever: self.whenever,
             unnamed: self.unnamed,
             setup_ref_value: self.setup_ref_value.clone(),
+            repeat: self.repeat,
+            repeat_number: self.repeat_number,
+            repeat_softbin: self.repeat_softbin,
             meta: self.meta.clone(),
             children: nodes,
         };
@@ -647,6 +708,9 @@ impl<T: Attrs> Node<T> {
             whenever: self.whenever,
             unnamed: self.unnamed,
             setup_ref_value: self.setup_ref_value.clone(),
+            repeat: self.repeat,
+            repeat_number: self.repeat_number,
+            repeat_softbin: self.repeat_softbin,
             meta: self.meta.clone(),
             children: nodes.into_iter().map(|n| Box::new(n)).collect(),
         };
@@ -663,6 +727,9 @@ impl<T: Attrs> Node<T> {
             whenever: self.whenever,
             unnamed: self.unnamed,
             setup_ref_value: self.setup_ref_value.clone(),
+            repeat: self.repeat,
+            repeat_number: self.repeat_number,
+            repeat_softbin: self.repeat_softbin,
             meta: self.meta.clone(),
             children: self.children.clone(),
         };
@@ -695,6 +762,9 @@ impl<T: Attrs> Node<T> {
             whenever: self.whenever,
             unnamed: self.unnamed,
             setup_ref_value: self.setup_ref_value.clone(),
+            repeat: self.repeat,
+            repeat_number: self.repeat_number,
+            repeat_softbin: self.repeat_softbin,
             children: match children {
                 Some(x) => x,
                 None => self.children.clone(),

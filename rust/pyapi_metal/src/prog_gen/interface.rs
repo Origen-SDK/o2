@@ -79,59 +79,20 @@ impl PyInterface {
         allow_missing: bool,
         kwargs: Option<&PyDict>,
     ) -> PyResult<()> {
-        let id = flow_options::get_flow_id(kwargs)?;
-        let bin = flow_options::get_bin(kwargs)?;
-        let softbin = flow_options::get_softbin(kwargs)?;
-        let number = flow_options::get_number(kwargs)?;
+        self.add_test_impl(test_obj, allow_missing, kwargs, false)
+    }
 
-        Ok(flow_options::wrap_in_conditions(kwargs, false, || {
-            if let Ok(t) = test_obj.extract::<TestInvocation>() {
-                flow_api::execute_test(t.id, id.clone(), src_caller_meta())?;
-            } else if let Ok(t) = test_obj.extract::<Test>() {
-                match t.tester {
-                    SupportedTester::IGXL | SupportedTester::J750 | SupportedTester::ULTRAFLEX => {
-                        let mut flow_line =
-                            IGXL::new(Some(t.tester.to_string()))?.new_flow_line(allow_missing, kwargs)?;
-                        flow_line.set_test_obj(t)?;
-                        if let Some(number) = number {
-                            flow_line.set_attr(
-                                "number",
-                                Some(origen_metal::prog_gen::ParamValue::UInt(number as u64)),
-                                false,
-                            )?;
-                        }
-                        flow_api::execute_test(flow_line.id, id.clone(), src_caller_meta())?;
-                    }
-                    SupportedTester::V93K
-                    | SupportedTester::V93KSMT7
-                    | SupportedTester::V93KSMT8 => {
-                        bail!("expected a Test Suite but was given a Test Method");
-                    }
-                    _ => {
-                        bail!(
-                            "add_test doesn't yet know how to handle a test object for '{}'",
-                            t.tester
-                        );
-                    }
-                }
-            } else if let Ok(t) = test_obj.extract::<String>() {
-                flow_api::execute_test_str(t, id.clone(), bin, softbin, number, src_caller_meta())?;
-            } else {
-                bail!(
-                    "add_test must be given a valid test object, or a String, this is neither: {:?}",
-                    test_obj
-                );
-            }
-
-            if let Some(bin) = bin {
-                let ref_id = flow_api::start_on_failed(id.clone(), None)?;
-                self.bin(bin, softbin, None, false, None, None, None)?;
-                flow_api::end_block(ref_id)?;
-            }
-            flow_options::on_fail(&id, kwargs)?;
-            flow_options::on_pass(&id, kwargs)?;
-            Ok(())
-        })?.0)
+    /// Re-execute an already-declared test suite in the current flow without emitting a
+    /// duplicate suite declaration on testers with flow-scoped suite blocks (e.g. V93K SMT8).
+    /// On other testers, executes the test normally.
+    #[pyo3(signature=(test_obj, allow_missing=false, **kwargs))]
+    fn repeat_test(
+        &self,
+        test_obj: &PyAny,
+        allow_missing: bool,
+        kwargs: Option<&PyDict>,
+    ) -> PyResult<()> {
+        self.add_test_impl(test_obj, allow_missing, kwargs, true)
     }
 
     /// Add a cz test to the flow
@@ -571,6 +532,177 @@ impl PyInterface {
             kwargs,
         )
     }
+}
+
+impl PyInterface {
+    fn add_test_impl(
+        &self,
+        test_obj: &PyAny,
+        allow_missing: bool,
+        kwargs: Option<&PyDict>,
+        repeat: bool,
+    ) -> PyResult<()> {
+        let id = flow_options::get_flow_id(kwargs)?;
+        let bin = flow_options::get_bin(kwargs)?;
+        let softbin = flow_options::get_softbin(kwargs)?;
+        let number = flow_options::get_number(kwargs)?;
+        // Validate repeat result payloads before entering condition wrappers or mutating the flow
+        // AST so an invalid dict never leaves an open block behind.
+        let repeat_on_pass_flags = if repeat {
+            let _ = parse_repeat_result_dict(kwargs, "on_fail")?;
+            parse_repeat_result_dict(kwargs, "on_pass")?
+        } else {
+            None
+        };
+
+        Ok(flow_options::wrap_in_conditions(kwargs, false, || {
+            if let Ok(t) = test_obj.extract::<TestInvocation>() {
+                if repeat {
+                    flow_api::repeat_test_with_overrides(
+                        t.id,
+                        id.clone(),
+                        softbin,
+                        number,
+                        src_caller_meta(),
+                    )?;
+                } else {
+                    flow_api::execute_test(t.id, id.clone(), src_caller_meta())?;
+                }
+            } else if let Ok(t) = test_obj.extract::<Test>() {
+                match t.tester {
+                    SupportedTester::IGXL | SupportedTester::J750 | SupportedTester::ULTRAFLEX => {
+                        let mut flow_line = IGXL::new(Some(t.tester.to_string()))?
+                            .new_flow_line(allow_missing, kwargs)?;
+                        flow_line.set_test_obj(t)?;
+                        if let Some(number) = number {
+                            flow_line.set_attr(
+                                "number",
+                                Some(origen_metal::prog_gen::ParamValue::UInt(number as u64)),
+                                false,
+                            )?;
+                        }
+                        if repeat {
+                            flow_api::repeat_test_with_overrides(
+                                flow_line.id,
+                                id.clone(),
+                                softbin,
+                                number,
+                                src_caller_meta(),
+                            )?;
+                        } else {
+                            flow_api::execute_test(flow_line.id, id.clone(), src_caller_meta())?;
+                        }
+                    }
+                    SupportedTester::V93K
+                    | SupportedTester::V93KSMT7
+                    | SupportedTester::V93KSMT8 => {
+                        bail!("expected a Test Suite but was given a Test Method");
+                    }
+                    _ => {
+                        let method = if repeat { "repeat_test" } else { "add_test" };
+                        bail!(
+                            "{} doesn't yet know how to handle a test object for '{}'",
+                            method,
+                            t.tester
+                        );
+                    }
+                }
+            } else if let Ok(t) = test_obj.extract::<String>() {
+                if repeat {
+                    flow_api::repeat_test_str(
+                        t,
+                        id.clone(),
+                        bin,
+                        softbin,
+                        number,
+                        src_caller_meta(),
+                    )?;
+                } else {
+                    flow_api::execute_test_str(
+                        t,
+                        id.clone(),
+                        bin,
+                        softbin,
+                        number,
+                        src_caller_meta(),
+                    )?;
+                }
+            } else {
+                let method = if repeat { "repeat_test" } else { "add_test" };
+                bail!(
+                    "{} must be given a valid test object, or a String, this is neither: {:?}",
+                    method,
+                    test_obj
+                );
+            }
+
+            if let Some(bin) = bin {
+                let ref_id = flow_api::start_on_failed(id.clone(), None)?;
+                self.bin(bin, softbin, None, false, None, None, None)?;
+                flow_api::end_block(ref_id)?;
+            }
+            flow_options::on_fail(&id, kwargs)?;
+            if repeat {
+                if let Some(set_flags) = repeat_on_pass_flags {
+                    let ref_id = flow_api::start_on_passed(id.clone(), None)?;
+                    for flag in set_flags {
+                        flow_api::set_flag(flag, true, src_caller_meta())?;
+                    }
+                    flow_api::end_block(ref_id)?;
+                }
+            } else {
+                flow_options::on_pass(&id, kwargs)?;
+            }
+            Ok(())
+        })?
+        .0)
+    }
+}
+
+fn parse_repeat_result_dict(
+    kwargs: Option<&PyDict>,
+    option_name: &str,
+) -> origen_metal::Result<Option<Vec<String>>> {
+    if let Some(kwargs) = kwargs {
+        if let Some(actions) = kwargs.get_item(option_name)? {
+            if let Ok(actions) = actions.downcast::<PyDict>() {
+                let mut set_flags = vec![];
+                for (k, v) in actions {
+                    if let Ok(k) = k.extract::<String>() {
+                        match k.as_str() {
+                            "set_flag" => {
+                                if let Ok(v) = v.extract::<String>() {
+                                    set_flags.push(v);
+                                } else {
+                                    bail!(
+                                        "Illegal value for set_flag, expected a String, got: '{}'",
+                                        v
+                                    );
+                                }
+                            }
+                            _ => {
+                                bail!("Illegal key in '{}' Dict '{}'", option_name, k);
+                            }
+                        }
+                    } else {
+                        bail!(
+                            "Illegal key in '{}' Dict, expected a String, got: '{}'",
+                            option_name,
+                            k
+                        );
+                    }
+                }
+                return Ok(Some(set_flags));
+            } else {
+                bail!(
+                    "Illegal '{}' value, expected a Dict, got: '{}'",
+                    option_name,
+                    actions
+                );
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Returns the count of a loop given as a number, or as the name of a flow variable
