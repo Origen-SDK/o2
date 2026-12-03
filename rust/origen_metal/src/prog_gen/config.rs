@@ -1,4 +1,4 @@
-use super::UniquenessOption;
+use super::{flow_api, UniquenessOption};
 use parking_lot::RwLock;
 use std::path::PathBuf;
 
@@ -29,6 +29,10 @@ pub struct Config {
     /// Leave TName blank for unnamed UltraFLEX flow lines; `None` follows
     /// `ultraflex_basic_flow_tables`
     ultraflex_blank_unnamed_tname: RwLock<Option<bool>>,
+    /// Custom relative flow package/path for V93K SMT8 flows instead of `flows`
+    smt8_flow_path: RwLock<Option<String>>,
+    /// Package prefix prepended to V93K SMT8 `calls` references for generated flows
+    smt8_calls_package_prefix: RwLock<Option<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +69,8 @@ impl Default for Config {
             smt8_emit_suite_bypass: RwLock::new(false),
             ultraflex_basic_flow_tables: RwLock::new(false),
             ultraflex_blank_unnamed_tname: RwLock::new(None),
+            smt8_flow_path: RwLock::new(None),
+            smt8_calls_package_prefix: RwLock::new(None),
         }
     }
 }
@@ -251,6 +257,38 @@ impl Config {
             .read()
             .unwrap_or_else(|| self.ultraflex_basic_flow_tables())
     }
+
+    /// Set a custom relative flow package/path for V93K SMT8 flows instead of the default `flows`,
+    /// e.g. `pkg.sub.flows` or `pkg/sub/flows`. Stored normalized as a dotted package path.
+    pub fn set_smt8_flow_path(&self, flow_path: Option<String>) -> crate::Result<()> {
+        let normalized = match flow_path {
+            Some(path) => Some(flow_api::normalize_smt8_flow_path(&path)?.join(".")),
+            None => None,
+        };
+        *self.smt8_flow_path.write() = normalized;
+        Ok(())
+    }
+
+    /// Returns the custom V93K SMT8 flow package path (dotted), or `None` for the default `flows`
+    pub fn smt8_flow_path(&self) -> Option<String> {
+        self.smt8_flow_path.read().clone()
+    }
+
+    /// Set a package prefix prepended to V93K SMT8 `calls` references for generated flows,
+    /// e.g. `pkg.dir` (an optional trailing dot is normalized away).
+    pub fn set_smt8_calls_package_prefix(&self, prefix: Option<String>) -> crate::Result<()> {
+        let normalized = match prefix {
+            Some(p) => Some(flow_api::normalize_smt8_calls_package_prefix(&p)?),
+            None => None,
+        };
+        *self.smt8_calls_package_prefix.write() = normalized;
+        Ok(())
+    }
+
+    /// Returns the V93K SMT8 `calls` package prefix (without trailing dot), if set
+    pub fn smt8_calls_package_prefix(&self) -> Option<String> {
+        self.smt8_calls_package_prefix.read().clone()
+    }
 }
 
 #[cfg(test)]
@@ -293,5 +331,39 @@ mod tests {
 
         config.set_ultraflex_blank_unnamed_tname(None);
         assert!(!config.ultraflex_blank_unnamed_tname());
+    }
+
+    #[test]
+    fn smt8_flow_path_and_calls_package_prefix_validate_and_normalize() {
+        let config = Config::default();
+        assert_eq!(config.smt8_flow_path(), None);
+        assert_eq!(config.smt8_calls_package_prefix(), None);
+
+        config
+            .set_smt8_flow_path(Some("pkg/sub/flows".to_string()))
+            .unwrap();
+        assert_eq!(config.smt8_flow_path().as_deref(), Some("pkg.sub.flows"));
+        assert!(config
+            .set_smt8_flow_path(Some("../escape".to_string()))
+            .is_err());
+        // Failed update leaves previous value intact
+        assert_eq!(config.smt8_flow_path().as_deref(), Some("pkg.sub.flows"));
+        config.set_smt8_flow_path(None).unwrap();
+        assert_eq!(config.smt8_flow_path(), None);
+
+        config
+            .set_smt8_calls_package_prefix(Some("mod_a.ws1.".to_string()))
+            .unwrap();
+        assert_eq!(
+            config.smt8_calls_package_prefix().as_deref(),
+            Some("mod_a.ws1")
+        );
+        assert!(config
+            .set_smt8_calls_package_prefix(Some("mod_a..ws1".to_string()))
+            .is_err());
+        assert_eq!(
+            config.smt8_calls_package_prefix().as_deref(),
+            Some("mod_a.ws1")
+        );
     }
 }

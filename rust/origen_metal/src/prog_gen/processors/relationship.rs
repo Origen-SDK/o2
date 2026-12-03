@@ -1,6 +1,6 @@
 use crate::ast::{Node, Processor, Return};
 use crate::prog_gen::FlowID;
-use crate::prog_gen::{FlowCondition, PGM};
+use crate::prog_gen::{FlowCondition, GroupType, PGM};
 use crate::Result;
 use std::collections::HashMap;
 
@@ -9,6 +9,8 @@ use std::collections::HashMap;
 /// a flag on pass, and then update testB to only run if that flag is set.
 pub struct Relationship {
     test_results: HashMap<FlowID, Vec<TestResult>>,
+    in_resources: bool,
+    in_bypass_sub_flows: bool,
 }
 
 pub fn run(node: &Node<PGM>) -> Result<Node<PGM>> {
@@ -19,6 +21,8 @@ pub fn run(node: &Node<PGM>) -> Result<Node<PGM>> {
 
     let mut p = Relationship {
         test_results: p.results,
+        in_resources: false,
+        in_bypass_sub_flows: false,
     };
     let ast = node.process(&mut p)?.unwrap();
 
@@ -152,9 +156,22 @@ fn process_test_results(
                     let set_flag = node!(PGM::SetFlag, format!("{}_RAN", fid.to_str()), true, true);
                     match &node.attrs {
                         // For a test, set a flag immediately after the referenced test has executed
-                        // but don't change its pass/fail handling
+                        // but don't change its pass/fail handling. Tests in resources blocks are
+                        // declarations only and do not execute.
                         PGM::Test(_, _) | PGM::TestStr(_, _, _, _, _) => {
-                            return Ok(Return::Inline(vec![node, set_flag]));
+                            if !processor.in_resources {
+                                return Ok(Return::Inline(vec![node, set_flag]));
+                            }
+                        }
+                        // External flow calls and repeated sub-flows have no child flow file of
+                        // their own, so set the ran flag right after execution in the calling flow,
+                        // unless the call is declaration-only (in resources) or bypassed.
+                        PGM::SubFlow(_, _)
+                            if node.is_external_flow() || node.is_repeated_flow() =>
+                        {
+                            if !processor.in_resources && !processor.in_bypass_sub_flows {
+                                return Ok(Return::Inline(vec![node, set_flag]));
+                            }
                         }
                         // For a group, set a flag immediately upon entry to the group to signal that
                         // it ran to later tests, this is better than doing it immediately after the group
@@ -180,16 +197,64 @@ fn ids_to_flags(ids: &Vec<FlowID>, name: &str) -> Vec<String> {
 impl Processor<PGM> for Relationship {
     fn on_node(&mut self, node: &Node<PGM>) -> crate::Result<Return<PGM>> {
         Ok(match &node.attrs {
+            PGM::Resources | PGM::ResourcesKeepFlows => {
+                let orig_resources = self.in_resources;
+                let orig_bypass = self.in_bypass_sub_flows;
+                self.in_resources = true;
+                self.in_bypass_sub_flows = false;
+                let n = node.process_and_update_children(self);
+                self.in_resources = orig_resources;
+                self.in_bypass_sub_flows = orig_bypass;
+                Return::Replace(n?)
+            }
+            PGM::BypassSubFlows => {
+                let orig_bypass = self.in_bypass_sub_flows;
+                self.in_bypass_sub_flows = true;
+                let n = node.process_and_update_children(self);
+                self.in_bypass_sub_flows = orig_bypass;
+                Return::Replace(n?)
+            }
             PGM::Test(_, fid) | PGM::TestStr(_, fid, _, _, _) => {
                 let node = node.process_and_update_children(self)?;
                 process_test_results(fid, node, &self)?
             }
-            PGM::Group(_, _, _, fid) | PGM::SubFlow(_, fid) => {
+            PGM::Group(_, _, kind, fid) => {
+                let node = if *kind == GroupType::Flow {
+                    let orig_resources = self.in_resources;
+                    let orig_bypass = self.in_bypass_sub_flows;
+                    self.in_resources = false;
+                    self.in_bypass_sub_flows = false;
+                    let n = node.process_and_update_children(self);
+                    self.in_resources = orig_resources;
+                    self.in_bypass_sub_flows = orig_bypass;
+                    n?
+                } else {
+                    node.process_and_update_children(self)?
+                };
                 if let Some(fid) = fid {
-                    let node = node.process_and_update_children(self)?;
                     process_test_results(fid, node, &self)?
                 } else {
-                    Return::ProcessChildren
+                    Return::Replace(node)
+                }
+            }
+            PGM::SubFlow(_, fid) => {
+                let is_call_only = node.is_external_flow() || node.is_repeated_flow();
+                let node = if is_call_only {
+                    node.process_and_update_children(self)?
+                } else {
+                    let orig_resources = self.in_resources;
+                    let orig_bypass = self.in_bypass_sub_flows;
+                    self.in_resources = false;
+                    self.in_bypass_sub_flows = false;
+                    let n = node.process_and_update_children(self);
+                    self.in_resources = orig_resources;
+                    self.in_bypass_sub_flows = orig_bypass;
+                    n?
+                };
+                if let Some(fid) = fid {
+                    process_test_results(fid, node, &self)?
+                } else {
+                    Return::Replace(node)
                 }
             }
             PGM::Condition(cond) => match cond {
@@ -778,6 +843,96 @@ mod tests {
             ),
             node!(PGM::Condition, FlowCondition::IfFlag(vec!["t1_FAILED".to_string()]) =>
                 node!(PGM::Test, 3, FlowID::from_int(3)),
+            ),
+        );
+
+        assert_eq!(expected, run(&input)?);
+        Ok(())
+    }
+
+    #[test]
+    fn external_flow_ran_flag_is_omitted_in_resources_and_bypass_but_emitted_on_execution(
+    ) -> Result<()> {
+        use crate::prog_gen::flow_api::external_flow_node;
+
+        let declare_only = external_flow_node(
+            "pkg.flows.SHARED",
+            Some("DECLARE_ONLY"),
+            vec![],
+            Some(FlowID::from_str("declare_only")),
+            None,
+        )?;
+        let bypassed = external_flow_node(
+            "pkg.flows.SKIP",
+            Some("SKIP_EXT"),
+            vec![],
+            Some(FlowID::from_str("skip_ext")),
+            None,
+        )?;
+        let executed = external_flow_node(
+            "pkg.flows.SHARED",
+            Some("EXEC_CALL"),
+            vec![],
+            Some(FlowID::from_str("exec_call")),
+            None,
+        )?;
+        let nested_exec = external_flow_node(
+            "pkg.flows.INNER",
+            Some("INNER_EXT"),
+            vec![],
+            Some(FlowID::from_str("inner_ext")),
+            None,
+        )?;
+
+        let input = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Resources =>
+                declare_only.clone(),
+                node!(PGM::Group, "kept_local".to_string(), None, GroupType::Flow, None =>
+                    nested_exec.clone(),
+                    node!(PGM::Condition, FlowCondition::IfRan(vec![FlowID::from_str("inner_ext")]) =>
+                        node!(PGM::Test, 1, FlowID::from_int(1)),
+                    ),
+                ),
+            ),
+            node!(PGM::BypassSubFlows =>
+                bypassed.clone(),
+            ),
+            executed.clone(),
+            node!(PGM::Condition, FlowCondition::IfRan(vec![FlowID::from_str("declare_only")]) =>
+                node!(PGM::Test, 2, FlowID::from_int(2)),
+            ),
+            node!(PGM::Condition, FlowCondition::IfRan(vec![FlowID::from_str("skip_ext")]) =>
+                node!(PGM::Test, 3, FlowID::from_int(3)),
+            ),
+            node!(PGM::Condition, FlowCondition::IfRan(vec![FlowID::from_str("exec_call")]) =>
+                node!(PGM::Test, 4, FlowID::from_int(4)),
+            ),
+        );
+
+        let expected = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Resources =>
+                declare_only,
+                node!(PGM::Group, "kept_local".to_string(), None, GroupType::Flow, None =>
+                    nested_exec,
+                    node!(PGM::SetFlag, "inner_ext_RAN".to_string(), true, true),
+                    node!(PGM::Condition, FlowCondition::IfFlag(vec!["inner_ext_RAN".to_string()]) =>
+                        node!(PGM::Test, 1, FlowID::from_int(1)),
+                    ),
+                ),
+            ),
+            node!(PGM::BypassSubFlows =>
+                bypassed,
+            ),
+            executed,
+            node!(PGM::SetFlag, "exec_call_RAN".to_string(), true, true),
+            node!(PGM::Condition, FlowCondition::IfFlag(vec!["declare_only_RAN".to_string()]) =>
+                node!(PGM::Test, 2, FlowID::from_int(2)),
+            ),
+            node!(PGM::Condition, FlowCondition::IfFlag(vec!["skip_ext_RAN".to_string()]) =>
+                node!(PGM::Test, 3, FlowID::from_int(3)),
+            ),
+            node!(PGM::Condition, FlowCondition::IfFlag(vec!["exec_call_RAN".to_string()]) =>
+                node!(PGM::Test, 4, FlowID::from_int(4)),
             ),
         );
 

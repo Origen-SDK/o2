@@ -74,6 +74,20 @@ impl Processor<PGM> for CleanResources {
                 }
             }
             PGM::Test(_, _) => Ok(Return::ProcessChildren),
+            PGM::SubFlow(_, _) if self.in_resources && node.is_repeated_flow() => {
+                // A repeated sub-flow is an execution of an existing declaration, not a flow
+                // definition, so it is omitted inside resources blocks.
+                Ok(Return::None)
+            }
+            PGM::SubFlow(_, _) if self.in_resources && node.is_external_flow() => {
+                if self.keeping_flows {
+                    // Keep external flow declarations inside ResourcesKeepFlows without
+                    // executing them, matching kept local sub-flows.
+                    Ok(Return::Unmodified)
+                } else {
+                    Ok(Return::None)
+                }
+            }
             PGM::Group(_, _, GroupType::Flow, _) | PGM::SubFlow(_, _)
                 if self.in_resources && self.keeping_flows =>
             {

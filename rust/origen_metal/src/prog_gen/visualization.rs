@@ -126,7 +126,7 @@ impl<'a> GraphBuilder<'a> {
         if matches!(node.attrs, PGM::FlowDataOnly) {
             return SequenceResult::default();
         }
-        let Some((kind, label, test_id)) = describe_node(&node.attrs, self.model) else {
+        let Some((kind, label, test_id)) = describe_node(node, self.model) else {
             return self.build_sequence(&node.children, depth);
         };
 
@@ -473,8 +473,8 @@ fn parameter_value(value: &ParamValue) -> String {
     }
 }
 
-fn describe_node(attrs: &PGM, model: &Model) -> Option<(&'static str, String, Option<usize>)> {
-    Some(match attrs {
+fn describe_node(node: &Node<PGM>, model: &Model) -> Option<(&'static str, String, Option<usize>)> {
+    Some(match &node.attrs {
         PGM::Nil
         | PGM::DefTest(_, _, _, _, _)
         | PGM::DefTestInv(_, _, _)
@@ -504,7 +504,19 @@ fn describe_node(attrs: &PGM, model: &Model) -> Option<(&'static str, String, Op
         | PGM::LocalFlag(_)
         | PGM::LocalVariable(_) => return None,
         PGM::Flow(name) => ("flow", name.clone(), None),
-        PGM::SubFlow(name, _) => ("subflow", format!("Subflow: {}", name), None),
+        PGM::SubFlow(name, _) => {
+            if let Some(path) = node.external_flow_path() {
+                (
+                    "subflow",
+                    format!("External flow: {} ({})", name, path),
+                    None,
+                )
+            } else if node.is_repeated_flow() {
+                ("subflow", format!("Repeat subflow: {}", name), None)
+            } else {
+                ("subflow", format!("Subflow: {}", name), None)
+            }
+        }
         PGM::Test(id, flow_id) => {
             let name = model
                 .test_invocations
