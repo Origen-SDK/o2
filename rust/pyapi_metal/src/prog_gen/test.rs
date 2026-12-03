@@ -114,7 +114,8 @@ impl Test {
 
     /// Sets the given attribute. With render_default=True the attribute is rendered even when
     /// its value is its default, which the V93K flows otherwise leave out unless they render all
-    /// defaults.
+    /// defaults. A missing attribute set with allow_missing=True is dropped, its render_default
+    /// with it.
     #[pyo3(signature=(name, value, allow_missing=false, render_default=false))]
     pub fn set_attr(
         &self,
