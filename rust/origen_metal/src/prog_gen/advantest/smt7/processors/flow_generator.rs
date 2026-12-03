@@ -273,7 +273,11 @@ impl Processor<PGM> for FlowGenerator {
                         let test = self.model.tests.get(id).unwrap();
                         for (name, kind, value) in test.sorted_params() {
                             if let Some(v) = value {
-                                if !self.options.render_default_tmparams {
+                                // A parameter which is rendered regardless is never skipped, see
+                                // Test::render_defaults
+                                if !self.options.render_default_tmparams
+                                    && !test.renders_default(name)
+                                {
                                     // Skip this if the value is the same as the default value for this parameter, to reduce clutter in the output file
                                     let default_value = test.definition.default_values.get(name);
                                     if let Some(default_value) = default_value {

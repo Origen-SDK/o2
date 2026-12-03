@@ -123,6 +123,9 @@ impl AdjacentIfCombiner {
         Ok(results)
     }
 
+    /// Combines the two conditions into node1 with node2 as its else branch. The combined
+    /// condition keeps node1's marks, e.g. Node::whenever(), so it is laid out as the first of
+    /// the two is.
     fn combine(&mut self, node1: Box<Node<PGM>>, node2: Box<Node<PGM>>) -> Result<Box<Node<PGM>>> {
         let mut children = node1.process_and_box_children(self)?;
         let n2_children = node2.process_and_box_children(self)?;

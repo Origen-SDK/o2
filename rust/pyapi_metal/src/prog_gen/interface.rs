@@ -436,21 +436,36 @@ impl PyInterface {
     }
 
     /// Generates the content of the returned context manager only when the given tester
-    /// expression is true
-    #[pyo3(signature=(expression, **_kwargs))]
-    fn if_expr(&mut self, expression: &PyAny, _kwargs: Option<&PyDict>) -> PyResult<Condition> {
+    /// expression is true. With whenever=True it is given as Origen 1's `whenever`, which the
+    /// V93K SMT8 flow, formatted as Origen 1 does, lays out as Origen 1 lays out a `whenever`
+    /// block, with its braces on their own lines.
+    #[pyo3(signature=(expression, whenever=false, **_kwargs))]
+    fn if_expr(
+        &mut self,
+        expression: &PyAny,
+        whenever: bool,
+        _kwargs: Option<&PyDict>,
+    ) -> PyResult<Condition> {
         match flow_options::to_expression("if_expr", expression) {
-            Ok(v) => Ok(Condition::new(FlowCondition::IfExpr(v))),
+            Ok(v) => Ok(Condition::new_whenever(whenever, FlowCondition::IfExpr(v))),
             Err(e) => Err(PyTypeError::new_err(e.to_string())),
         }
     }
 
     /// Generates the content of the returned context manager only when the given tester
-    /// expression is false
-    #[pyo3(signature=(expression, **_kwargs))]
-    fn unless_expr(&mut self, expression: &PyAny, _kwargs: Option<&PyDict>) -> PyResult<Condition> {
+    /// expression is false, see if_expr() for whenever
+    #[pyo3(signature=(expression, whenever=false, **_kwargs))]
+    fn unless_expr(
+        &mut self,
+        expression: &PyAny,
+        whenever: bool,
+        _kwargs: Option<&PyDict>,
+    ) -> PyResult<Condition> {
         match flow_options::to_expression("unless_expr", expression) {
-            Ok(v) => Ok(Condition::new(FlowCondition::UnlessExpr(v))),
+            Ok(v) => Ok(Condition::new_whenever(
+                whenever,
+                FlowCondition::UnlessExpr(v),
+            )),
             Err(e) => Err(PyTypeError::new_err(e.to_string())),
         }
     }

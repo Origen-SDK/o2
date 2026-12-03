@@ -136,6 +136,10 @@ impl Processor<PGM> for ExtractToModel {
                     );
                     Return::None
                 }
+                PGM::RenderDefault(id, name) => {
+                    trace!(self.model.render_test_attr_default(*id, name), node);
+                    Return::None
+                }
                 PGM::SetLimit(test_id, inv_id, selector, value) => {
                     let t = {
                         if let Some(id) = test_id {

@@ -17,6 +17,10 @@ pub struct Node<T> {
     /// a renderer may format differently from a single value, see list_form()
     #[serde(skip)]
     list_form: bool,
+    /// True when the node is a condition which a renderer may lay out as Origen 1 lays out a
+    /// `whenever` block, see whenever()
+    #[serde(skip)]
+    whenever: bool,
     /// True when the node represents an invocation created without an explicit name, e.g. an
     /// IG-XL flow line created by `new_flow_line()`, see unnamed()
     #[serde(skip)]
@@ -67,6 +71,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            whenever: false,
             unnamed: false,
             children: Vec::new(),
             meta: None,
@@ -78,6 +83,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            whenever: false,
             unnamed: false,
             children: Vec::new(),
             meta: meta,
@@ -89,6 +95,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            whenever: false,
             unnamed: false,
             children: children.into_iter().map(|n| Box::new(n)).collect(),
             meta: None,
@@ -113,6 +120,20 @@ impl<T: Attrs> Node<T> {
     /// list_form()
     pub fn with_list_form(mut self, list_form: bool) -> Node<T> {
         self.list_form = list_form;
+        self
+    }
+
+    /// Returns true if the node is a condition given as Origen 1's `whenever`, e.g. an
+    /// `if_expr` called with `whenever=True`, which a renderer may lay out as Origen 1 lays out
+    /// a `whenever` block. It is false by default and kept by the methods which copy a node,
+    /// e.g. updated(), like list_form().
+    pub fn whenever(&self) -> bool {
+        self.whenever
+    }
+
+    /// Returns a copy of the node, marked as given as a `whenever` or not, see whenever()
+    pub fn with_whenever(mut self, whenever: bool) -> Node<T> {
+        self.whenever = whenever;
         self
     }
 
@@ -395,6 +416,7 @@ impl<T: Attrs> Node<T> {
             attrs: example_attrs,
             info: info,
             list_form: false,
+            whenever: false,
             unnamed: false,
             meta: None,
             children: nodes,
@@ -599,6 +621,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            whenever: self.whenever,
             unnamed: self.unnamed,
             meta: self.meta.clone(),
             children: nodes,
@@ -613,6 +636,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            whenever: self.whenever,
             unnamed: self.unnamed,
             meta: self.meta.clone(),
             children: nodes.into_iter().map(|n| Box::new(n)).collect(),
@@ -627,6 +651,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: self.info,
             list_form: self.list_form,
+            whenever: self.whenever,
             unnamed: self.unnamed,
             meta: self.meta.clone(),
             children: self.children.clone(),
@@ -657,6 +682,7 @@ impl<T: Attrs> Node<T> {
             },
             info: self.info,
             list_form: self.list_form,
+            whenever: self.whenever,
             unnamed: self.unnamed,
             children: match children {
                 Some(x) => x,

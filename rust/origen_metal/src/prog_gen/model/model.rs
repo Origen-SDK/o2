@@ -525,6 +525,27 @@ impl Model {
         )
     }
 
+    /// Renders the given attribute of the given test (method) even when its value is its
+    /// default, see Test::render_defaults. An attribute which the test does not have is ignored,
+    /// as its value is: set_test_attr() reports it, unless it was set with allow_missing, which
+    /// drops both. Only a test's attributes are rendered this way, the ID of anything else, e.g.
+    /// an invocation, is an error.
+    pub fn render_test_attr_default(&mut self, id: usize, name: &str) -> Result<()> {
+        match self.tests.get_mut(&id) {
+            Some(test) => {
+                if test.has_param(name) {
+                    test.render_default(name)?;
+                }
+                Ok(())
+            }
+            None => bail!(
+                "The attribute '{}' cannot be rendered at its default, ID '{}' is not a test method",
+                name,
+                id
+            ),
+        }
+    }
+
     pub fn add_test_collection_item(
         &mut self,
         parent_id: usize,
