@@ -17,6 +17,10 @@ pub struct Node<T> {
     /// a renderer may format differently from a single value, see list_form()
     #[serde(skip)]
     list_form: bool,
+    /// True when the node represents an invocation created without an explicit name, e.g. an
+    /// IG-XL flow line created by `new_flow_line()`, see unnamed()
+    #[serde(skip)]
+    unnamed: bool,
     pub meta: Option<Meta>,
     pub children: Vec<Box<Node<T>>>,
 }
@@ -63,6 +67,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            unnamed: false,
             children: Vec::new(),
             meta: None,
         }
@@ -73,6 +78,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            unnamed: false,
             children: Vec::new(),
             meta: meta,
         }
@@ -83,6 +89,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: Info::None,
             list_form: false,
+            unnamed: false,
             children: children.into_iter().map(|n| Box::new(n)).collect(),
             meta: None,
         }
@@ -106,6 +113,19 @@ impl<T: Attrs> Node<T> {
     /// list_form()
     pub fn with_list_form(mut self, list_form: bool) -> Node<T> {
         self.list_form = list_form;
+        self
+    }
+
+    /// Returns true if the node represents an invocation created without an explicit name, e.g.
+    /// an IG-XL flow line created by `new_flow_line()`. It is false by default, kept by the
+    /// methods which copy a node, e.g. updated(), and omitted from serialization.
+    pub fn unnamed(&self) -> bool {
+        self.unnamed
+    }
+
+    /// Returns a copy of the node, marked as unnamed or not, see unnamed()
+    pub fn with_unnamed(mut self, unnamed: bool) -> Node<T> {
+        self.unnamed = unnamed;
         self
     }
 
@@ -375,6 +395,7 @@ impl<T: Attrs> Node<T> {
             attrs: example_attrs,
             info: info,
             list_form: false,
+            unnamed: false,
             meta: None,
             children: nodes,
         }
@@ -578,6 +599,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            unnamed: self.unnamed,
             meta: self.meta.clone(),
             children: nodes,
         };
@@ -591,6 +613,7 @@ impl<T: Attrs> Node<T> {
             attrs: self.attrs.clone(),
             info: self.info,
             list_form: self.list_form,
+            unnamed: self.unnamed,
             meta: self.meta.clone(),
             children: nodes.into_iter().map(|n| Box::new(n)).collect(),
         };
@@ -604,6 +627,7 @@ impl<T: Attrs> Node<T> {
             attrs: attrs,
             info: self.info,
             list_form: self.list_form,
+            unnamed: self.unnamed,
             meta: self.meta.clone(),
             children: self.children.clone(),
         };
@@ -633,6 +657,7 @@ impl<T: Attrs> Node<T> {
             },
             info: self.info,
             list_form: self.list_form,
+            unnamed: self.unnamed,
             children: match children {
                 Some(x) => x,
                 None => self.children.clone(),

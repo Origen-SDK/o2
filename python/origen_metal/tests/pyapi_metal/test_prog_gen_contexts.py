@@ -1,5 +1,6 @@
 """Tests for exception-safe program-generation context managers."""
 
+import pickle
 import pytest
 import origen_metal._origen_metal as om
 
@@ -395,3 +396,685 @@ def test_smt8_keep_sub_flow_instance_case_option(tmp_path, keep_case):
     instance = "Vmin_800mV" if keep_case else "VMIN_800MV"
     assert f"flow {instance} calls flows.main.VMIN_800MV {{ }}" in main
     assert f"        {instance}.execute();\n" in main
+
+
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_basic_flow_tables_option(tmp_path, basic_flow_tables):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs1 = om.prog_gen.start_new_flow("flow1", None, None, None)
+    shared = igxl.functional("shared_func", pattern="pat_shared")
+    igxl.set_wait_flags(shared, "a")
+    interface.add_test(shared)
+    igxl.new_custom_test_instance(
+        "by_name_only",
+        "my_tml.LocalTest",
+        proc_type=".NET",
+        pin_levels="LEV_local",
+    )
+    interface.add_test("by_name_only")
+    interface.add_test("external_only")
+    igxl.new_job(
+        "prb1",
+        instances=["flow1_instances", "global_instances"],
+        flows="flow1_flow",
+    )
+    om.prog_gen.end_flow(refs1)
+
+    refs2 = om.prog_gen.start_new_flow("flow2", None, None, None)
+    interface.add_test(shared)
+    om.prog_gen.end_flow(refs2)
+
+    out_dir = tmp_path / ("basic" if basic_flow_tables else "classic")
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        files = om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    names = {str(f).replace("\\", "/").split("/")[-1] for f in files}
+    flow1_lines = [
+        line.split("\t")
+        for line in open(out_dir / "flow1_flow.txt").read().splitlines()
+    ]
+    flow2_lines = [
+        line.split("\t")
+        for line in open(out_dir / "flow2_flow.txt").read().splitlines()
+    ]
+    job_list = open(out_dir / "global.txt").read()
+
+    if basic_flow_tables:
+        assert "flow1_instances.txt" not in names
+        assert not (out_dir / "flow1_instances.txt").exists()
+        assert flow1_lines[0][0].startswith("DTFlowtableBasicSheet,version=2.0")
+        assert all(len(fields) == 181 for fields in flow1_lines)
+        assert all(len(fields) == 181 for fields in flow2_lines)
+
+        # Unnamed flow line leaves TName blank and preserves wait flag A across flows
+        row1 = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "shared_func")
+        row2 = next(r for r in flow2_lines[4:] if r[6] == "Test" and r[7] == "shared_func")
+        assert row1[8] == ""
+        assert row2[8] == ""
+        assert row1[77] == "-1"
+        assert row2[77] == "-1"
+
+        # Local instance called by name is inlined; external name passes through empty
+        local = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "by_name_only")
+        assert local[37] == ".NET"
+        assert local[38] == "my_tml.LocalTest"
+        assert local[46] == "LEV_local"
+        external = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "external_only")
+        assert all(field == "" for field in external[37:179])
+
+        # Omitted flow1_instances is removed from Job List while global_instances is kept
+        assert "\tglobal_instances\tflow1_flow\t" in job_list
+        assert "flow1_instances" not in job_list
+    else:
+        assert "flow1_instances.txt" in names
+        assert (out_dir / "flow1_instances.txt").exists()
+        assert flow1_lines[0][0].startswith("DTFlowtableSheet,version=2.2")
+        # Classic default preserves "_" for unnamed flow lines
+        row1 = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "shared_func")
+        assert row1[8] == "_"
+        assert "\tflow1_instances,global_instances\tflow1_flow\t" in job_list
+
+
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_direct_flow_line_preserves_name_and_parameter(tmp_path, basic_flow_tables):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("direct_line", None, None, None)
+    flow_line = igxl.new_flow_line()
+    assert flow_line.name == "_"
+    interface.add_test(flow_line)
+
+    raw_ast = pickle.loads(bytes(om.prog_gen.ast()))
+    def_nodes = [
+        child
+        for child in raw_ast["children"]
+        if isinstance(child.get("attrs"), tuple) and child["attrs"][0] == "DefTestInv"
+    ]
+    test_nodes = [
+        child
+        for child in raw_ast["children"]
+        if isinstance(child.get("attrs"), tuple) and child["attrs"][0] == "Test"
+    ]
+    assert len(def_nodes) == 1
+    assert len(test_nodes) == 1
+    inv_id = test_nodes[0]["attrs"][1][0]
+    assert def_nodes[0]["attrs"] == ("DefTestInv", [inv_id, "_", ("ULTRAFLEX",)])
+    assert set(def_nodes[0].keys()) == {"attrs", "children", "info", "meta"}
+    assert "unnamed" not in def_nodes[0]
+    assert "DefUnnamedTestInv" not in om.prog_gen.ast_str()
+
+    om.prog_gen.end_flow(refs)
+
+    out_dir = tmp_path / ("basic" if basic_flow_tables else "classic")
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    flow_lines = [
+        line.split("\t")
+        for line in open(out_dir / "direct_line_flow.txt").read().splitlines()
+    ]
+    row = next(r for r in flow_lines[4:] if r[6] == "Test")
+    assert row[7] == "_"
+    assert row[8] == ("" if basic_flow_tables else "_")
+
+
+@pytest.mark.parametrize("library_first", [True, False])
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_basic_flow_tables_cross_flow_string_calls(
+    tmp_path, library_first, basic_flow_tables
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    def build_library():
+        refs = om.prog_gen.start_new_flow("library", None, None, None)
+        igxl.new_custom_test_instance(
+            "from_other_flow",
+            "Library.Routine",
+            proc_type=".NET",
+        )
+        om.prog_gen.end_flow(refs)
+
+    def build_consumer():
+        refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+        interface.add_test("from_other_flow")
+        interface.add_test("external_only")
+        igxl.new_job(
+            "prb1",
+            instances=["library_instances", "external_instances"],
+            flows="consumer_flow",
+        )
+        om.prog_gen.end_flow(refs)
+
+    if library_first:
+        build_library()
+        build_consumer()
+    else:
+        build_consumer()
+        build_library()
+
+    out_dir = tmp_path / f"{'lib_first' if library_first else 'consumer_first'}_{basic_flow_tables}"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    consumer_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    job_list = open(out_dir / "global.txt").read()
+
+    if basic_flow_tables:
+        assert not (out_dir / "library_instances.txt").exists()
+        cross = next(r for r in consumer_lines[4:] if r[6] == "Test" and r[7] == "from_other_flow")
+        assert cross[37] == ".NET"
+        assert cross[38] == "Library.Routine"
+        external = next(r for r in consumer_lines[4:] if r[6] == "Test" and r[7] == "external_only")
+        assert all(field == "" for field in external[37:179])
+        assert "\texternal_instances\tconsumer_flow\t" in job_list
+        assert "library_instances" not in job_list
+    else:
+        assert (out_dir / "library_instances.txt").exists()
+        assert "\tlibrary_instances,external_instances\tconsumer_flow\t" in job_list
+
+
+@pytest.mark.parametrize("alpha_first", [True, False])
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_basic_flow_tables_local_collision_with_later_flow(
+    tmp_path, alpha_first, basic_flow_tables
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    def build_alpha():
+        refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+        igxl.new_custom_test_instance(
+            "shared",
+            "Alpha.Routine",
+            proc_type=".NET",
+        )
+        interface.add_test("shared")
+        igxl.new_job(
+            "job_alpha",
+            instances=["alpha_instances"],
+            flows="alpha_flow",
+        )
+        om.prog_gen.end_flow(refs)
+
+    def build_beta():
+        refs = om.prog_gen.start_new_flow("beta", None, None, None)
+        beta_shared = igxl.new_custom_test_instance(
+            "shared",
+            "Beta.Routine",
+            proc_type=".NET",
+        )
+        interface.add_test(beta_shared)
+        igxl.new_job(
+            "job_beta",
+            instances=["beta_instances"],
+            flows="beta_flow",
+        )
+        om.prog_gen.end_flow(refs)
+
+    if alpha_first:
+        build_alpha()
+        build_beta()
+    else:
+        build_beta()
+        build_alpha()
+
+    out_dir = tmp_path / f"{'alpha_first' if alpha_first else 'beta_first'}_{basic_flow_tables}"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    alpha_lines = [
+        line.split("\t")
+        for line in open(out_dir / "alpha_flow.txt").read().splitlines()
+    ]
+    beta_lines = [
+        line.split("\t")
+        for line in open(out_dir / "beta_flow.txt").read().splitlines()
+    ]
+    job_list = open(out_dir / "global.txt").read()
+
+    if basic_flow_tables:
+        assert not (out_dir / "alpha_instances.txt").exists()
+        assert not (out_dir / "beta_instances.txt").exists()
+        alpha_row = next(r for r in alpha_lines[4:] if r[6] == "Test" and r[7] == "shared")
+        assert alpha_row[37] == ".NET"
+        assert alpha_row[38] == "Alpha.Routine"
+        expected_beta_param = "shared_v2" if alpha_first else "shared_v1"
+        beta_row = next(r for r in beta_lines[4:] if r[6] == "Test" and r[7] == expected_beta_param)
+        assert beta_row[37] == ".NET"
+        assert beta_row[38] == "Beta.Routine"
+        assert "alpha_instances" not in job_list
+        assert "beta_instances" not in job_list
+    else:
+        assert (out_dir / "alpha_instances.txt").exists()
+        assert (out_dir / "beta_instances.txt").exists()
+        assert "\talpha_instances\talpha_flow\t" in job_list
+        assert "\tbeta_instances\tbeta_flow\t" in job_list
+
+
+def test_ultraflex_basic_flow_tables_cross_flow_job_sheet_disambiguation(tmp_path):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("consumer_alpha", None, None, None)
+    interface.add_test("shared")
+    igxl.new_job(
+        "job_alpha",
+        instances=["lib_alpha_instances"],
+        flows="consumer_alpha_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer_beta", None, None, None)
+    interface.add_test("shared")
+    igxl.new_job(
+        "job_beta",
+        instances=["lib_beta_instances"],
+        flows="consumer_beta_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("lib_alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("lib_beta", None, None, None)
+    igxl.new_custom_test_instance("shared", "Beta.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    out_dir = tmp_path / "basic"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    ca_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_alpha_flow.txt").read().splitlines()
+    ]
+    cb_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_beta_flow.txt").read().splitlines()
+    ]
+    ca_row = next(r for r in ca_lines[4:] if r[6] == "Test" and r[7] == "shared")
+    cb_row = next(r for r in cb_lines[4:] if r[6] == "Test" and r[7] == "shared")
+    assert (ca_row[37], ca_row[38]) == (".NET", "Alpha.Routine")
+    assert (cb_row[37], cb_row[38]) == (".NET", "Beta.Routine")
+
+
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_wait_flags_resources_and_later_flow(tmp_path, basic_flow_tables):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs1 = om.prog_gen.start_new_flow("flow1", None, None, None)
+    res_only = igxl.functional("res_only", pattern="pat_res")
+    normal_then_res = igxl.functional("normal_then_res", pattern="pat_norm")
+    later_flag = igxl.functional("later_flag", pattern="pat_later")
+    igxl.set_wait_flags(normal_then_res, "a")
+    with interface.resources():
+        igxl.set_wait_flags(res_only, "b")
+        igxl.set_wait_flags(normal_then_res, "b")
+    interface.add_test(res_only)
+    interface.add_test(normal_then_res)
+    interface.add_test(later_flag)
+    om.prog_gen.end_flow(refs1)
+
+    refs2 = om.prog_gen.start_new_flow("flow2", None, None, None)
+    igxl.set_wait_flags(later_flag, "a")
+    interface.add_test(later_flag)
+    om.prog_gen.end_flow(refs2)
+
+    out_dir = tmp_path / ("basic" if basic_flow_tables else "classic")
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    if basic_flow_tables:
+        flow1_lines = [
+            line.split("\t")
+            for line in open(out_dir / "flow1_flow.txt").read().splitlines()
+        ]
+        flow2_lines = [
+            line.split("\t")
+            for line in open(out_dir / "flow2_flow.txt").read().splitlines()
+        ]
+        row_res = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "res_only")
+        row_norm = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "normal_then_res")
+        row_later_1 = next(r for r in flow1_lines[4:] if r[6] == "Test" and r[7] == "later_flag")
+        row_later_2 = next(r for r in flow2_lines[4:] if r[6] == "Test" and r[7] == "later_flag")
+        # Arg0 is at index 49, so Arg28=77, Arg29=78
+        assert row_res[77:79] == ["-2", "-2"]
+        assert row_norm[77:79] == ["-1", "-2"]
+        assert row_later_1[77:79] == ["-1", "-2"]
+        assert row_later_2[77:79] == ["-1", "-2"]
+    else:
+        inst_rows = {
+            fields[1]: fields
+            for fields in (
+                line.split("\t")
+                for line in open(out_dir / "flow1_instances.txt").read().splitlines()[4:]
+            )
+        }
+        # Leading tab at index 0, Test Name at 1, Arg0 at 14, so Arg28=42, Arg29=43
+        assert inst_rows["res_only"][42:44] == ["-2", "-2"]
+        assert inst_rows["normal_then_res"][42:44] == ["-1", "-2"]
+        assert inst_rows["later_flag"][42:44] == ["-2", "-2"]
+
+
+def test_ultraflex_blank_unnamed_tname_override(tmp_path):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("classic_opt_in", None, None, None)
+    inst = igxl.functional("func_a", pattern="pat_a")
+    interface.add_test(inst)
+    om.prog_gen.end_flow(refs)
+
+    out_dir = tmp_path / "classic_blank"
+    try:
+        om.prog_gen.set_ultraflex_options(
+            basic_flow_tables=False,
+            blank_unnamed_tname=True,
+        )
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    lines = [
+        line.split("\t")
+        for line in open(out_dir / "classic_opt_in_flow.txt").read().splitlines()
+    ]
+    row = next(r for r in lines[4:] if r[6] == "Test" and r[7] == "func_a")
+    assert row[8] == ""
+
+
+@pytest.mark.parametrize("provider_first", [True, False])
+def test_ultraflex_basic_flow_tables_local_collision_honors_provider_only_job_sheet(
+    tmp_path, provider_first
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    def build_provider():
+        refs = om.prog_gen.start_new_flow("provider", None, None, None)
+        igxl.new_custom_test_instance("shared", "Provider.Routine", proc_type=".NET")
+        om.prog_gen.end_flow(refs)
+
+    def build_consumer():
+        refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+        igxl.new_custom_test_instance("shared", "Local.Routine", proc_type=".NET")
+        interface.add_test("shared")
+        igxl.new_job(
+            "job_provider_only",
+            instances=["provider_instances"],
+            flows="consumer_flow",
+        )
+        om.prog_gen.end_flow(refs)
+
+    if provider_first:
+        build_provider()
+        build_consumer()
+    else:
+        build_consumer()
+        build_provider()
+
+    out_dir = tmp_path / ("provider_first" if provider_first else "consumer_first")
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    consumer_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    row = next(r for r in consumer_lines[4:] if r[6] == "Test" and r[7] == "shared")
+    assert (row[37], row[38]) == (".NET", "Provider.Routine")
+
+
+def test_ultraflex_basic_flow_tables_shared_ungated_row_generated_vs_external_job(
+    tmp_path,
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    # Classic mode continues to render the ungated shared flow without error.
+    classic_dir = tmp_path / "classic"
+    om.prog_gen.set_ultraflex_options(basic_flow_tables=False)
+    om.prog_gen.render_program_for("ultraflex", str(classic_dir))
+    classic_jobs = open(classic_dir / "global.txt").read()
+    assert "\talpha_instances\tconsumer_flow\t" in classic_jobs
+    assert "\texternal_instances\tconsumer_flow\t" in classic_jobs
+
+    # Basic mode rejects an ungated row whose active jobs resolve differently.
+    basic_dir = tmp_path / "basic"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        with pytest.raises(RuntimeError, match="if_job"):
+            om.prog_gen.render_program_for("ultraflex", str(basic_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+
+def test_ultraflex_basic_flow_tables_gated_shared_row_generated_vs_external_job(
+    tmp_path,
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    with interface.if_job("job_a"):
+        interface.add_test("shared")
+    with interface.if_job("job_b"):
+        interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    out_dir = tmp_path / "basic_gated"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    consumer_lines = [
+        line.split("\t")
+        for line in open(out_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    shared_rows = [
+        r for r in consumer_lines[4:] if r[6] == "Test" and r[7] == "shared"
+    ]
+    assert len(shared_rows) == 2
+    assert shared_rows[0][3] == "JOB_A"
+    assert (shared_rows[0][37], shared_rows[0][38]) == (".NET", "Alpha.Routine")
+    assert shared_rows[1][3] == "JOB_B"
+    assert shared_rows[1][37] == ""
+    assert shared_rows[1][38] == ""
+    job_list = open(out_dir / "global.txt").read()
+    assert "alpha_instances" not in job_list
+    assert "\texternal_instances\tconsumer_flow\t" in job_list
+
+
+def test_ultraflex_basic_flow_tables_nested_job_gate_matches_instance_resolution(
+    tmp_path,
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    with interface.if_job(["job_a", "job_b"]):
+        with interface.if_job("job_a"):
+            interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    # Classic mode preserves the original Job column output unchanged.
+    classic_dir = tmp_path / "classic"
+    om.prog_gen.set_ultraflex_options(basic_flow_tables=False)
+    om.prog_gen.render_program_for("ultraflex", str(classic_dir))
+    classic_lines = [
+        line.split("\t")
+        for line in open(classic_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    classic_rows = [
+        r for r in classic_lines[4:] if r[6] == "Test" and r[7] == "shared"
+    ]
+    assert len(classic_rows) == 1
+    assert classic_rows[0][3] == "JOB_A,JOB_B,JOB_A"
+
+    # Basic mode emits the same effective gate (JOB_A) that instance resolution uses.
+    basic_dir = tmp_path / "basic"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(basic_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    basic_lines = [
+        line.split("\t")
+        for line in open(basic_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    basic_rows = [
+        r for r in basic_lines[4:] if r[6] == "Test" and r[7] == "shared"
+    ]
+    assert len(basic_rows) == 1
+    assert basic_rows[0][3] == "JOB_A"
+    assert (basic_rows[0][37], basic_rows[0][38]) == (".NET", "Alpha.Routine")
+
+
+def test_ultraflex_basic_flow_tables_flat_duplicate_and_disjoint_job_gates(
+    tmp_path,
+):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    with interface.if_job(["job_a", "job_b", "job_a"]):
+        interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        with pytest.raises(RuntimeError, match="if_job"):
+            om.prog_gen.render_program_for("ultraflex", str(tmp_path / "dup"))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    # Disjoint nested positive gates omit the unreachable Basic row cleanly.
+    om.prog_gen.reset()
+    refs = om.prog_gen.start_new_flow("alpha", None, None, None)
+    igxl.new_custom_test_instance("shared", "Alpha.Routine", proc_type=".NET")
+    om.prog_gen.end_flow(refs)
+
+    refs = om.prog_gen.start_new_flow("consumer", None, None, None)
+    with interface.if_job("job_a"):
+        with interface.if_job("job_b"):
+            interface.add_test("shared")
+    igxl.new_job(
+        "job_a",
+        instances=["alpha_instances"],
+        flows="consumer_flow",
+    )
+    igxl.new_job(
+        "job_b",
+        instances=["external_instances"],
+        flows="consumer_flow",
+    )
+    om.prog_gen.end_flow(refs)
+
+    disjoint_dir = tmp_path / "disjoint"
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=True)
+        om.prog_gen.render_program_for("ultraflex", str(disjoint_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    disjoint_lines = [
+        line.split("\t")
+        for line in open(disjoint_dir / "consumer_flow.txt").read().splitlines()
+    ]
+    disjoint_rows = [
+        r for r in disjoint_lines[4:] if r[6] == "Test" and r[7] == "shared"
+    ]
+    assert disjoint_rows == []

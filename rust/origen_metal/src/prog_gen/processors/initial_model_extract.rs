@@ -66,11 +66,22 @@ impl Processor<PGM> for ExtractToModel {
                     Return::None
                 }
                 PGM::DefTestInv(id, name, _) => {
-                    trace!(
-                        self.model
-                            .add_test_invocation(*id, name.to_owned(), &self.tester),
-                        node
-                    );
+                    if node.unnamed() {
+                        trace!(
+                            self.model.add_unnamed_test_invocation(
+                                *id,
+                                name.to_owned(),
+                                &self.tester
+                            ),
+                            node
+                        );
+                    } else {
+                        trace!(
+                            self.model
+                                .add_test_invocation(*id, name.to_owned(), &self.tester),
+                            node
+                        );
+                    }
                     Return::None
                 }
                 PGM::AssignTestToInv(inv_id, test_id) => {

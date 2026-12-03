@@ -93,7 +93,30 @@ impl TestInvocation {
         allow_missing: bool,
         kwargs: Option<&PyDict>,
     ) -> Result<TestInvocation> {
-        let id = flow_api::define_test_invocation(&name, &tester, src_caller_meta())?;
+        Self::new_with_unnamed(name, tester, allow_missing, kwargs, false)
+    }
+
+    pub fn new_unnamed(
+        name: String,
+        tester: SupportedTester,
+        allow_missing: bool,
+        kwargs: Option<&PyDict>,
+    ) -> Result<TestInvocation> {
+        Self::new_with_unnamed(name, tester, allow_missing, kwargs, true)
+    }
+
+    fn new_with_unnamed(
+        name: String,
+        tester: SupportedTester,
+        allow_missing: bool,
+        kwargs: Option<&PyDict>,
+        unnamed: bool,
+    ) -> Result<TestInvocation> {
+        let id = if unnamed {
+            flow_api::define_unnamed_test_invocation(&name, &tester, src_caller_meta())?
+        } else {
+            flow_api::define_test_invocation(&name, &tester, src_caller_meta())?
+        };
 
         let t = TestInvocation {
             name: name,

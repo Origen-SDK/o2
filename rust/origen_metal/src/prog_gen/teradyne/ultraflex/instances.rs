@@ -13,6 +13,25 @@ const INSTANCE_PREFIX: [&str; 4] = [
     "",
 ];
 
+/// The fields of a test instance row: its name, its Test Procedure, spec and sheet parameter
+/// columns (Type to Overlay), Arg0 to Arg129 and its comment
+pub(super) const INSTANCE_FIELDS: usize = 144;
+/// The test procedure, spec and sheet parameter parameters, in the order of their columns
+const INSTANCE_COLUMNS: [&str; 12] = [
+    "proc_type",
+    "proc_name",
+    "proc_called_as",
+    "dc_category",
+    "dc_selector",
+    "ac_category",
+    "ac_selector",
+    "time_sets",
+    "edge_sets",
+    "pin_levels",
+    "mixedsignal_timing",
+    "overlay",
+];
+
 fn param(value: Option<&ParamValue>) -> String {
     value.map(ToString::to_string).unwrap_or_default()
 }
@@ -111,57 +130,56 @@ impl FlowGenerator {
         });
         let mut rendered_names = HashSet::new();
         for id in ids {
-            if let Some(test) = self.model.tests.get(&id) {
-                let rendered_name = self
-                    .instance_names
-                    .get(&id)
-                    .cloned()
-                    .expect("every test must have a rendered UltraFLEX instance name");
-                if !rendered_names.insert(rendered_name.clone()) {
+            if let Some(fields) = self.instance_fields(id, &self.wait_flags)? {
+                if !rendered_names.insert(fields[0].clone()) {
                     continue;
-                }
-                let mut fields = vec![String::new(); 144];
-                fields[0] = rendered_name;
-                let names = [
-                    "proc_type",
-                    "proc_name",
-                    "proc_called_as",
-                    "dc_category",
-                    "dc_selector",
-                    "ac_category",
-                    "ac_selector",
-                    "time_sets",
-                    "edge_sets",
-                    "pin_levels",
-                    "mixedsignal_timing",
-                    "overlay",
-                ];
-                for (offset, name) in names.iter().enumerate() {
-                    fields[offset + 1] = param(test.get(name)?);
-                }
-                for arg in 0..=129 {
-                    let key = format!("arg{}", arg);
-                    if test.has_param(&key) {
-                        fields[13 + arg] = param(test.get(&key)?);
-                    }
-                }
-                if let Some(flags) = self.wait_flags.get(&id) {
-                    for flag in flags {
-                        let offset = match flag.to_ascii_lowercase().as_str() {
-                            "a" => Some(0),
-                            "b" => Some(1),
-                            "c" => Some(2),
-                            "d" => Some(3),
-                            _ => None,
-                        };
-                        if let Some(offset) = offset {
-                            fields[13 + 28 + offset] = "-1".to_string();
-                        }
-                    }
                 }
                 writeln!(file, "\t{}", fields.join("\t"))?;
             }
         }
         Ok(())
+    }
+
+    /// The fields of the given test's instance row, see `INSTANCE_FIELDS`, or None when the
+    /// model has no such test
+    pub(super) fn instance_fields(
+        &self,
+        id: usize,
+        wait_flags: &HashMap<usize, Vec<String>>,
+    ) -> Result<Option<Vec<String>>> {
+        let test = match self.model.tests.get(&id) {
+            Some(test) => test,
+            None => return Ok(None),
+        };
+        let mut fields = vec![String::new(); INSTANCE_FIELDS];
+        fields[0] = self
+            .instance_names
+            .get(&id)
+            .cloned()
+            .expect("every test must have a rendered UltraFLEX instance name");
+        for (offset, name) in INSTANCE_COLUMNS.iter().enumerate() {
+            fields[offset + 1] = param(test.get(name)?);
+        }
+        for arg in 0..=129 {
+            let key = format!("arg{}", arg);
+            if test.has_param(&key) {
+                fields[13 + arg] = param(test.get(&key)?);
+            }
+        }
+        if let Some(flags) = wait_flags.get(&id) {
+            for flag in flags {
+                let offset = match flag.to_ascii_lowercase().as_str() {
+                    "a" => Some(0),
+                    "b" => Some(1),
+                    "c" => Some(2),
+                    "d" => Some(3),
+                    _ => None,
+                };
+                if let Some(offset) = offset {
+                    fields[13 + 28 + offset] = "-1".to_string();
+                }
+            }
+        }
+        Ok(Some(fields))
     }
 }
