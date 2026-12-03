@@ -1,8 +1,8 @@
-use super::ParamValue;
 use super::{
     BinType, FlowCondition, FlowID, GroupType, Limit, LimitSelector, LoopCount, PatternGroupType,
     ResourcesType, UniquenessOption,
 };
+use super::{ParamValue, SetupRefValue};
 use crate::ast::Meta;
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::prog_gen::PGM;
@@ -81,6 +81,20 @@ pub fn set_test_attr(
 /// otherwise left out unless all defaults are rendered, see Test::render_defaults
 pub fn render_test_attr_default(id: usize, name: &str, meta: Option<Meta>) -> Result<()> {
     let n = node!(PGM::RenderDefault, id, name.to_owned(); meta);
+    FLOW.push(n)?;
+    Ok(())
+}
+
+/// Set a typed setupRef attribute (or list containing setupRefs) on a test, invocation, or collection item
+pub fn set_test_setup_ref_attr(
+    id: usize,
+    name: &str,
+    value: SetupRefValue,
+    allow_missing: bool,
+    meta: Option<Meta>,
+) -> Result<()> {
+    let n = node!(PGM::SetAttr, id, name.to_owned(), None, allow_missing; meta)
+        .with_setup_ref_value(value);
     FLOW.push(n)?;
     Ok(())
 }
@@ -454,6 +468,11 @@ pub fn is_identifier(name: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Returns true if `value` is a non-empty dot-separated sequence of ASCII identifiers.
+pub fn is_dotted_identifier(value: &str) -> bool {
+    !value.is_empty() && value.split('.').all(is_identifier)
 }
 
 /// Start a loop which repeats its contents `count` times, the returned reference should be

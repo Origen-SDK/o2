@@ -144,4 +144,75 @@ mod tests {
             Ok(())
         })
     }
+
+    #[test]
+    fn converts_and_validates_setup_ref_values() -> PyResult<()> {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "_origen_metal")?;
+            _origen_metal(py, module)?;
+            let pg = module.getattr("prog_gen")?;
+
+            let sr = pg.getattr("SetupRef")?.call1(("pkg.specs.Main",))?;
+            let sr_fn = pg.getattr("setup_ref")?.call1(("pkg.specs.Main",))?;
+            assert_eq!(
+                sr.getattr("reference")?.extract::<String>()?,
+                "pkg.specs.Main"
+            );
+            assert_eq!(sr.str()?.to_str()?, "setupRef(pkg.specs.Main)");
+            assert!(sr.eq(sr_fn)?);
+
+            assert_eq!(
+                crate::prog_gen::to_attr_value(sr)?,
+                crate::prog_gen::PyAttrValue::SetupRef(
+                    origen_metal::prog_gen::SetupRefValue::setup_ref("pkg.specs.Main").unwrap()
+                )
+            );
+
+            let list = pyo3::types::PyList::new(py, [sr]);
+            assert_eq!(
+                crate::prog_gen::to_attr_value(list)?,
+                crate::prog_gen::PyAttrValue::SetupRef(
+                    origen_metal::prog_gen::SetupRefValue::List(vec![
+                        origen_metal::prog_gen::SetupRefListItem::SetupRef(
+                            origen_metal::prog_gen::SetupRef::new("pkg.specs.Main").unwrap()
+                        )
+                    ])
+                )
+            );
+
+            // Plain ParamValue conversion rejects SetupRef rather than stringifying it
+            assert!(crate::prog_gen::to_param_value(sr).is_err());
+
+            assert!(pg.getattr("SetupRef")?.call1(("invalid..ref",)).is_err());
+            assert!(pg
+                .getattr("SetupRef")?
+                .call1(("setupRef(pkg.specs.Main)",))
+                .is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rust_test_invocation_set_attr_signature_is_preserved() -> PyResult<()> {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "_origen_metal")?;
+            _origen_metal(py, module)?;
+            let pg = module.getattr("prog_gen")?;
+            pg.getattr("reset")?.call0()?;
+            let refs = pg.getattr("start_new_flow")?.call1((
+                "sig_check",
+                py.None(),
+                py.None(),
+                py.None(),
+            ))?;
+            let mut igxl = crate::prog_gen::tester_apis::IGXL::new(Some("ultraflex".to_string()))?;
+            let flow_line = igxl.new_flow_line(false, None)?;
+            flow_line.set_attr("number", Some(ParamValue::UInt(1)), false)?;
+            pg.getattr("end_flow")?.call1((refs,))?;
+            pg.getattr("reset")?.call0()?;
+            Ok(())
+        })
+    }
 }
