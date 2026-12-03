@@ -254,6 +254,35 @@ def test_repeated_sub_flow_o1_formatting_and_kept_resources_flow(tmp_path):
     assert "SHARED_FAILED = 1;" in flow
 
 
+def test_sub_flow_declared_when_passed_is_repeated_when_failed_after_a_bin(tmp_path):
+    """The bin puts the test's failed branch ahead of its passed one, which declares the
+    sub-flow that the failed branch repeats"""
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(8)
+    refs = om.prog_gen.start_new_flow("bin_rep", None, None, None)
+    interface.add_test(v93k.new_test_suite("check_test"), id="check", bin=10)
+    with interface.if_passed("check"):
+        with interface.group("shared"):
+            interface.add_test("shared_test")
+    with interface.if_failed("check"):
+        with interface.group("shared", repeat=True):
+            pass
+    om.prog_gen.end_flow(refs)
+    om.prog_gen.render_program_for("V93KSMT8", str(tmp_path))
+
+    assert _rel_flow_files(tmp_path) == ["BIN_REP.flow", "bin_rep/SHARED.flow"]
+    flow = (tmp_path / "flows" / "BIN_REP.flow").read_text()
+    assert flow.count("flow SHARED calls flows.bin_rep.SHARED { }") == 1
+    assert (
+        "        check_test.execute();\n"
+        "        if (check_test.pass) {\n"
+        "            SHARED.execute();\n"
+        "        } else {\n"
+        "            SHARED.execute();\n"
+        "        }\n"
+    ) in flow
+
+
 def test_repeat_group_context_is_exception_safe(tmp_path):
     interface = om.interface.PyInterface()
     refs = om.prog_gen.start_new_flow("exc_safe", None, None, None)
