@@ -165,6 +165,30 @@ pub fn execute_test(id: usize, flow_id: FlowID, meta: Option<Meta>) -> Result<()
     FLOW.push(n)
 }
 
+/// Re-execute an already-declared test (or invocation) in the current flow without
+/// emitting a duplicate suite declaration on testers with flow-scoped suite blocks
+/// (e.g. V93K SMT8).
+pub fn repeat_test(id: usize, flow_id: FlowID, meta: Option<Meta>) -> Result<()> {
+    let n = node!(PGM::Test, id, flow_id; meta).with_repeat(true);
+    FLOW.push(n)
+}
+
+/// Re-execute an already-declared test (or invocation) in the current flow with optional per-run
+/// softbin and test-number overrides, without modifying the declared suite.
+pub fn repeat_test_with_overrides(
+    id: usize,
+    flow_id: FlowID,
+    softbin: Option<usize>,
+    number: Option<usize>,
+    meta: Option<Meta>,
+) -> Result<()> {
+    let n = node!(PGM::Test, id, flow_id; meta)
+        .with_repeat(true)
+        .with_repeat_softbin(softbin)
+        .with_repeat_number(number);
+    FLOW.push(n)
+}
+
 /// Execute the given test (or invocation) from the current flow, where the test is a string that
 /// will be rendered verbatim to the flow - no linkage to an actual test object will be checked or
 /// inserted by Origen
@@ -177,6 +201,20 @@ pub fn execute_test_str(
     meta: Option<Meta>,
 ) -> Result<()> {
     let n = node!(PGM::TestStr, name, flow_id, bin, softbin, number; meta);
+    FLOW.push(n)
+}
+
+/// Re-execute an already-declared test suite by name in the current flow without emitting a
+/// duplicate suite declaration on testers with flow-scoped suite blocks (e.g. V93K SMT8).
+pub fn repeat_test_str(
+    name: String,
+    flow_id: FlowID,
+    bin: Option<usize>,
+    softbin: Option<usize>,
+    number: Option<usize>,
+    meta: Option<Meta>,
+) -> Result<()> {
+    let n = node!(PGM::TestStr, name, flow_id, bin, softbin, number; meta).with_repeat(true);
     FLOW.push(n)
 }
 

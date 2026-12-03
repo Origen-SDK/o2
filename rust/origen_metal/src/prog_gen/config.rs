@@ -22,6 +22,8 @@ pub struct Config {
     smt8_o1_formatting: RwLock<bool>,
     /// Keep the case of V93K SMT8 sub-flow instance names
     smt8_keep_sub_flow_instance_case: RwLock<bool>,
+    /// Write `bypass = true;` in the block of a V93K SMT8 test suite which is bypassed
+    smt8_emit_suite_bypass: RwLock<bool>,
     /// Render UltraFLEX flows as Basic flow tables, with their test instances inline
     ultraflex_basic_flow_tables: RwLock<bool>,
     /// Leave TName blank for unnamed UltraFLEX flow lines; `None` follows
@@ -60,6 +62,7 @@ impl Default for Config {
             smt8_empty_else: RwLock::new(true),
             smt8_o1_formatting: RwLock::new(false),
             smt8_keep_sub_flow_instance_case: RwLock::new(false),
+            smt8_emit_suite_bypass: RwLock::new(false),
             ultraflex_basic_flow_tables: RwLock::new(false),
             ultraflex_blank_unnamed_tname: RwLock::new(None),
         }
@@ -208,6 +211,18 @@ impl Config {
     /// Returns true if a V93K SMT8 sub-flow instance name keeps the case it is given
     pub fn smt8_keep_sub_flow_instance_case(&self) -> bool {
         *self.smt8_keep_sub_flow_instance_case.read()
+    }
+
+    /// Set whether a V93K SMT8 test suite whose `bypass` attribute is true is written with
+    /// `bypass = true;` at the end of its block, which it is not by default. It is opt-in since
+    /// an application may already add that line to the flow files it generates itself.
+    pub fn set_smt8_emit_suite_bypass(&self, emit: bool) {
+        *self.smt8_emit_suite_bypass.write() = emit;
+    }
+
+    /// Returns true if a bypassed V93K SMT8 test suite is written with `bypass = true;`
+    pub fn smt8_emit_suite_bypass(&self) -> bool {
+        *self.smt8_emit_suite_bypass.read()
     }
 
     /// Set whether UltraFLEX flows are rendered as Basic flow tables, which they are not by

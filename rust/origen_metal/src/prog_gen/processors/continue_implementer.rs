@@ -43,6 +43,43 @@ impl Processor<PGM> for ContinueImplementer {
                     Return::Unmodified
                 }
             }
+            PGM::Test(_, _) if node.repeat() => {
+                let has_continue = self.cont
+                    || node.children.iter().any(|n| {
+                        matches!(n.attrs, PGM::OnFailed(_))
+                            && n.children.iter().any(|c| matches!(c.attrs, PGM::Continue))
+                    });
+                let children = node.process_and_box_children(self)?;
+                let mut updated = node.updated(None, Some(children), None);
+                if has_continue {
+                    updated = updated.with_repeat_softbin(None);
+                }
+                Return::Replace(updated)
+            }
+            PGM::TestStr(name, flow_id, _bin, _softbin, number) if node.repeat() => {
+                let has_continue = self.cont
+                    || node.children.iter().any(|n| {
+                        matches!(n.attrs, PGM::OnFailed(_))
+                            && n.children.iter().any(|c| matches!(c.attrs, PGM::Continue))
+                    });
+                let children = node.process_and_box_children(self)?;
+                let new_attrs = if has_continue {
+                    Some(PGM::TestStr(
+                        name.clone(),
+                        flow_id.clone(),
+                        None,
+                        None,
+                        *number,
+                    ))
+                } else {
+                    None
+                };
+                let mut updated = node.updated(new_attrs, Some(children), None);
+                if has_continue {
+                    updated = updated.with_repeat_softbin(None);
+                }
+                Return::Replace(updated)
+            }
             PGM::Group(_, _, kind, _) => match kind {
                 GroupType::Flow => {
                     let on_fail = node
