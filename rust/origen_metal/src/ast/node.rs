@@ -25,6 +25,9 @@ pub struct Node<T> {
     /// IG-XL flow line created by `new_flow_line()`, see unnamed()
     #[serde(skip)]
     unnamed: bool,
+    /// Optional typed setupRef payload attached to a `PGM::SetAttr` node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_ref_value: Option<Box<crate::prog_gen::SetupRefValue>>,
     pub meta: Option<Meta>,
     pub children: Vec<Box<Node<T>>>,
 }
@@ -73,6 +76,7 @@ impl<T: Attrs> Node<T> {
             list_form: false,
             whenever: false,
             unnamed: false,
+            setup_ref_value: None,
             children: Vec::new(),
             meta: None,
         }
@@ -85,6 +89,7 @@ impl<T: Attrs> Node<T> {
             list_form: false,
             whenever: false,
             unnamed: false,
+            setup_ref_value: None,
             children: Vec::new(),
             meta: meta,
         }
@@ -97,6 +102,7 @@ impl<T: Attrs> Node<T> {
             list_form: false,
             whenever: false,
             unnamed: false,
+            setup_ref_value: None,
             children: children.into_iter().map(|n| Box::new(n)).collect(),
             meta: None,
         }
@@ -418,6 +424,7 @@ impl<T: Attrs> Node<T> {
             list_form: false,
             whenever: false,
             unnamed: false,
+            setup_ref_value: None,
             meta: None,
             children: nodes,
         }
@@ -623,6 +630,7 @@ impl<T: Attrs> Node<T> {
             list_form: self.list_form,
             whenever: self.whenever,
             unnamed: self.unnamed,
+            setup_ref_value: self.setup_ref_value.clone(),
             meta: self.meta.clone(),
             children: nodes,
         };
@@ -638,6 +646,7 @@ impl<T: Attrs> Node<T> {
             list_form: self.list_form,
             whenever: self.whenever,
             unnamed: self.unnamed,
+            setup_ref_value: self.setup_ref_value.clone(),
             meta: self.meta.clone(),
             children: nodes.into_iter().map(|n| Box::new(n)).collect(),
         };
@@ -653,6 +662,7 @@ impl<T: Attrs> Node<T> {
             list_form: self.list_form,
             whenever: self.whenever,
             unnamed: self.unnamed,
+            setup_ref_value: self.setup_ref_value.clone(),
             meta: self.meta.clone(),
             children: self.children.clone(),
         };
@@ -684,6 +694,7 @@ impl<T: Attrs> Node<T> {
             list_form: self.list_form,
             whenever: self.whenever,
             unnamed: self.unnamed,
+            setup_ref_value: self.setup_ref_value.clone(),
             children: match children {
                 Some(x) => x,
                 None => self.children.clone(),
@@ -693,6 +704,19 @@ impl<T: Attrs> Node<T> {
                 None => self.meta.clone(),
             },
         }
+    }
+}
+
+impl Node<crate::prog_gen::PGM> {
+    /// Returns the typed `SetupRefValue` attached to a `PGM::SetAttr` node, if any.
+    pub fn setup_ref_value(&self) -> Option<&crate::prog_gen::SetupRefValue> {
+        self.setup_ref_value.as_deref()
+    }
+
+    /// Returns a copy of this node carrying a typed `SetupRefValue` payload.
+    pub fn with_setup_ref_value(mut self, value: crate::prog_gen::SetupRefValue) -> Self {
+        self.setup_ref_value = Some(Box::new(value));
+        self
     }
 }
 
@@ -827,6 +851,32 @@ mod tests {
             .join()
             .unwrap()?;
         assert_eq!(visited, depth + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn node_serialization_preserves_setup_ref_payload_and_legacy_shape() -> Result<()> {
+        use crate::prog_gen::{SetupRefValue, PGM};
+
+        let legacy = node!(PGM::SetAttr, 1, "customRef".to_string(), None, false);
+        let legacy_json = serde_json::to_value(&legacy)?;
+        let legacy_obj = legacy_json.as_object().unwrap();
+        assert_eq!(legacy_obj.len(), 4);
+        assert!(legacy_obj.contains_key("attrs"));
+        assert!(legacy_obj.contains_key("info"));
+        assert!(legacy_obj.contains_key("meta"));
+        assert!(legacy_obj.contains_key("children"));
+        assert!(!legacy_obj.contains_key("setup_ref_value"));
+
+        let typed = node!(PGM::SetAttr, 1, "customRef".to_string(), None, false)
+            .with_setup_ref_value(SetupRefValue::setup_ref("pkg.AstValue")?);
+        let typed_json = serde_json::to_value(&typed)?;
+        let typed_obj = typed_json.as_object().unwrap();
+        assert_eq!(typed_obj.len(), 5);
+        assert_eq!(
+            typed_obj.get("setup_ref_value"),
+            Some(&serde_json::json!({ "Single": { "reference": "pkg.AstValue" } }))
+        );
         Ok(())
     }
 }

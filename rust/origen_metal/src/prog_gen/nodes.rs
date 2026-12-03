@@ -257,3 +257,86 @@ impl std::fmt::Display for PGM {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PGM;
+
+    #[test]
+    fn pgm_exhaustive_match_is_preserved() {
+        fn tag(node: &PGM) -> &'static str {
+            match node {
+                PGM::Nil => "nil",
+                PGM::TesterEq(_) => "tester_eq",
+                PGM::TesterNeq(_) => "tester_neq",
+                PGM::Flow(_) => "flow",
+                PGM::SubFlow(_, _) => "sub_flow",
+                PGM::DefTest(_, _, _, _, _) => "def_test",
+                PGM::DefTestInv(_, _, _) => "def_test_inv",
+                PGM::AssignTestToInv(_, _) => "assign_test_to_inv",
+                PGM::DefTestCollectionItem(_, _, _, _, _) => "def_test_collection_item",
+                PGM::SetAttr(_, _, _, _) => "set_attr",
+                PGM::RenderDefault(_, _) => "render_default",
+                PGM::SetLimit(_, _, _, _) => "set_limit",
+                PGM::DefSubTest(_, _, _, _, _) => "def_sub_test",
+                PGM::Test(_, _) => "test",
+                PGM::TestStr(_, _, _, _, _) => "test_str",
+                PGM::PatternGroup(_, _, _, _) => "pattern_group",
+                PGM::PushPattern(_, _, _) => "push_pattern",
+                PGM::Render(_) => "render",
+                PGM::Log(_) => "log",
+                PGM::Group(_, _, _, _) => "group",
+                PGM::Condition(_) => "condition",
+                PGM::Cz(_, _, _) => "cz",
+                PGM::DefBin(_, _, _, _, _) => "def_bin",
+                PGM::Bin(_, _, _) => "bin",
+                PGM::OnFailed(_) => "on_failed",
+                PGM::OnPassed(_) => "on_passed",
+                PGM::Resources => "resources",
+                PGM::ResourcesKeepFlows => "resources_keep_flows",
+                PGM::FlowDataOnly => "flow_data_only",
+                PGM::Volatile(_) => "volatile",
+                PGM::SetFlag(_, _, _) => "set_flag",
+                PGM::SetDefaultFlagState(_, _) => "set_default_flag_state",
+                PGM::Continue => "continue",
+                PGM::Delayed => "delayed",
+                PGM::Else => "else",
+                PGM::Whenever => "whenever",
+                PGM::WheneverAny => "whenever_any",
+                PGM::WheneverAll => "whenever_all",
+                PGM::Enable(_) => "enable",
+                PGM::Disable(_) => "disable",
+                PGM::ResourcesFilename(_, _) => "resources_filename",
+                PGM::BypassSubFlows => "bypass_sub_flows",
+                PGM::FlowDescription(_) => "flow_description",
+                PGM::FlowNameOverride(_) => "flow_name_override",
+                PGM::Namespace(_) => "namespace",
+                PGM::Uniqueness(_) => "uniqueness",
+                PGM::IGXLSetWaitFlags(_, _) => "igxl_set_wait_flags",
+                PGM::IGXLResource(_) => "igxl_resource",
+                PGM::IGXLResourcesFilename(_, _) => "igxl_resources_filename",
+                PGM::FlowData(_) => "flow_data",
+                PGM::Variable(_, _, _) => "variable",
+                PGM::Unknown(_, _) => "unknown",
+                PGM::Comment(_) => "comment",
+                PGM::Wait(_) => "wait",
+                PGM::SetVariable(_, _) => "set_variable",
+                PGM::OutputVariable(_) => "output_variable",
+                PGM::InputVariable(_) => "input_variable",
+                PGM::LocalFlag(_) => "local_flag",
+                PGM::LocalVariable(_) => "local_variable",
+                PGM::Parameter(_, _, _) => "parameter",
+                PGM::Synchronize => "synchronize",
+                PGM::Label(_) => "label",
+                PGM::Goto(_) => "goto",
+                PGM::OnError(_) => "on_error",
+                PGM::Call(_, _) => "call",
+                PGM::Loop(_, _, _, _) => "loop",
+                PGM::Report(_, _) => "report",
+                PGM::Assertion(_, _) => "assertion",
+                PGM::Callback(_, _) => "callback",
+            }
+        }
+        assert_eq!(tag(&PGM::Nil), "nil");
+    }
+}
