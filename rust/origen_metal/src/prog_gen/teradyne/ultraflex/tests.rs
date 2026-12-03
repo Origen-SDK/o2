@@ -1978,3 +1978,25 @@ fn basic_flow_table_uses_effective_job_gate_for_nested_conditions() -> Result<()
 
     Ok(())
 }
+
+#[test]
+fn rejects_smt8_external_and_repeated_flow_nodes() -> crate::Result<()> {
+    use crate::prog_gen::flow_api::{external_flow_node, repeat_sub_flow_node};
+
+    let ext = external_flow_node("pkg.flows.POWERDOWN", None, vec![], None, None)?;
+    let rep = repeat_sub_flow_node("SHARED", None, None)?;
+    for bad_node in [ext, rep] {
+        let mut ast = crate::ast::AST::new();
+        ast.start(node!(PGM::Flow, "main".to_string() => bad_node));
+        let (processed, model) = process_flow(
+            &ast,
+            Model::new(SupportedTester::ULTRAFLEX),
+            SupportedTester::ULTRAFLEX,
+            true,
+        )?;
+        let mut generator = FlowGenerator::new(model);
+        let err = processed.process(&mut generator).unwrap_err().to_string();
+        assert!(err.contains("only supported for V93KSMT8"), "{}", err);
+    }
+    Ok(())
+}

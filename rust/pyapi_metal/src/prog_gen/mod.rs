@@ -29,8 +29,9 @@ use origen_metal::prog_gen::test_ids::define as define_test_ids;
 use origen_metal::prog_gen::{flow_api, FlowCondition, SupportedTester};
 use origen_metal::prog_gen::{ParamType, ParamValue, UniquenessOption, PGM};
 use origen_metal::{Error, Result, FLOW};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
+use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyList, PyLong, PyString, PyTuple};
 use std::result::Result as StdResult;
 
 #[derive(Debug)]
@@ -67,6 +68,8 @@ pub fn define(py: Python, m: &PyModule) -> PyResult<()> {
     define_test_ids(py, subm)?;
     subm.add_wrapped(wrap_pyfunction!(start_new_flow))?;
     subm.add_wrapped(wrap_pyfunction!(end_flow))?;
+    subm.add_wrapped(wrap_pyfunction!(call_external_flow))?;
+    subm.add_wrapped(wrap_pyfunction!(repeat_sub_flow))?;
     subm.add_wrapped(wrap_pyfunction!(reset))?;
     subm.add_wrapped(wrap_pyfunction!(render_program_for))?;
     subm.add_wrapped(wrap_pyfunction!(start_eq_block))?;
@@ -125,10 +128,12 @@ fn set_smt7_options(render_default_tm_params: bool) -> PyResult<()> {
 /// is rendered without it, `if (...) { ... }`, rather than `if (...) { ... } else { }`. With
 /// o1_formatting=True, flows are formatted as Origen 1 (origen_testers) writes them, see
 /// Config::set_smt8_o1_formatting. With keep_sub_flow_instance_case=True, sub-flow instance names
-/// keep their case, see Config::set_smt8_keep_sub_flow_instance_case. With
-/// emit_suite_bypass=True, a test suite whose bypass attribute is true is written with
-/// `bypass = true;`, see Config::set_smt8_emit_suite_bypass. Like the other options, these take
-/// their defaults when they are not given.
+/// keep their case, see Config::set_smt8_keep_sub_flow_instance_case. With flow_path, flow files
+/// are written under that relative package/path instead of `flows` (e.g. `pkg.sub.flows` or
+/// `pkg/sub/flows`). With calls_package_prefix, generated flow `calls` references are qualified
+/// with `<prefix>.<flow_path>...`. With emit_suite_bypass=True, a test suite whose bypass
+/// attribute is true is written with `bypass = true;`, see Config::set_smt8_emit_suite_bypass.
+/// Like the other options, these take their defaults when they are not given.
 #[pyfunction]
 #[pyo3(signature=(
     create_limits_file,
@@ -136,6 +141,8 @@ fn set_smt7_options(render_default_tm_params: bool) -> PyResult<()> {
     empty_else=true,
     o1_formatting=false,
     keep_sub_flow_instance_case=false,
+    flow_path=None,
+    calls_package_prefix=None,
     emit_suite_bypass=false
 ))]
 fn set_smt8_options(
@@ -144,13 +151,37 @@ fn set_smt8_options(
     empty_else: bool,
     o1_formatting: bool,
     keep_sub_flow_instance_case: bool,
+    flow_path: Option<String>,
+    calls_package_prefix: Option<String>,
     emit_suite_bypass: bool,
 ) -> PyResult<()> {
+    // Validate both options before mutating global config so invalid calls are atomic
+    let validated_flow_path = match flow_path {
+        Some(path) => Some(
+            flow_api::normalize_smt8_flow_path(&path)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .join("."),
+        ),
+        None => None,
+    };
+    let validated_calls_prefix = match calls_package_prefix {
+        Some(prefix) => Some(
+            flow_api::normalize_smt8_calls_package_prefix(&prefix)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        ),
+        None => None,
+    };
     origen_metal::PROG_GEN_CONFIG.set_smt8_options(create_limits_file, render_default_tm_params);
     origen_metal::PROG_GEN_CONFIG.set_smt8_empty_else(empty_else);
     origen_metal::PROG_GEN_CONFIG.set_smt8_o1_formatting(o1_formatting);
     origen_metal::PROG_GEN_CONFIG.set_smt8_keep_sub_flow_instance_case(keep_sub_flow_instance_case);
     origen_metal::PROG_GEN_CONFIG.set_smt8_emit_suite_bypass(emit_suite_bypass);
+    origen_metal::PROG_GEN_CONFIG
+        .set_smt8_flow_path(validated_flow_path)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    origen_metal::PROG_GEN_CONFIG
+        .set_smt8_calls_package_prefix(validated_calls_prefix)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(())
 }
 
@@ -262,21 +293,44 @@ fn end_neq_block(ref_id: usize) -> PyResult<()> {
 }
 
 #[pyfunction]
+#[pyo3(signature=(
+    name,
+    sub_flow=None,
+    bypass_sub_flows=None,
+    add_flow_enable=None,
+    file_beside_caller=false,
+    file_name=None,
+    omit_if_empty=false
+))]
 fn start_new_flow(
     name: &str,
     sub_flow: Option<bool>,
     bypass_sub_flows: Option<bool>,
     add_flow_enable: Option<&str>,
+    file_beside_caller: bool,
+    file_name: Option<String>,
+    omit_if_empty: bool,
 ) -> PyResult<Vec<usize>> {
+    if let Some(ref custom) = file_name {
+        flow_api::validate_flow_file_name(custom)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    }
     let sub_flow = match sub_flow {
         None => false,
         Some(x) => x,
     };
     let mut refs = vec![];
     if sub_flow {
-        refs.push(flow_api::start_sub_flow(name, None, None)?);
+        refs.push(flow_api::start_sub_flow_with_options(
+            name,
+            None,
+            file_beside_caller,
+            file_name,
+            omit_if_empty,
+            None,
+        )?);
     } else {
-        FLOW.start(name)?;
+        FLOW.start_with_options(name, file_name, omit_if_empty)?;
         refs.push(0);
         if let Some(bypass) = bypass_sub_flows {
             if bypass {
@@ -321,6 +375,189 @@ fn end_flow(ref_ids: Vec<usize>) -> PyResult<()> {
         }
     }
     Ok(())
+}
+
+fn format_external_flow_value(value: &PyAny) -> PyResult<String> {
+    if let Ok(b) = value.downcast::<PyBool>() {
+        return Ok(if b.is_true() { "true" } else { "false" }.to_string());
+    }
+    if value.downcast::<PyLong>().is_ok() {
+        return Ok(value.str()?.to_str()?.to_owned());
+    }
+    if let Ok(f) = value.downcast::<PyFloat>() {
+        let v = f.value();
+        if !v.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "External flow parameter float value must be finite; got {}",
+                value
+            )));
+        }
+        return Ok(value.str()?.to_str()?.to_owned());
+    }
+    if let Ok(s) = value.downcast::<PyString>() {
+        let text = s.to_str()?;
+        if text.trim().is_empty() || text.contains('\n') || text.contains('\r') {
+            return Err(PyValueError::new_err(format!(
+                "External flow parameter string value '{}' must be a non-empty single-line expression",
+                text
+            )));
+        }
+        return Ok(text.to_owned());
+    }
+    Err(PyTypeError::new_err(format!(
+        "External flow parameter values must be bool, int, float, or str; got {}",
+        value.get_type().name()?
+    )))
+}
+
+fn extract_external_flow_params(params: Option<&PyAny>) -> PyResult<Vec<(String, String)>> {
+    let mut out = vec![];
+    let Some(params) = params else {
+        return Ok(out);
+    };
+    if params.is_none() {
+        return Ok(out);
+    }
+    let dict = params.downcast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "External flow params must be a dict or None; got {}",
+            params
+                .get_type()
+                .name()
+                .unwrap_or(std::borrow::Cow::Borrowed("unknown"))
+        ))
+    })?;
+    for (k, v) in dict {
+        let key = k.downcast::<PyString>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "External flow parameter names must be strings; got {}",
+                k.get_type()
+                    .name()
+                    .unwrap_or(std::borrow::Cow::Borrowed("unknown"))
+            ))
+        })?;
+        let key_str = key.to_str()?;
+        if !flow_api::is_external_flow_param_name(key_str) {
+            return Err(PyValueError::new_err(format!(
+                "External flow parameter name '{}' is invalid; expected an identifier, \
+                 a $-prefixed identifier, or a dotted attribute path",
+                key_str
+            )));
+        }
+        let val_str = format_external_flow_value(v)?;
+        out.push((key_str.to_owned(), val_str));
+    }
+    Ok(out)
+}
+
+pub(crate) fn call_external_flow_impl(
+    path: &str,
+    name: Option<&str>,
+    params: Option<&PyAny>,
+    bypass: bool,
+    kwargs: Option<&PyDict>,
+) -> PyResult<()> {
+    if !flow_api::is_dotted_identifier(path) {
+        return Err(PyValueError::new_err(format!(
+            "External flow path '{}' is invalid; expected a dotted identifier path",
+            path
+        )));
+    }
+    let resolved_name = match name {
+        Some(n) => n,
+        None => path.rsplit('.').next().unwrap(),
+    };
+    if !flow_api::is_identifier(resolved_name) {
+        return Err(PyValueError::new_err(format!(
+            "External flow name '{}' is invalid; expected a valid flow identifier",
+            resolved_name
+        )));
+    }
+    let formatted_params = extract_external_flow_params(params)?;
+    flow_options::validate_call_flow_options(kwargs, "call_external_flow", false)?;
+    let result_options = flow_options::extract_result_options(kwargs)?;
+    let flow_id = if flow_options::has_explicit_id(kwargs)? || result_options.has_any() {
+        Some(flow_options::get_flow_id(kwargs)?)
+    } else {
+        None
+    };
+
+    flow_options::wrap_in_conditions(kwargs, false, || {
+        let call_res = if bypass {
+            let bypass_ref = flow_api::start_bypass_sub_flows(src_caller_meta())?;
+            let res = flow_api::call_external_flow(
+                path,
+                name,
+                formatted_params,
+                flow_id.clone(),
+                src_caller_meta(),
+            );
+            let close_res = flow_api::end_block(bypass_ref);
+            res?;
+            close_res?;
+            Ok(())
+        } else {
+            flow_api::call_external_flow(
+                path,
+                name,
+                formatted_params,
+                flow_id.clone(),
+                src_caller_meta(),
+            )
+        };
+        call_res?;
+        if let Some(fid) = &flow_id {
+            result_options.apply(fid)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub(crate) fn repeat_sub_flow_impl(name: &str, kwargs: Option<&PyDict>) -> PyResult<()> {
+    if name.trim().is_empty() || name.contains('\n') || name.contains('\r') {
+        return Err(PyValueError::new_err(format!(
+            "Repeated sub-flow name '{}' is invalid; expected a non-empty single-line name",
+            name
+        )));
+    }
+    flow_options::validate_call_flow_options(kwargs, "repeat_sub_flow", true)?;
+    let result_options = flow_options::extract_result_options(kwargs)?;
+    let flow_id = if flow_options::has_explicit_id(kwargs)? || result_options.has_any() {
+        Some(flow_options::get_flow_id(kwargs)?)
+    } else {
+        None
+    };
+
+    flow_options::wrap_in_conditions(kwargs, false, || {
+        flow_api::repeat_sub_flow(name, flow_id.clone(), src_caller_meta())?;
+        if let Some(fid) = &flow_id {
+            result_options.apply(fid)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Call an external SMT8 flow by its qualified dotted path without generating a child flow file.
+#[pyfunction]
+#[pyo3(signature=(path, name=None, params=None, bypass=false, **kwargs))]
+fn call_external_flow(
+    path: &str,
+    name: Option<&str>,
+    params: Option<&PyAny>,
+    bypass: bool,
+    kwargs: Option<&PyDict>,
+) -> PyResult<()> {
+    call_external_flow_impl(path, name, params, bypass, kwargs)
+}
+
+/// Re-execute an already-declared sub-flow or flow-group instance in the same flow without
+/// emitting a duplicate child flow file or duplicate setup declaration.
+#[pyfunction]
+#[pyo3(signature=(name, **kwargs))]
+fn repeat_sub_flow(name: &str, kwargs: Option<&PyDict>) -> PyResult<()> {
+    repeat_sub_flow_impl(name, kwargs)
 }
 
 #[pyfunction]

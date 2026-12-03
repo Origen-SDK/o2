@@ -216,7 +216,7 @@ impl Processor<PGM> for FlowGenerator {
                     // of the flow
                     self.indent += 1;
                     self.indent += 1;
-                    let _ = node.process_children(self);
+                    node.process_children(self)?;
                     self.indent -= 1;
                     self.push_body("");
 
@@ -525,8 +525,9 @@ impl Processor<PGM> for FlowGenerator {
             PGM::BypassSubFlows => {
                 let orig = self.bypass_sub_flows;
                 self.bypass_sub_flows = true;
-                let _ = node.process_children(self);
+                let res = node.process_children(self);
                 self.bypass_sub_flows = orig;
+                res?;
                 Return::None
             }
             PGM::FlowDescription(desc) => {
@@ -542,19 +543,32 @@ impl Processor<PGM> for FlowGenerator {
                 Return::None
             }
             PGM::SubFlow(name, _fid) => {
+                if node.is_external_flow() {
+                    bail!(
+                        "External flow call '{}' is only supported for V93KSMT8 flows",
+                        name
+                    );
+                }
+                if node.is_repeated_flow() {
+                    bail!(
+                        "Repeated sub-flow '{}' is only supported for V93KSMT8 flows",
+                        name
+                    );
+                }
                 let orig = self.sub_flow_open;
                 self.sub_flow_open = true;
                 self.push_body("{");
                 self.indent += 1;
-                let _ = node.process_children(self);
+                let res = node.process_children(self);
                 self.indent -= 1;
+                self.sub_flow_open = orig;
+                res?;
                 let name = self.add_count_to_group_name(name);
                 if self.bypass_sub_flows {
                     self.push_body(&format!("}}, groupbypass, open,\"{}\", \"\"", &name));
                 } else {
                     self.push_body(&format!("}}, open,\"{}\", \"\"", &name));
                 }
-                self.sub_flow_open = orig;
                 Return::None
             }
             PGM::Group(name, _, kind, _) => {
@@ -574,7 +588,7 @@ impl Processor<PGM> for FlowGenerator {
                     let name = self.add_count_to_group_name(name);
                     self.push_body("{");
                     self.indent += 1;
-                    let _ = node.process_children(self);
+                    let res = node.process_children(self);
                     self.indent -= 1;
                     self.push_body(&format!("}}, open,\"{}\", \"\"", &name));
                     if pop_on_passed {
@@ -583,8 +597,9 @@ impl Processor<PGM> for FlowGenerator {
                     if pop_on_failed {
                         let _ = self.on_fails.pop();
                     }
+                    res?;
                 } else {
-                    let _ = node.process_children(self);
+                    node.process_children(self)?;
                 }
                 Return::None
             }

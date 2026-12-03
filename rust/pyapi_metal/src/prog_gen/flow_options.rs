@@ -1,9 +1,233 @@
 //! Functions concerned with extracting known values from kwargs
 
 use super::src_caller_meta;
-use origen_metal::prog_gen::{flow_api, FlowCondition, FlowID};
+use origen_metal::prog_gen::{flow_api, BinType, FlowCondition, FlowID};
 use origen_metal::Result;
-use pyo3::types::{PyAny, PyDict};
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyBool, PyDict, PyString};
+
+#[derive(Debug, Clone, Default)]
+pub struct ResultOptions {
+    pub bin: Option<usize>,
+    pub softbin: Option<usize>,
+    pub continue_on_fail: bool,
+    pub on_fail_flags: Vec<String>,
+    pub on_pass_flags: Vec<String>,
+}
+
+impl ResultOptions {
+    pub fn has_any(&self) -> bool {
+        self.bin.is_some()
+            || self.continue_on_fail
+            || !self.on_fail_flags.is_empty()
+            || !self.on_pass_flags.is_empty()
+    }
+
+    pub fn apply(&self, fid: &FlowID) -> Result<()> {
+        if let Some(bin) = self.bin {
+            let ref_id = flow_api::start_on_failed(fid.to_owned(), None)?;
+            let r = flow_api::bin(bin, self.softbin, BinType::Bad, None);
+            let end = flow_api::end_block(ref_id);
+            r?;
+            end?;
+        }
+        if !self.on_fail_flags.is_empty() || self.continue_on_fail {
+            let ref_id = flow_api::start_on_failed(fid.to_owned(), None)?;
+            let res = (|| -> Result<()> {
+                if self.continue_on_fail {
+                    flow_api::continue_on_fail(None)?;
+                }
+                for flag in &self.on_fail_flags {
+                    flow_api::set_flag(flag.clone(), true, src_caller_meta())?;
+                }
+                Ok(())
+            })();
+            let end = flow_api::end_block(ref_id);
+            res?;
+            end?;
+        }
+        if !self.on_pass_flags.is_empty() {
+            let ref_id = flow_api::start_on_passed(fid.to_owned(), None)?;
+            let res = (|| -> Result<()> {
+                for flag in &self.on_pass_flags {
+                    flow_api::set_flag(flag.clone(), true, src_caller_meta())?;
+                }
+                Ok(())
+            })();
+            let end = flow_api::end_block(ref_id);
+            res?;
+            end?;
+        }
+        Ok(())
+    }
+}
+
+pub fn is_supported_call_flow_option(key: &str) -> bool {
+    is_flow_option(key) || matches!(key, "on_fail" | "on_pass" | "continue" | "continue_on_fail")
+}
+
+pub fn validate_call_flow_options(
+    kwargs: Option<&PyDict>,
+    api_name: &str,
+    allow_bypass_false: bool,
+) -> PyResult<()> {
+    if let Some(kwargs) = kwargs {
+        for (k, v) in kwargs {
+            let key = k.extract::<String>().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "{}: keyword option names must be strings",
+                    api_name
+                ))
+            })?;
+            if allow_bypass_false && key == "bypass" {
+                if v.is_none() {
+                    continue;
+                }
+                if let Ok(b) = v.downcast::<PyBool>() {
+                    if b.is_true() {
+                        return Err(PyValueError::new_err(format!(
+                            "{} does not accept bypass=True; bypass is inherited from the declared sub-flow",
+                            api_name
+                        )));
+                    }
+                    continue;
+                }
+                return Err(PyTypeError::new_err(format!(
+                    "Illegal 'bypass' value, expected a Boolean, got: '{}'",
+                    v
+                )));
+            }
+            if !is_supported_call_flow_option(&key) {
+                return Err(PyValueError::new_err(format!(
+                    "{} got an unsupported flow option '{}'",
+                    api_name, key
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn get_bool_option(name: &str, kwargs: Option<&PyDict>) -> PyResult<bool> {
+    if let Some(kwargs) = kwargs {
+        if let Some(v) = kwargs.get_item(name)? {
+            if v.is_none() {
+                return Ok(false);
+            }
+            if let Ok(b) = v.downcast::<PyBool>() {
+                return Ok(b.is_true());
+            }
+            return Err(PyTypeError::new_err(format!(
+                "Illegal '{}' value, expected a Boolean, got: '{}'",
+                name, v
+            )));
+        }
+    }
+    Ok(false)
+}
+
+pub fn get_optional_string_option(name: &str, kwargs: Option<&PyDict>) -> PyResult<Option<String>> {
+    if let Some(kwargs) = kwargs {
+        if let Some(v) = kwargs.get_item(name)? {
+            if v.is_none() {
+                return Ok(None);
+            }
+            if let Ok(s) = v.downcast::<PyString>() {
+                return Ok(Some(s.to_str()?.to_owned()));
+            }
+            return Err(PyTypeError::new_err(format!(
+                "Illegal '{}' value, expected a String or None, got: '{}'",
+                name, v
+            )));
+        }
+    }
+    Ok(None)
+}
+
+pub fn has_explicit_id(kwargs: Option<&PyDict>) -> PyResult<bool> {
+    if let Some(kwargs) = kwargs {
+        if let Some(v) = kwargs.get_item("id")? {
+            return Ok(!v.is_none());
+        }
+    }
+    Ok(false)
+}
+
+fn extract_callback_flags(option_name: &str, kwargs: &PyDict) -> Result<Vec<String>> {
+    let mut flags = vec![];
+    if let Some(val) = kwargs.get_item(option_name)? {
+        if val.is_none() {
+            return Ok(flags);
+        }
+        if let Ok(dict) = val.downcast::<PyDict>() {
+            for (k, v) in dict {
+                if let Ok(k) = k.extract::<String>() {
+                    match k.as_str() {
+                        "set_flag" => {
+                            if let Ok(v) = v.extract::<String>() {
+                                flags.push(v);
+                            } else {
+                                bail!(
+                                    "Illegal value for set_flag, expected a String, got: '{}'",
+                                    v
+                                );
+                            }
+                        }
+                        _ => {
+                            bail!("Illegal key in '{}' Dict '{}'", option_name, k);
+                        }
+                    }
+                } else {
+                    bail!(
+                        "Illegal key in '{}' Dict, expected a String, got: '{}'",
+                        option_name,
+                        k
+                    );
+                }
+            }
+        } else {
+            bail!(
+                "Illegal '{}' value, expected a Dict, got: '{}'",
+                option_name,
+                val
+            );
+        }
+    }
+    Ok(flags)
+}
+
+pub fn extract_result_options(kwargs: Option<&PyDict>) -> Result<ResultOptions> {
+    let mut opts = ResultOptions::default();
+    if let Some(kwargs) = kwargs {
+        if let Some(v) = kwargs.get_item("bin")? {
+            if !v.is_none() {
+                opts.bin = get_bin(Some(kwargs))?;
+            }
+        }
+        if let Some(v) = kwargs.get_item("softbin")? {
+            if !v.is_none() {
+                opts.softbin = get_softbin(Some(kwargs))?;
+            }
+        } else if let Some(v) = kwargs.get_item("soft_bin")? {
+            if !v.is_none() {
+                opts.softbin = get_softbin(Some(kwargs))?;
+            }
+        }
+        let cont = match kwargs.get_item("continue")? {
+            Some(v) => v.is_truthy()?,
+            None => false,
+        };
+        let cont_on_fail = match kwargs.get_item("continue_on_fail")? {
+            Some(v) => v.is_truthy()?,
+            None => false,
+        };
+        opts.continue_on_fail = cont || cont_on_fail;
+        opts.on_fail_flags = extract_callback_flags("on_fail", kwargs)?;
+        opts.on_pass_flags = extract_callback_flags("on_pass", kwargs)?;
+    }
+    Ok(opts)
+}
 
 pub fn is_flow_option(key: &str) -> bool {
     match key {

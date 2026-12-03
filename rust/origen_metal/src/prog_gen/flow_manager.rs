@@ -4,7 +4,7 @@
 //! application code to always deal with an immutable reference to an instance of this
 //! struct at origen::FLOW.
 
-use crate::ast::{Node, AST};
+use crate::ast::{FlowFileOptions, Node, AST};
 use crate::prog_gen::PGM;
 use crate::Result;
 use indexmap::IndexMap;
@@ -147,12 +147,32 @@ impl FlowManager {
 
     /// Starts a new flow, returns an error if a flow with the same name already exists.
     pub fn start(&self, name: &str) -> Result<()> {
+        self.start_with_options(name, None, false)
+    }
+
+    /// Starts a new flow with optional SMT8 flow-file naming and empty-flow suppression options,
+    /// returning an error if the file name is invalid or a flow with the same name already exists.
+    pub fn start_with_options(
+        &self,
+        name: &str,
+        file_name: Option<String>,
+        omit_if_empty: bool,
+    ) -> Result<()> {
+        if let Some(ref custom) = file_name {
+            crate::prog_gen::flow_api::validate_flow_file_name(custom)?;
+        }
         let mut inner = self.inner.write().unwrap();
         if inner.flows.contains_key(name) {
             bail!("A flow called '{}' already exists", name);
         }
         let mut ast = AST::new();
-        ast.start(node!(PGM::Flow, name.to_string()));
+        ast.start(
+            node!(PGM::Flow, name.to_string()).with_flow_file_options(FlowFileOptions {
+                file_beside_caller: false,
+                file_name,
+                omit_if_empty,
+            }),
+        );
         inner.flows.insert(name.to_string(), ast);
         Ok(())
     }

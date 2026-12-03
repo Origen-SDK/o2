@@ -3,7 +3,7 @@ use super::{
     ResourcesType, UniquenessOption,
 };
 use super::{ParamValue, SetupRefValue};
-use crate::ast::Meta;
+use crate::ast::{FlowFileOptions, Meta};
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::prog_gen::PGM;
 use crate::{Result, FLOW};
@@ -13,6 +13,124 @@ use indexmap::IndexMap;
 pub fn start_sub_flow(name: &str, flow_id: Option<FlowID>, meta: Option<Meta>) -> Result<usize> {
     let n = node!(PGM::SubFlow, name.to_owned(), flow_id; meta);
     FLOW.push_and_open(n)
+}
+
+/// Start a sub-flow with optional SMT8 flow-file placement, naming, and empty-flow options.
+/// The returned reference should be retained and passed to `end_block`.
+pub fn start_sub_flow_with_options(
+    name: &str,
+    flow_id: Option<FlowID>,
+    file_beside_caller: bool,
+    file_name: Option<String>,
+    omit_if_empty: bool,
+    meta: Option<Meta>,
+) -> Result<usize> {
+    if let Some(ref custom) = file_name {
+        validate_flow_file_name(custom)?;
+    }
+    let n = node!(PGM::SubFlow, name.to_owned(), flow_id; meta).with_flow_file_options(
+        FlowFileOptions {
+            file_beside_caller,
+            file_name,
+            omit_if_empty,
+        },
+    );
+    FLOW.push_and_open(n)
+}
+
+/// Call an external flow by its qualified dotted path (e.g. `pkg.flows.POWERDOWN`) without
+/// emitting a child flow file.
+///
+/// When `name` is `None`, the local flow instance name defaults to the last path segment.
+/// `params` are ordered `(param_name, value_expr)` assignments emitted immediately before
+/// `<instance>.execute();`.
+pub fn call_external_flow(
+    path: &str,
+    name: Option<&str>,
+    params: Vec<(String, String)>,
+    flow_id: Option<FlowID>,
+    meta: Option<Meta>,
+) -> Result<()> {
+    let n = external_flow_node(path, name, params, flow_id, meta)?;
+    FLOW.push(n)
+}
+
+/// Build a validated external flow AST node (useful for both `FLOW` and direct AST construction).
+pub fn external_flow_node(
+    path: &str,
+    name: Option<&str>,
+    params: Vec<(String, String)>,
+    flow_id: Option<FlowID>,
+    meta: Option<Meta>,
+) -> Result<crate::ast::Node<PGM>> {
+    if !is_dotted_identifier(path) {
+        bail!(
+            "External flow path '{}' is invalid; expected a dotted identifier path",
+            path
+        );
+    }
+    let instance_name = match name {
+        Some(n) => n,
+        None => path.rsplit('.').next().unwrap(),
+    };
+    if !is_identifier(instance_name) {
+        bail!(
+            "External flow name '{}' is invalid; expected a valid flow identifier",
+            instance_name
+        );
+    }
+    for (key, value) in &params {
+        if !is_external_flow_param_name(key) {
+            bail!(
+                "External flow parameter name '{}' is invalid; expected an identifier, \
+                 a $-prefixed identifier, or a dotted attribute path",
+                key
+            );
+        }
+        if value.trim().is_empty() || value.contains('\n') || value.contains('\r') {
+            bail!(
+                "External flow parameter '{}' has an invalid value '{}'; expected a non-empty \
+                 single-line expression",
+                key,
+                value
+            );
+        }
+    }
+    Ok(node!(PGM::SubFlow, instance_name.to_owned(), flow_id; meta)
+        .with_external_flow(path.to_owned(), params))
+}
+
+/// Re-execute an already-declared sub-flow or flow-group instance in the same enclosing flow
+/// without emitting a duplicate child flow file or duplicate setup declaration.
+pub fn repeat_sub_flow(name: &str, flow_id: Option<FlowID>, meta: Option<Meta>) -> Result<()> {
+    let n = repeat_sub_flow_node(name, flow_id, meta)?;
+    FLOW.push(n)
+}
+
+/// Start a repeated sub-flow block; the returned reference must be passed to `end_block`.
+/// The block itself must not contain tests, sub-flows, or other executable flow statements.
+pub fn start_repeat_sub_flow(
+    name: &str,
+    flow_id: Option<FlowID>,
+    meta: Option<Meta>,
+) -> Result<usize> {
+    let n = repeat_sub_flow_node(name, flow_id, meta)?;
+    FLOW.push_and_open(n)
+}
+
+/// Build a validated repeated sub-flow AST node.
+pub fn repeat_sub_flow_node(
+    name: &str,
+    flow_id: Option<FlowID>,
+    meta: Option<Meta>,
+) -> Result<crate::ast::Node<PGM>> {
+    if name.trim().is_empty() || name.contains('\n') || name.contains('\r') {
+        bail!(
+            "Repeated sub-flow name '{}' is invalid; expected a non-empty single-line name",
+            name
+        );
+    }
+    Ok(node!(PGM::SubFlow, name.to_owned(), flow_id; meta).with_repeated_flow())
 }
 
 pub fn end_block(ref_id: usize) -> Result<()> {
@@ -312,6 +430,32 @@ pub fn start_group(
     FLOW.push_and_open(n)
 }
 
+/// Start a group with optional SMT8 flow-file placement and naming options.
+pub fn start_group_with_options(
+    name: String,
+    tester: Option<SupportedTester>,
+    kind: GroupType,
+    flow_id: Option<FlowID>,
+    file_beside_caller: bool,
+    file_name: Option<String>,
+    meta: Option<Meta>,
+) -> Result<usize> {
+    if kind == GroupType::Flow && flow_id.is_none() {
+        bail!("A flow_id must be supplied when starting a flow group");
+    }
+    if let Some(ref custom) = file_name {
+        validate_flow_file_name(custom)?;
+    }
+    let n = node!(PGM::Group, name, tester, kind, flow_id; meta).with_flow_file_options(
+        FlowFileOptions {
+            file_beside_caller,
+            file_name,
+            omit_if_empty: false,
+        },
+    );
+    FLOW.push_and_open(n)
+}
+
 pub fn start_condition(condition: FlowCondition, meta: Option<Meta>) -> Result<usize> {
     start_condition_with_list_form(condition, false, meta)
 }
@@ -508,9 +652,91 @@ pub fn is_identifier(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Returns true if `value` is a non-empty dot-separated sequence of ASCII identifiers.
-pub fn is_dotted_identifier(value: &str) -> bool {
-    !value.is_empty() && value.split('.').all(is_identifier)
+/// Returns true if the given path is a non-empty dot-separated sequence of identifiers,
+/// e.g. `pkg.flows.POWERDOWN`
+pub fn is_dotted_identifier(path: &str) -> bool {
+    !path.is_empty() && path.split('.').all(is_identifier)
+}
+
+/// Validate a custom SMT8 flow file / flow definition name. Must be a single identifier
+/// (ASCII letters, digits, and underscores, not starting with a digit) with no path separators
+/// or dots.
+pub fn validate_flow_file_name(name: &str) -> Result<()> {
+    if !is_identifier(name) {
+        bail!(
+            "Flow file_name '{}' is invalid; expected a flow identifier \
+             (letters, digits, and underscores, not starting with a digit)",
+            name
+        );
+    }
+    Ok(())
+}
+
+/// Validate and normalize an SMT8 `flow_path` value into its relative package/directory segments.
+/// Accepts either dotted package notation (e.g. `pkg.sub.flows`) or relative path notation
+/// (e.g. `pkg/sub/flows`), rejecting empty strings, mixed separators, absolute paths,
+/// path traversal segments, and non-identifier segments.
+pub fn normalize_smt8_flow_path(path: &str) -> Result<Vec<String>> {
+    if path.is_empty() {
+        bail!(
+            "SMT8 flow_path '{}' is invalid; expected a non-empty relative package or path \
+             of identifiers (e.g. 'pkg.sub.flows' or 'pkg/sub/flows')",
+            path
+        );
+    }
+    let has_dot = path.contains('.');
+    let has_fwd = path.contains('/');
+    let has_back = path.contains('\\');
+    if (has_dot as u8) + (has_fwd as u8) + (has_back as u8) > 1 {
+        bail!(
+            "SMT8 flow_path '{}' is invalid; do not mix path and package separators",
+            path
+        );
+    }
+    let sep = if has_fwd {
+        '/'
+    } else if has_back {
+        '\\'
+    } else {
+        '.'
+    };
+    let segments: Vec<String> = path.split(sep).map(|s| s.to_owned()).collect();
+    if segments.iter().any(|s| !is_identifier(s)) {
+        bail!(
+            "SMT8 flow_path '{}' is invalid; each segment must be an identifier \
+             (letters, digits, and underscores, not starting with a digit)",
+            path
+        );
+    }
+    Ok(segments)
+}
+
+/// Validate and normalize an SMT8 `calls_package_prefix` value into a dotted identifier prefix
+/// without a trailing dot. Accepts an optional single trailing dot (e.g. `pkg.dir` or `pkg.dir.`).
+pub fn normalize_smt8_calls_package_prefix(prefix: &str) -> Result<String> {
+    let trimmed = prefix.strip_suffix('.').unwrap_or(prefix);
+    if !is_dotted_identifier(trimmed) {
+        bail!(
+            "SMT8 calls_package_prefix '{}' is invalid; expected a dotted identifier prefix \
+             (e.g. 'pkg.dir')",
+            prefix
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Returns true if the given name is a valid external flow parameter name: an identifier,
+/// a `$`-prefixed identifier, or a dotted attribute path (e.g. `$ALARM`, `timeout_ms`,
+/// `input.value`)
+pub fn is_external_flow_param_name(name: &str) -> bool {
+    let mut segments = name.split('.');
+    match segments.next() {
+        Some(first) => {
+            let first = first.strip_prefix('$').unwrap_or(first);
+            is_identifier(first) && segments.all(is_identifier)
+        }
+        None => false,
+    }
 }
 
 /// Start a loop which repeats its contents `count` times, the returned reference should be
