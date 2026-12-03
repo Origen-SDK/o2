@@ -1,3 +1,24 @@
+(release-origen-metal-1-14-0)=
+# Origen Metal 1.14.0
+
+- **Released:** 2026-12-03
+- **Author:** Stephen McGinty
+- **Tag:** `origen-metal-v1.14.0`
+
+This release renders more of V93K SMT8 natively: typed setup references, suite bypass, repeated suites and sub-flows, external flow calls and flow file placement; adds more of Origen 1's SMT8 formatting; and adds UltraFLEX Basic flow tables.
+
+- New `prog_gen.SetupRef` attribute values, made with `prog_gen.setup_ref(reference)`: on V93K SMT8 an attribute given one is written as `<attribute> = setupRef(<reference>);`, also within a list or a collection item. Other testers reject them. Rust: `SetupRefValue`, `flow_api::set_test_setup_ref_attr`. Contributed by Stephen McGinty in #266.
+- New `set_smt8_options(..., emit_suite_bypass=True)` option writes `bypass = true;` in the block of an SMT8 suite whose `bypass` attribute is true. It is off by default, which leaves the output unchanged. Rust: `Config::set_smt8_emit_suite_bypass`. Contributed by Stephen McGinty in #267.
+- New `PyInterface.repeat_test(test, ...)` executes an SMT8 suite already declared in the flow again, given by name or object, rather than declaring a numbered copy of it, with its own conditions, bin, softbin, number and result handlers. Settings or limits which conflict with the declared suite's are rejected. Rust: `Node::repeat`. Contributed by Stephen McGinty in #267.
+- New `call_external_flow(path, name=None, params=None, bypass=False)` (also `PyInterface.call_external_flow()`) declares, once per flow, and executes an SMT8 flow which the program does not generate, e.g. `common.flows.POWERDOWN`, with call-site parameters. Contributed by Stephen McGinty in #268.
+- New `repeat_sub_flow(name)` and `PyInterface.group(name, repeat=True)` execute a sub-flow or flow group already declared in the flow again, without writing another flow file. A sub-flow declared when a test passes can be repeated when it fails. Contributed by Stephen McGinty in #268.
+- New SMT8 flow file options: `group(..., file_beside_caller=True)` writes a group's flow file beside its caller's, `group(..., file_name=...)` names it, `start_new_flow(..., omit_if_empty=True)` leaves out a top-level flow with no content, and `set_smt8_options(..., flow_path=..., calls_package_prefix=...)` writes the flow files in another package and qualifies the `calls` references to them. Rust: `FlowFileOptions`, `Config::set_smt8_flow_path`, `Config::set_smt8_calls_package_prefix`. Contributed by Stephen McGinty in #268.
+- With `o1_formatting=True`, `if_expr(..., whenever=True)` and `unless_expr(..., whenever=True)` are laid out as Origen 1 lays out a `whenever` block, a loop's opening brace is on its own line, and a suite's parameters are in Origen 1's order, by their camelized names. Existing loops, and suites with parameters whose names camelize differently, are written differently with `o1_formatting=True`; the default formatting is unchanged. Contributed by Stephen McGinty in #269.
+- New `Test.set_attr(name, value, render_default=True)` writes an attribute even when its value is its default, on SMT8 and SMT7. Rust: new `PGM::RenderDefault` variant, which exhaustive matches over `PGM` need an arm for. Contributed by Stephen McGinty in #269.
+- New `set_ultraflex_options(basic_flow_tables=True)` writes each UltraFLEX flow as an IG-XL Flow Table (Basic), with each test's instance on its flow line and no separate test instance sheet. An unnamed flow line leaves its TName blank in a Basic flow table, or in a classic one with `blank_unnamed_tname=True`; a classic one writes `_` by default, as before. Rust: `Config::set_ultraflex_basic_flow_tables`, `Config::set_ultraflex_blank_unnamed_tname`, `Node::unnamed`. Contributed by Ronnie Lajaunie in #264.
+
+---
+
 (release-origen-metal-1-13-0)=
 # Origen Metal 1.13.0
 
