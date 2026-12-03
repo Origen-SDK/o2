@@ -125,15 +125,18 @@ fn set_smt7_options(render_default_tm_params: bool) -> PyResult<()> {
 /// is rendered without it, `if (...) { ... }`, rather than `if (...) { ... } else { }`. With
 /// o1_formatting=True, flows are formatted as Origen 1 (origen_testers) writes them, see
 /// Config::set_smt8_o1_formatting. With keep_sub_flow_instance_case=True, sub-flow instance names
-/// keep their case, see Config::set_smt8_keep_sub_flow_instance_case. Like the other options,
-/// these take their defaults when they are not given.
+/// keep their case, see Config::set_smt8_keep_sub_flow_instance_case. With
+/// emit_suite_bypass=True, a test suite whose bypass attribute is true is written with
+/// `bypass = true;`, see Config::set_smt8_emit_suite_bypass. Like the other options, these take
+/// their defaults when they are not given.
 #[pyfunction]
 #[pyo3(signature=(
     create_limits_file,
     render_default_tm_params,
     empty_else=true,
     o1_formatting=false,
-    keep_sub_flow_instance_case=false
+    keep_sub_flow_instance_case=false,
+    emit_suite_bypass=false
 ))]
 fn set_smt8_options(
     create_limits_file: bool,
@@ -141,11 +144,13 @@ fn set_smt8_options(
     empty_else: bool,
     o1_formatting: bool,
     keep_sub_flow_instance_case: bool,
+    emit_suite_bypass: bool,
 ) -> PyResult<()> {
     origen_metal::PROG_GEN_CONFIG.set_smt8_options(create_limits_file, render_default_tm_params);
     origen_metal::PROG_GEN_CONFIG.set_smt8_empty_else(empty_else);
     origen_metal::PROG_GEN_CONFIG.set_smt8_o1_formatting(o1_formatting);
     origen_metal::PROG_GEN_CONFIG.set_smt8_keep_sub_flow_instance_case(keep_sub_flow_instance_case);
+    origen_metal::PROG_GEN_CONFIG.set_smt8_emit_suite_bypass(emit_suite_bypass);
     Ok(())
 }
 

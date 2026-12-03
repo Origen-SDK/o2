@@ -262,7 +262,7 @@ fn reads_a_reference(expression: &str) -> bool {
 
 /// Returns the names of the things whose attributes the given expression reads, e.g. t for the
 /// result of a test, t.pass, which expression_variables does not return
-fn referenced_objects(expression: &str) -> Vec<String> {
+pub(super) fn referenced_objects(expression: &str) -> Vec<String> {
     let mut objects = vec![];
     let chars: Vec<char> = expression.chars().collect();
     let mut i = 0;
@@ -336,6 +336,16 @@ fn may_be_flow(name: &str, object: &str) -> bool {
             .strip_prefix(&name)
             .and_then(|rest| rest.strip_prefix('_'))
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Returns true if `node` may execute a suite or flow whose name matches one of `objects`.
+pub(super) fn executes_one_of(
+    node: &Node<PGM>,
+    objects: &[String],
+    test_names: &HashMap<usize, String>,
+    flows_have_own_scope: bool,
+) -> bool {
+    ExecutesOneOf::run(node, objects, test_names, flows_have_own_scope)
 }
 
 /// Finds whether a node may execute a test or flow with one of the given names: a test, a test

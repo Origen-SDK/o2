@@ -2,6 +2,7 @@ use crate::ast::{Node, Processor, Return};
 use crate::prog_gen::expressions::expression_variables;
 use crate::prog_gen::{FlowCondition, GroupType, PGM};
 use crate::Result;
+use std::collections::HashMap;
 
 /// This optimizes the condition nodes such that any adjacent flow nodes that
 /// have the same condition, will be grouped together under a single condition
@@ -34,7 +35,7 @@ use crate::Result;
 ///                    PGMCondition(IfFlag(["y"]))
 ///                        PGMTest(4, FlowID("t4"))
 ///
-pub struct Condition {
+pub struct Condition<'a> {
     /// Flags which tests may change, conditions on these are not combined
     volatiles: Vec<String>,
     /// Variables declared as outputs, which tests may change natively, conditions on these
@@ -44,21 +45,39 @@ pub struct Condition {
     conditions_to_remove: Vec<PGM>,
     /// True within a resources block, outside of any flow kept within it
     in_resources: bool,
+    /// The names of the test invocations, by their IDs
+    test_names: &'a HashMap<usize, String>,
+    /// Each flow group and sub-flow has its own scope of suite names, as on SMT8
+    flows_have_own_scope: bool,
 }
 
+#[cfg(test)]
 pub fn run(node: &Node<PGM>) -> Result<Node<PGM>> {
+    let test_names = HashMap::new();
+    run_with_test_names(node, &test_names, false)
+}
+
+/// Optimizes adjacent matching conditions, using the known test invocation names to avoid merging
+/// expression guards whose referenced suite or flow result may be updated by the first branch.
+pub fn run_with_test_names(
+    node: &Node<PGM>,
+    test_names: &HashMap<usize, String>,
+    flows_have_own_scope: bool,
+) -> Result<Node<PGM>> {
     let mut p = Condition {
         volatiles: vec![],
         outputs: super::declared_output_variables(node),
         conditions_to_remove: vec![],
         in_resources: false,
+        test_names,
+        flows_have_own_scope,
     };
     let ast = node.process(&mut p)?.unwrap();
 
     Ok(ast)
 }
 
-impl Processor<PGM> for Condition {
+impl<'a> Processor<PGM> for Condition<'a> {
     fn on_node(&mut self, node: &Node<PGM>) -> crate::Result<Return<PGM>> {
         Ok(match &node.attrs {
             PGM::Volatile(flag) => {
@@ -118,21 +137,41 @@ impl Processor<PGM> for Condition {
                 if volatile {
                     let children = node.process_and_box_children(self)?;
                     Return::Replace(node.updated(None, Some(self.optimize(children)?), None))
-                } else {
+                } else if self.expression_result_changed_by(cond, node) {
                     if self
                         .conditions_to_remove
                         .iter()
                         .any(|attrs| *attrs == node.attrs)
                     {
-                        let children = node.process_and_box_children(self)?;
-                        Return::InlineBoxed(self.optimize(children)?)
+                        // Inline this outer matching guard (evaluated before its body runs), but do
+                        // not strip nested matching guards inside its body because the body may
+                        // update the referenced suite or flow result.
+                        let saved = std::mem::take(&mut self.conditions_to_remove);
+                        self.conditions_to_remove = saved
+                            .iter()
+                            .filter(|attrs| **attrs != node.attrs)
+                            .cloned()
+                            .collect();
+                        let children = node.process_and_box_children(self);
+                        self.conditions_to_remove = saved;
+                        Return::InlineBoxed(self.optimize(children?)?)
                     } else {
-                        // Remove any nested occurences of this same group
-                        self.conditions_to_remove.push(node.attrs.clone());
                         let children = node.process_and_box_children(self)?;
-                        self.conditions_to_remove.pop();
                         Return::Replace(node.updated(None, Some(self.optimize(children)?), None))
                     }
+                } else if self
+                    .conditions_to_remove
+                    .iter()
+                    .any(|attrs| *attrs == node.attrs)
+                {
+                    let children = node.process_and_box_children(self)?;
+                    Return::InlineBoxed(self.optimize(children)?)
+                } else {
+                    // Remove any nested occurences of this same group
+                    self.conditions_to_remove.push(node.attrs.clone());
+                    let children = node.process_and_box_children(self)?;
+                    self.conditions_to_remove.pop();
+                    Return::Replace(node.updated(None, Some(self.optimize(children)?), None))
                 }
             }
             _ => Return::ProcessChildren,
@@ -140,7 +179,7 @@ impl Processor<PGM> for Condition {
     }
 }
 
-impl Condition {
+impl<'a> Condition<'a> {
     /// Processes and optimizes the children of a flow kept within resources, from an empty set of
     /// conditions to remove. Its siblings are optimized in this scope too, combining two of them
     /// processes the combined node again.
@@ -173,6 +212,24 @@ impl Condition {
         }
     }
 
+    /// Returns true if the given condition is an expression referencing a suite or flow result
+    /// (e.g. `probe.pass`) that executing `node` may update.
+    fn expression_result_changed_by(&self, cond: &FlowCondition, node: &Node<PGM>) -> bool {
+        match cond {
+            FlowCondition::IfExpr(expression) | FlowCondition::UnlessExpr(expression) => {
+                let objects = super::adjacent_if_combiner::referenced_objects(expression);
+                !objects.is_empty()
+                    && super::adjacent_if_combiner::executes_one_of(
+                        node,
+                        &objects,
+                        self.test_names,
+                        self.flows_have_own_scope,
+                    )
+            }
+            _ => false,
+        }
+    }
+
     fn optimize(&mut self, nodes: Vec<Box<Node<PGM>>>) -> Result<Vec<Box<Node<PGM>>>> {
         let mut results: Vec<Box<Node<PGM>>> = vec![];
         let mut node1: Option<Box<Node<PGM>>> = None;
@@ -197,8 +254,8 @@ impl Condition {
 
     fn can_be_combined(&mut self, node1: &Box<Node<PGM>>, node2: &Box<Node<PGM>>) -> bool {
         if is_condition_node(node1) && is_condition_node(node2) {
-            let n2_conditions = self.condition_attrs(node2);
-            self.condition_attrs(node1)
+            let n2_conditions = self.condition_attrs(node2, false);
+            self.condition_attrs(node1, true)
                 .iter()
                 .any(|n| n2_conditions.iter().any(|n2| n == n2))
         } else {
@@ -207,9 +264,9 @@ impl Condition {
     }
 
     fn combine(&mut self, node1: Box<Node<PGM>>, node2: Box<Node<PGM>>) -> Result<Box<Node<PGM>>> {
-        let mut n1_conditions = self.conditions(&node1);
+        let mut n1_conditions = self.conditions(&node1, true);
         {
-            let n2_conditions = self.condition_attrs(&node2);
+            let n2_conditions = self.condition_attrs(&node2, false);
             n1_conditions.retain(|n1| n2_conditions.iter().any(|n2| n1.attrs == **n2));
         }
         let n = n1_conditions.len();
@@ -231,7 +288,7 @@ impl Condition {
         Ok(Box::new(node))
     }
 
-    fn conditions(&self, node: &Box<Node<PGM>>) -> Vec<Node<PGM>> {
+    fn conditions(&self, node: &Box<Node<PGM>>, check_result_change: bool) -> Vec<Node<PGM>> {
         let mut results = vec![];
         match &node.attrs {
             PGM::Condition(cond) => match cond {
@@ -243,18 +300,22 @@ impl Condition {
                         results.push(node.updated(None, Some(vec![]), None));
                         // If potentially another condition is a direct child
                         if node.children.len() == 1 {
-                            let mut r = self.conditions(node.children.first().unwrap());
+                            let mut r = self
+                                .conditions(node.children.first().unwrap(), check_result_change);
                             results.append(&mut r);
                         }
                     }
                 }
                 FlowCondition::IfExpr(_) | FlowCondition::UnlessExpr(_)
-                    if self.is_volatile_expression(cond) => {}
+                    if self.is_volatile_expression(cond)
+                        || (check_result_change
+                            && self.expression_result_changed_by(cond, node)) => {}
                 _ => {
                     results.push(node.updated(None, Some(vec![]), None));
                     // If potentially another condition is a direct child
                     if node.children.len() == 1 {
-                        let mut r = self.conditions(node.children.first().unwrap());
+                        let mut r =
+                            self.conditions(node.children.first().unwrap(), check_result_change);
                         results.append(&mut r);
                     }
                 }
@@ -263,7 +324,8 @@ impl Condition {
                 if matches!(kind, GroupType::Flow) {
                     results.push(node.updated(None, Some(vec![]), None));
                     if node.children.len() == 1 {
-                        let mut r = self.conditions(node.children.first().unwrap());
+                        let mut r =
+                            self.conditions(node.children.first().unwrap(), check_result_change);
                         results.append(&mut r);
                     }
                 }
@@ -274,13 +336,22 @@ impl Condition {
     }
 
     /// The attributes of `conditions()`, without copying the nodes
-    fn condition_attrs<'a>(&self, node: &'a Box<Node<PGM>>) -> Vec<&'a PGM> {
+    fn condition_attrs<'b>(
+        &self,
+        node: &'b Box<Node<PGM>>,
+        check_result_change: bool,
+    ) -> Vec<&'b PGM> {
         let mut results = vec![];
-        self.collect_condition_attrs(node, &mut results);
+        self.collect_condition_attrs(node, check_result_change, &mut results);
         results
     }
 
-    fn collect_condition_attrs<'a>(&self, node: &'a Box<Node<PGM>>, results: &mut Vec<&'a PGM>) {
+    fn collect_condition_attrs<'b>(
+        &self,
+        node: &'b Box<Node<PGM>>,
+        check_result_change: bool,
+        results: &mut Vec<&'b PGM>,
+    ) {
         match &node.attrs {
             PGM::Condition(cond) => match cond {
                 FlowCondition::IfEnable(flags)
@@ -291,17 +362,27 @@ impl Condition {
                         results.push(&node.attrs);
                         // If potentially another condition is a direct child
                         if node.children.len() == 1 {
-                            self.collect_condition_attrs(node.children.first().unwrap(), results);
+                            self.collect_condition_attrs(
+                                node.children.first().unwrap(),
+                                check_result_change,
+                                results,
+                            );
                         }
                     }
                 }
                 FlowCondition::IfExpr(_) | FlowCondition::UnlessExpr(_)
-                    if self.is_volatile_expression(cond) => {}
+                    if self.is_volatile_expression(cond)
+                        || (check_result_change
+                            && self.expression_result_changed_by(cond, node)) => {}
                 _ => {
                     results.push(&node.attrs);
                     // If potentially another condition is a direct child
                     if node.children.len() == 1 {
-                        self.collect_condition_attrs(node.children.first().unwrap(), results);
+                        self.collect_condition_attrs(
+                            node.children.first().unwrap(),
+                            check_result_change,
+                            results,
+                        );
                     }
                 }
             },
@@ -309,7 +390,11 @@ impl Condition {
                 if matches!(kind, GroupType::Flow) {
                     results.push(&node.attrs);
                     if node.children.len() == 1 {
-                        self.collect_condition_attrs(node.children.first().unwrap(), results);
+                        self.collect_condition_attrs(
+                            node.children.first().unwrap(),
+                            check_result_change,
+                            results,
+                        );
                     }
                 }
             }
@@ -877,6 +962,146 @@ mod tests {
             node!(PGM::OutputVariable, "mode".to_string()),
         );
         assert_eq!(output, run(&input)?);
+        Ok(())
+    }
+
+    #[test]
+    fn suite_result_expression_guards_are_not_combined_when_first_branch_executes_suite(
+    ) -> Result<()> {
+        use super::run_with_test_names;
+        use std::collections::HashMap;
+
+        let names = HashMap::from([
+            (1, "probe".to_string()),
+            (2, "other".to_string()),
+            (3, "later".to_string()),
+        ]);
+
+        // Object-based repeat and name-based repeat under matching IfExpr / UnlessExpr guards
+        for cond in [
+            FlowCondition::IfExpr("probe.pass".to_string()),
+            FlowCondition::UnlessExpr("probe.pass".to_string()),
+        ] {
+            for repeat_node in [
+                node!(PGM::Test, 1, FlowID::from_int(10)).with_repeat(true),
+                node!(
+                    PGM::TestStr,
+                    "probe".to_string(),
+                    FlowID::from_str("probe_rep"),
+                    None,
+                    None,
+                    None
+                )
+                .with_repeat(true),
+            ] {
+                let input = node!(PGM::Flow, "f1".to_string() =>
+                    node!(PGM::Condition, cond.clone() => repeat_node),
+                    node!(PGM::Condition, cond.clone() =>
+                        node!(PGM::Test, 3, FlowID::from_int(30)),
+                    ),
+                );
+                assert_eq!(input, run_with_test_names(&input, &names, true)?);
+            }
+        }
+
+        // When the first branch runs an unrelated suite, matching guards still combine,
+        // and if the second branch executes `probe`, a third matching guard stays separate.
+        let input = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 2, FlowID::from_int(20)),
+            ),
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 1, FlowID::from_int(10)).with_repeat(true),
+            ),
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 3, FlowID::from_int(30)),
+            ),
+        );
+        let output = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 2, FlowID::from_int(20)),
+                node!(PGM::Test, 1, FlowID::from_int(10)).with_repeat(true),
+            ),
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 3, FlowID::from_int(30)),
+            ),
+        );
+        assert_eq!(output, run_with_test_names(&input, &names, true)?);
+
+        // Nested matching guard after executing `probe` is preserved (not stripped as duplicate)
+        let nested_input = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 1, FlowID::from_int(10)).with_repeat(true),
+                node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                    node!(PGM::Test, 3, FlowID::from_int(30)),
+                ),
+            ),
+        );
+        assert_eq!(
+            nested_input,
+            run_with_test_names(&nested_input, &names, true)?
+        );
+
+        // Combining into a second branch that executes `probe` and then has a nested `probe.pass`
+        // guard inlines only the entry guard, preserving the post-repeat nested guard.
+        let nested_second = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 2, FlowID::from_int(20)),
+            ),
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 1, FlowID::from_int(10)).with_repeat(true),
+                node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                    node!(PGM::Test, 3, FlowID::from_int(30)),
+                ),
+            ),
+        );
+        let nested_second_expected = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 2, FlowID::from_int(20)),
+                node!(PGM::Test, 1, FlowID::from_int(10)).with_repeat(true),
+                node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                    node!(PGM::Test, 3, FlowID::from_int(30)),
+                ),
+            ),
+        );
+        assert_eq!(
+            nested_second_expected,
+            run_with_test_names(&nested_second, &names, true)?
+        );
+
+        // A suite with the same name inside a nested flow only blocks combining when flows share
+        // one suite scope.
+        let scoped = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(
+                    PGM::Group,
+                    "nested".to_string(),
+                    None,
+                    GroupType::Flow,
+                    Some(FlowID::from_str("n")) =>
+                    node!(PGM::Test, 1, FlowID::from_int(10))
+                ),
+            ),
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(PGM::Test, 3, FlowID::from_int(30)),
+            ),
+        );
+        let scoped_combined = node!(PGM::Flow, "f1".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfExpr("probe.pass".to_string()) =>
+                node!(
+                    PGM::Group,
+                    "nested".to_string(),
+                    None,
+                    GroupType::Flow,
+                    Some(FlowID::from_str("n")) =>
+                    node!(PGM::Test, 1, FlowID::from_int(10))
+                ),
+                node!(PGM::Test, 3, FlowID::from_int(30)),
+            ),
+        );
+        assert_eq!(scoped_combined, run_with_test_names(&scoped, &names, true)?);
+        assert_eq!(scoped, run_with_test_names(&scoped, &names, false)?);
+
         Ok(())
     }
 }
