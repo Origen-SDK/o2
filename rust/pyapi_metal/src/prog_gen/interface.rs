@@ -131,9 +131,58 @@ impl PyInterface {
 
     #[pyo3(signature=(name, **kwargs))]
     fn group(&mut self, name: String, kwargs: Option<&PyDict>) -> PyResult<Group> {
+        let file_beside_caller = flow_options::get_bool_option("file_beside_caller", kwargs)?;
+        let file_name = flow_options::get_optional_string_option("file_name", kwargs)?;
+        if let Some(ref custom) = file_name {
+            flow_api::validate_flow_file_name(custom)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        }
+        if flow_options::get_bool_option("repeat", kwargs)? {
+            if name.trim().is_empty() || name.contains('\n') || name.contains('\r') {
+                return Err(PyValueError::new_err(format!(
+                    "Repeated sub-flow name '{}' is invalid; expected a non-empty single-line name",
+                    name
+                )));
+            }
+            if file_beside_caller {
+                return Err(PyValueError::new_err(
+                    "group(..., repeat=True) does not accept file_beside_caller=True; \
+                     a repeated group re-executes the declared sub-flow without writing a file",
+                ));
+            }
+            if file_name.is_some() {
+                return Err(PyValueError::new_err(
+                    "group(..., repeat=True) does not accept file_name; \
+                     a repeated group re-executes the declared sub-flow without writing a file",
+                ));
+            }
+            if flow_options::get_bool_option("bypass", kwargs)? {
+                return Err(PyValueError::new_err(
+                    "group(..., repeat=True) does not accept bypass=True; bypass is inherited from the declared sub-flow",
+                ));
+            }
+            let result_options = flow_options::extract_result_options(kwargs)?;
+            let flow_id = if flow_options::has_explicit_id(kwargs)? || result_options.has_any() {
+                Some(flow_options::get_flow_id(kwargs)?)
+            } else {
+                None
+            };
+            let (mut g, ref_ids) = flow_options::wrap_in_conditions(kwargs, true, || {
+                Ok(Group::new_repeat(name, flow_id, result_options))
+            })?;
+            g.open_conditions = ref_ids;
+            return Ok(g);
+        }
         let id = flow_options::get_flow_id(kwargs)?;
         let (mut g, ref_ids) = flow_options::wrap_in_conditions(kwargs, true, || {
-            let g = Group::new(name, None, GroupType::Flow, Some(id));
+            let g = Group::new_with_file_options(
+                name,
+                None,
+                GroupType::Flow,
+                Some(id),
+                file_beside_caller,
+                file_name,
+            );
             Ok(g)
         })?;
         let mut ref_ids = ref_ids.unwrap_or_default();
@@ -153,6 +202,26 @@ impl PyInterface {
             Some(ref_ids)
         };
         Ok(g)
+    }
+
+    /// Call an external SMT8 flow by its qualified dotted path without generating a child flow file.
+    #[pyo3(signature=(path, name=None, params=None, bypass=false, **kwargs))]
+    fn call_external_flow(
+        &self,
+        path: &str,
+        name: Option<&str>,
+        params: Option<&PyAny>,
+        bypass: bool,
+        kwargs: Option<&PyDict>,
+    ) -> PyResult<()> {
+        super::call_external_flow_impl(path, name, params, bypass, kwargs)
+    }
+
+    /// Re-execute an already-declared sub-flow or flow-group instance in the same flow without
+    /// emitting a duplicate child flow file or duplicate setup declaration.
+    #[pyo3(signature=(name, **kwargs))]
+    fn repeat_sub_flow(&self, name: &str, kwargs: Option<&PyDict>) -> PyResult<()> {
+        super::repeat_sub_flow_impl(name, kwargs)
     }
 
     /// Repeats the flow content generated within the returned context manager count times.

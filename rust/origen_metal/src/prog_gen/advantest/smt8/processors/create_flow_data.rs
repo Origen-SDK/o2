@@ -208,6 +208,23 @@ impl Collector {
 impl Processor<PGM> for Collector {
     fn on_node(&mut self, node: &Node<PGM>) -> Result<Return<PGM>> {
         match &node.attrs {
+            PGM::SubFlow(_, _) if node.is_external_flow() || node.is_repeated_flow() => {
+                // External flow calls and repeated sub-flows execute in the current flow
+                // without creating a child flow file, so any OnPassed/OnFailed children
+                // apply to the current flow (just like PGM::Test).
+                if let Some(params) = node.external_flow_params() {
+                    for (_, value) in params {
+                        for v in expression_variables(value) {
+                            self.reference_variable(&v);
+                        }
+                    }
+                }
+                let orig = self.processing_subflow;
+                self.processing_subflow = false;
+                let n = node.process_and_update_children(self)?;
+                self.processing_subflow = orig;
+                return Ok(Return::Replace(n));
+            }
             PGM::Flow(_) | PGM::SubFlow(_, _) => {
                 self.open_flow();
                 let orig = self.processing_subflow;
@@ -394,7 +411,8 @@ pub struct PassthroughCollector {
 impl Processor<PGM> for PassthroughCollector {
     fn on_node(&mut self, node: &Node<PGM>) -> Result<Return<PGM>> {
         let is_flow = match &node.attrs {
-            PGM::Flow(_) | PGM::SubFlow(_, _) => true,
+            PGM::Flow(_) => true,
+            PGM::SubFlow(_, _) => !(node.is_external_flow() || node.is_repeated_flow()),
             PGM::Group(_, _, kind, _) => kind == &GroupType::Flow,
             _ => false,
         };

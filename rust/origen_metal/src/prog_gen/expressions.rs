@@ -26,8 +26,17 @@ pub fn expression_variables(expression: &str) -> Vec<String> {
             {
                 i += 1;
             }
-        } else if c.is_ascii_alphabetic() || c == '_' {
+        } else if c.is_ascii_alphabetic()
+            || c == '_'
+            || (c == '$'
+                && chars
+                    .get(i + 1)
+                    .map_or(false, |next| next.is_ascii_alphabetic() || *next == '_'))
+        {
             let start = i;
+            if c == '$' {
+                i += 1;
+            }
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
@@ -71,6 +80,17 @@ mod tests {
         assert_eq!(
             expression_variables("A == 1 or not (B and C)"),
             vec!["A", "B", "C"]
+        );
+    }
+
+    #[test]
+    fn expression_variables_preserves_leading_dollar_prefix() {
+        assert_eq!(expression_variables("$ALARM"), vec!["$ALARM"]);
+        assert_eq!(
+            expression_variables(
+                "$ALARM == 1 && mode != 0 && sub.$OTHER == 0 && $REF.pass && name == \"$LIT\" && $123"
+            ),
+            vec!["$ALARM", "mode", "name"]
         );
     }
 }
