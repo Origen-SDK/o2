@@ -403,6 +403,7 @@ fn describe_node(attrs: &PGM, model: &Model) -> Option<(&'static str, String, Op
         | PGM::AssignTestToInv(_, _)
         | PGM::DefTestCollectionItem(_, _, _, _, _)
         | PGM::SetAttr(_, _, _, _)
+        | PGM::RenderDefault(_, _)
         | PGM::SetLimit(_, _, _, _)
         | PGM::DefSubTest(_, _, _, _, _)
         | PGM::PatternGroup(_, _, _, _)

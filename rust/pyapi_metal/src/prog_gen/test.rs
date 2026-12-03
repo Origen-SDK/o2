@@ -112,13 +112,25 @@ impl Test {
         Ok(())
     }
 
-    #[pyo3(signature=(name, value, allow_missing=false))]
-    pub fn set_attr(&self, name: &str, value: Option<&PyAny>, allow_missing: bool) -> Result<()> {
+    /// Sets the given attribute. With render_default=True the attribute is rendered even when
+    /// its value is its default, which the V93K flows otherwise leave out unless they render all
+    /// defaults.
+    #[pyo3(signature=(name, value, allow_missing=false, render_default=false))]
+    pub fn set_attr(
+        &self,
+        name: &str,
+        value: Option<&PyAny>,
+        allow_missing: bool,
+        render_default: bool,
+    ) -> Result<()> {
         let value = match value {
             Some(x) => to_param_value(x)?,
             None => None,
         };
         flow_api::set_test_attr(self.id, name, value, allow_missing, src_caller_meta())?;
+        if render_default {
+            flow_api::render_test_attr_default(self.id, name, src_caller_meta())?;
+        }
         Ok(())
     }
 

@@ -3,7 +3,7 @@ use super::Model;
 use super::{Constraint, Limit, ParamType, ParamValue};
 use crate::prog_gen::supported_testers::SupportedTester;
 use crate::Result;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::ser::SerializeStruct;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -65,6 +65,10 @@ pub struct Test {
     /// other tests made from the same template
     pub definition: Arc<TestDefinition>,
     pub values: IndexMap<String, ParamValue>,
+    /// The parameters which are rendered even when their values are their defaults, which are
+    /// otherwise left out unless all defaults are rendered, see render_default(). It only
+    /// affects rendering and is not serialized.
+    pub render_defaults: IndexSet<String>,
     pub collections: IndexMap<String, Vec<usize>>,
     pub tester: SupportedTester,
     pub class_name: Option<String>,
@@ -393,6 +397,7 @@ impl Test {
             indirect: false,
             definition: Arc::new(TestDefinition::default()),
             values: IndexMap::new(),
+            render_defaults: IndexSet::new(),
             collections: IndexMap::new(),
             tester: tester,
             class_name: None,
@@ -617,6 +622,20 @@ impl Test {
             let n = clean(param_name);
             self.definition.aliases.contains_key(&n)
         }
+    }
+
+    /// Renders the given parameter (or alias) even when its value is its default, see
+    /// render_defaults
+    pub fn render_default(&mut self, param_name_or_alias: &str) -> Result<()> {
+        let param_name = self.to_param_name(param_name_or_alias)?.to_owned();
+        self.render_defaults.insert(param_name);
+        Ok(())
+    }
+
+    /// Returns true if the given parameter is rendered even when its value is its default, see
+    /// render_defaults
+    pub fn renders_default(&self, param_name: &str) -> bool {
+        self.render_defaults.contains(param_name)
     }
 
     /// Resolves the given param or alias name to a param name
@@ -1252,6 +1271,37 @@ mod tests {
         test.set("width", Some(ParamValue::UInt(8)), false).unwrap();
 
         assert_eq!(test.values.get("width"), Some(&ParamValue::Int(8)));
+    }
+
+    #[test]
+    fn attributes_rendered_by_default_are_recorded_by_their_parameter_names() {
+        let mut model = Model::new(SupportedTester::V93KSMT8);
+        model.create_flow("main").unwrap();
+        model.select_flow("main").unwrap();
+        let mut test = Test::new("method", 1, SupportedTester::V93KSMT8);
+        test.add_param("specSearch.allPass", ParamType::Float, None, None, None)
+            .unwrap();
+        test.add_param("specSearch.valid_allP", ParamType::Bool, None, None, None)
+            .unwrap();
+        test.add_alias("all_pass", "specSearch.allPass").unwrap();
+        model.tests.insert(1, test);
+        model
+            .add_test_invocation(2, "suite".to_string(), &SupportedTester::V93KSMT8)
+            .unwrap();
+        model.assign_test_to_inv(2, 1).unwrap();
+
+        // Given by alias, through the invocation of the test, and an unknown name is ignored
+        model.render_test_attr_default(1, "all_pass").unwrap();
+        model
+            .render_test_attr_default(2, "specSearch.valid_allP")
+            .unwrap();
+        model.render_test_attr_default(1, "unknown").unwrap();
+
+        let test = &model.tests[&1];
+        assert!(test.renders_default("specSearch.allPass"));
+        assert!(test.renders_default("specSearch.valid_allP"));
+        assert_eq!(test.render_defaults.len(), 2);
+        assert!(model.test_invocations[&2].render_defaults.is_empty());
     }
 
     #[test]

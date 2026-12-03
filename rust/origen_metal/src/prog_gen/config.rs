@@ -181,7 +181,12 @@ impl Config {
     ///   headed by a `// <NAME> sub-flow input variables` (or `output`) comment;
     /// * only the flags which a flow sets itself are initialized to -1 at the start of it, not
     ///   those which only its sub-flows set;
-    /// * a test suite's parameters are ordered by the byte order of their names.
+    /// * a test suite's parameters are ordered by the byte order of their names camelized as
+    ///   Origen 1 does, e.g. `valid_allF`, `valid_allP`, `valid_F2P`, `valid_P2F`;
+    /// * a condition given as a `whenever` (e.g. `if_expr(..., whenever=True)`) is laid out as
+    ///   Origen 1 lays out a `whenever` block, `if (...)` with `{`, and `}`, `else`, `{`, each
+    ///   on its own line;
+    /// * a loop's opening brace is on its own line.
     pub fn set_smt8_o1_formatting(&self, o1_formatting: bool) {
         *self.smt8_o1_formatting.write() = o1_formatting;
     }

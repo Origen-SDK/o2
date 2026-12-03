@@ -4,7 +4,7 @@ use crate::prog_gen::config::SMT8Config;
 use crate::prog_gen::model::TestCollectionItem;
 use crate::prog_gen::{BinType, FlowCondition, GroupType, LoopCount, Model, ParamValue, PGM};
 use crate::Result;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufWriter, Write};
@@ -393,9 +393,27 @@ impl FlowGenerator {
         positive: bool,
     ) -> Result<()> {
         let else_node = node.children.iter().find(|n| matches!(n.attrs, PGM::Else));
+        // Laid out as Origen 1 lays out a whenever block, e.g.
+        //   if (A == 1 || B == 1)
+        //   {
+        //   }
+        //   else
+        //   {
+        //   }
+        let whenever = self.o1_formatting && node.whenever();
+        let else_lines: &[&str] = if whenever {
+            &["}", "else", "{"]
+        } else {
+            &["} else {"]
+        };
         {
             let current_flow = self.flow_stack.last_mut().unwrap();
-            current_flow.execute_line(format!("if ({}) {{", expression));
+            if whenever {
+                current_flow.execute_line(format!("if ({})", expression));
+                current_flow.execute_line("{".to_string());
+            } else {
+                current_flow.execute_line(format!("if ({}) {{", expression));
+            }
             current_flow.indent += 1;
         }
         if positive {
@@ -407,7 +425,9 @@ impl FlowGenerator {
             {
                 let current_flow = self.flow_stack.last_mut().unwrap();
                 current_flow.indent -= 1;
-                current_flow.execute_line("} else {".to_string());
+                for line in else_lines {
+                    current_flow.execute_line(line.to_string());
+                }
                 current_flow.indent += 1;
             }
             self.render_else_branch(node, else_node, positive)?;
@@ -422,7 +442,9 @@ impl FlowGenerator {
             rendered?;
             current_flow.indent -= 1;
             if !lines.is_empty() {
-                current_flow.execute_line("} else {".to_string());
+                for line in else_lines {
+                    current_flow.execute_line(line.to_string());
+                }
                 current_flow.flush_buffered_execute_lines(lines, 0);
             }
             current_flow.execute_line("}".to_string());
@@ -681,6 +703,7 @@ impl FlowGenerator {
     }
 
     /// Renders the parameters of a test suite, or of the given collection item within it
+    #[allow(clippy::too_many_arguments)]
     fn render_sorted_contents<W: Write>(
         &self,
         f: &mut W,
@@ -688,16 +711,22 @@ impl FlowGenerator {
         item: Option<&TestCollectionItem>,
         values: &IndexMap<String, ParamValue>,
         default_values: &IndexMap<String, ParamValue>,
+        render_defaults: Option<&IndexSet<String>>,
         collections: &IndexMap<String, Vec<usize>>,
     ) -> Result<()> {
+        // A parameter whose value is its default is left out, unless all defaults are rendered
+        // or it is one which is rendered regardless, see Test::render_defaults
+        let omitted = |name: &String, value: &ParamValue| {
+            !self.options.render_default_tmparams
+                && !render_defaults.is_some_and(|names| names.contains(name))
+                && default_values
+                    .get(name)
+                    .is_some_and(|default| default.is_same_value(value))
+        };
         let mut names: Vec<String> = values
             .iter()
             .filter_map(|(name, value)| {
-                if !self.options.render_default_tmparams
-                    && default_values
-                        .get(name)
-                        .is_some_and(|default| default.is_same_value(value))
-                {
+                if omitted(name, value) {
                     None
                 } else {
                     Some(name.clone())
@@ -717,7 +746,12 @@ impl FlowGenerator {
         }
         match (self.o1_formatting, item) {
             // Origen 1 orders a test suite's parameters by the byte order of their names
-            (true, None) => names.sort(),
+            // camelized, see o1_param_sort_key()
+            (true, None) => names.sort_by(|a, b| {
+                o1_param_sort_key(a)
+                    .cmp(&o1_param_sort_key(b))
+                    .then_with(|| a.cmp(b))
+            }),
             // and a collection item's parameters in the order of their definition, followed here
             // by its collections in the order of theirs, anything else follows those by name.
             // A template defines a collection's parameters and its collections in separate maps,
@@ -746,11 +780,7 @@ impl FlowGenerator {
 
         for name in names {
             if let Some(value) = values.get(&name) {
-                if !self.options.render_default_tmparams
-                    && default_values
-                        .get(&name)
-                        .is_some_and(|default| default.is_same_value(value))
-                {
+                if omitted(&name, value) {
                     continue;
                 }
                 Self::write_param_value(f, indent, &name, value)?;
@@ -777,6 +807,7 @@ impl FlowGenerator {
                         Some(item),
                         &item.values,
                         &item.default_values,
+                        None,
                         &item.collections,
                     )?;
                     writeln!(f, "{}}};", indent_str)?;
@@ -923,6 +954,7 @@ impl FlowGenerator {
                     None,
                     &test.values,
                     &test.definition.default_values,
+                    Some(&test.render_defaults),
                     &test.collections,
                 )?;
                 writeln!(&mut f, "        }}")?;
@@ -1324,18 +1356,23 @@ impl Processor<PGM> for FlowGenerator {
                     ),
                 };
                 let variable = variable.clone().unwrap_or_else(|| "index".to_string());
+                // Origen 1 puts the loop's opening brace on its own line
+                let brace = if self.o1_formatting { "" } else { " {" };
                 {
                     let current_flow = self.flow_stack.last_mut().unwrap();
                     if *descending {
                         current_flow.execute_line(format!(
-                            "for ({} : {}{}{}) {{",
-                            variable, last, sep, first
+                            "for ({} : {}{}{}){}",
+                            variable, last, sep, first, brace
                         ));
                     } else {
                         current_flow.execute_line(format!(
-                            "for ({} : {}{}{}) {{",
-                            variable, first, sep, last
+                            "for ({} : {}{}{}){}",
+                            variable, first, sep, last, brace
                         ));
+                    }
+                    if self.o1_formatting {
+                        current_flow.execute_line("{".to_string());
                     }
                     current_flow.indent += 1;
                 }
@@ -1415,6 +1452,40 @@ impl Processor<PGM> for FlowGenerator {
         // processed node avoids rebuilding and then discarding a duplicate tree.
         Ok(Return::None)
     }
+}
+
+/// The key by which Origen 1 orders a test suite's parameters, the name camelized as
+/// ActiveSupport's `camelize(:lower)` does: each word after an underscore is capitalized, its
+/// first letter upper case and the rest lower case, e.g. `specSearch.valid_allF` is
+/// `specSearch.validAllf` and `specSearch.valid_F2P` is `specSearch.validF2p`, which puts the
+/// SpecSearch flags in the order valid_allF, valid_allP, valid_F2P, valid_P2F. Origen 1
+/// camelizes the name within its `[name, type]` pair, so its first character is kept as it is.
+fn o1_param_sort_key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len());
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '_' && c != '/' {
+            key.push(c);
+            continue;
+        }
+        if c == '/' {
+            key.push_str("::");
+        }
+        let mut first = true;
+        while let Some(&w) = chars.peek() {
+            if !w.is_ascii_alphanumeric() {
+                break;
+            }
+            chars.next();
+            if first {
+                key.push(w.to_ascii_uppercase());
+                first = false;
+            } else {
+                key.push(w.to_ascii_lowercase());
+            }
+        }
+    }
+    key
 }
 
 #[cfg(test)]
@@ -3084,7 +3155,7 @@ mod tests {
     }
 
     #[test]
-    fn suite_parameters_are_ordered_by_byte_order_when_formatted_as_origen_1_does(
+    fn suite_parameters_are_ordered_by_camelized_byte_order_when_formatted_as_origen_1_does(
     ) -> crate::Result<()> {
         let mut values = indexmap::IndexMap::new();
         for name in [
@@ -3094,6 +3165,10 @@ mod tests {
             "Zed",
             "alpha2",
             "alpha10",
+            "specSearch.valid_P2F",
+            "specSearch.valid_F2P",
+            "specSearch.valid_allP",
+            "specSearch.valid_allF",
         ] {
             values.insert(name.to_string(), ParamValue::Int(1));
         }
@@ -3111,6 +3186,7 @@ mod tests {
                 None,
                 &values,
                 &indexmap::IndexMap::new(),
+                None,
                 &indexmap::IndexMap::new(),
             )?;
             Ok(String::from_utf8(rendered)
@@ -3127,7 +3203,12 @@ mod tests {
                 "alpha2",
                 "logging",
                 "outputType",
-                "scan.SSN"
+                "scan.SSN",
+                // Origen 1's order: valid_allF is validAllf, valid_F2P is validF2p
+                "specSearch.valid_allF",
+                "specSearch.valid_allP",
+                "specSearch.valid_F2P",
+                "specSearch.valid_P2F"
             ]
         );
         assert_eq!(
@@ -3138,6 +3219,10 @@ mod tests {
                 "logging",
                 "outputType",
                 "scan.SSN",
+                "specSearch.valid_allF",
+                "specSearch.valid_allP",
+                "specSearch.valid_F2P",
+                "specSearch.valid_P2F",
                 "Zed"
             ]
         );
@@ -3179,6 +3264,7 @@ mod tests {
                 None,
                 &suite_values,
                 &indexmap::IndexMap::new(),
+                None,
                 &collections,
             )?;
             Ok(String::from_utf8(rendered)
@@ -4451,6 +4537,241 @@ mod tests {
         );
         let outer = &flows["OUTER.flow"];
         assert!(!outer.contains("INNER.CHECK_RAN"), "{}", outer);
+        Ok(())
+    }
+
+    /// Renders the given flow with the given options and returns the content of its flow file
+    fn render_main_flow(
+        flow: crate::ast::Node<PGM>,
+        o1_formatting: bool,
+        empty_else: bool,
+    ) -> crate::Result<String> {
+        let mut flow_ast = crate::ast::AST::new();
+        flow_ast.start(flow);
+        let (ast, model) = process_flow(
+            &flow_ast,
+            Model::new(SupportedTester::V93KSMT8),
+            SupportedTester::V93KSMT8,
+            true,
+        )?;
+        let output_dir = tempdir()?;
+        let options = Options {
+            o1_formatting,
+            empty_else,
+            ..Default::default()
+        };
+        let (_model, files) = run_with_options(&ast, output_dir.path(), model, &options)?;
+        let path = files
+            .iter()
+            .find(|p| p.file_name().unwrap().to_str().unwrap() == "MAIN.flow")
+            .unwrap();
+        Ok(fs::read_to_string(path)?)
+    }
+
+    fn whenever_flow() -> crate::ast::Node<PGM> {
+        node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfExpr("A == 1 || B == 1".to_string()) =>
+                test_str("any_of")
+            ).with_whenever(true),
+            node!(PGM::Condition, FlowCondition::UnlessExpr("C == 1".to_string()) =>
+                test_str("not_c")
+            ).with_whenever(true),
+            node!(PGM::Condition, FlowCondition::IfExpr("mode == 6".to_string()) =>
+                test_str("when_6")
+            ).with_whenever(true),
+            node!(PGM::Condition, FlowCondition::UnlessExpr("mode == 6".to_string()) =>
+                test_str("unless_6")
+            ).with_whenever(true),
+            node!(PGM::Condition, FlowCondition::IfExpr("D == 1".to_string()) =>
+                test_str("plain")
+            ),
+            node!(PGM::Condition, FlowCondition::IfFlag(vec!["E".to_string()]) =>
+                test_str("flagged")
+            ).with_list_form(true),
+            node!(PGM::Loop, Some(LoopCount::Fixed(3)), None, false, 1 =>
+                test_str("looped")
+            ),
+            node!(PGM::Loop, Some(LoopCount::Variable("count".to_string())), Some("i".to_string()), true, 1 =>
+                test_str("counted")
+            )
+        )
+    }
+
+    #[test]
+    fn whenever_conditions_and_loops_have_their_braces_on_their_own_lines_as_origen_1_writes_them(
+    ) -> crate::Result<()> {
+        for empty_else in [true, false] {
+            let flow = render_main_flow(whenever_flow(), true, empty_else)?;
+            let any_of = if empty_else {
+                "        if (A == 1 || B == 1)\n        {\n            any_of.execute();\n        }\n        else\n        {\n        }\n"
+            } else {
+                "        if (A == 1 || B == 1)\n        {\n            any_of.execute();\n        }\n        if (C == 1)\n"
+            };
+            assert!(flow.contains(any_of), "{}", flow);
+            // An else branch with content is laid out the same, whether or not empty ones are
+            assert!(
+                flow.contains(
+                    "        if (C == 1)\n        {\n        }\n        else\n        {\n            not_c.execute();\n        }\n"
+                ),
+                "{}",
+                flow
+            );
+            assert!(
+                flow.contains(
+                    "        if (mode == 6)\n        {\n            when_6.execute();\n        }\n        else\n        {\n            unless_6.execute();\n        }\n"
+                ),
+                "{}",
+                flow
+            );
+            // A condition which is not a whenever, and a list of flags, are as before
+            assert!(
+                flow.contains("        if (D == 1) {\n            plain.execute();\n        }"),
+                "{}",
+                flow
+            );
+            assert!(flow.contains("        if ((E == 1)) {\n"), "{}", flow);
+            assert!(
+                flow.contains(
+                    "        for (index : 1..3)\n        {\n            looped.execute();\n        }\n"
+                ),
+                "{}",
+                flow
+            );
+            assert!(
+                flow.contains(
+                    "        for (i : count .. 1)\n        {\n            counted.execute();\n        }\n"
+                ),
+                "{}",
+                flow
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn whenever_conditions_and_loops_are_unchanged_unless_formatted_as_origen_1_does(
+    ) -> crate::Result<()> {
+        for empty_else in [true, false] {
+            let flow = render_main_flow(whenever_flow(), false, empty_else)?;
+            let any_of = if empty_else {
+                "        if (A == 1 || B == 1) {\n            any_of.execute();\n        } else {\n        }\n"
+            } else {
+                "        if (A == 1 || B == 1) {\n            any_of.execute();\n        }\n"
+            };
+            assert!(flow.contains(any_of), "{}", flow);
+            assert!(
+                flow.contains(
+                    "        if (C == 1) {\n        } else {\n            not_c.execute();\n        }\n"
+                ),
+                "{}",
+                flow
+            );
+            assert!(
+                flow.contains(
+                    "        if (mode == 6) {\n            when_6.execute();\n        } else {\n            unless_6.execute();\n        }\n"
+                ),
+                "{}",
+                flow
+            );
+            assert!(flow.contains("        if (E == 1) {\n"), "{}", flow);
+            assert!(
+                flow.contains(
+                    "        for (index : 1..3) {\n            looped.execute();\n        }\n"
+                ),
+                "{}",
+                flow
+            );
+            assert!(
+                flow.contains(
+                    "        for (i : count .. 1) {\n            counted.execute();\n        }\n"
+                ),
+                "{}",
+                flow
+            );
+            assert!(!flow.contains("\n        {\n"), "{}", flow);
+            assert!(!flow.contains("\n        else\n"), "{}", flow);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_whenever_mark_of_a_condition_is_kept_by_node_copies() {
+        let node =
+            node!(PGM::Condition, FlowCondition::IfExpr("A == 1".to_string())).with_whenever(true);
+        assert!(node.whenever());
+        assert!(node.updated(None, Some(vec![]), None).whenever());
+        assert!(node.without_children().whenever());
+        assert!(node.replace_attrs(PGM::Else).whenever());
+        assert!(!node!(PGM::Condition, FlowCondition::IfExpr("A == 1".to_string())).whenever());
+    }
+
+    #[test]
+    fn parameters_are_sorted_by_their_names_camelized_as_origen_1_does() {
+        use super::o1_param_sort_key;
+        assert_eq!(
+            o1_param_sort_key("specSearch.valid_allF"),
+            "specSearch.validAllf"
+        );
+        assert_eq!(
+            o1_param_sort_key("specSearch.valid_F2P"),
+            "specSearch.validF2p"
+        );
+        assert_eq!(o1_param_sort_key("a__b"), "aB");
+        assert_eq!(o1_param_sort_key("a/b_c"), "a::BC");
+        assert_eq!(o1_param_sort_key("Zed"), "Zed");
+        assert_eq!(o1_param_sort_key("trailing_"), "trailing");
+    }
+
+    #[test]
+    fn parameters_given_to_render_by_default_are_rendered_when_their_values_are_their_defaults(
+    ) -> crate::Result<()> {
+        let mut values = indexmap::IndexMap::new();
+        let mut defaults = indexmap::IndexMap::new();
+        for (name, value, default) in [
+            ("specSearch.allPass", 1.0, 1.0),
+            ("specSearch.start", 2.0, 1.0),
+            ("specSearch.step", 1.0, 1.0),
+        ] {
+            values.insert(name.to_string(), ParamValue::Float(value));
+            defaults.insert(name.to_string(), ParamValue::Float(default));
+        }
+        let mut render_defaults = indexmap::IndexSet::new();
+        render_defaults.insert("specSearch.allPass".to_string());
+        let render = |all_defaults: bool,
+                      selected: Option<&indexmap::IndexSet<String>>|
+         -> crate::Result<Vec<String>> {
+            let output_dir = tempdir()?;
+            let mut generator = FlowGenerator::new(
+                output_dir.path(),
+                Model::new(SupportedTester::V93KSMT8),
+                &o1(false),
+            );
+            generator.options.render_default_tmparams = all_defaults;
+            let mut rendered: Vec<u8> = vec![];
+            generator.render_sorted_contents(
+                &mut rendered,
+                0,
+                None,
+                &values,
+                &defaults,
+                selected,
+                &indexmap::IndexMap::new(),
+            )?;
+            Ok(String::from_utf8(rendered)
+                .unwrap()
+                .lines()
+                .map(|l| l.split(' ').next().unwrap().to_string())
+                .collect())
+        };
+        assert_eq!(
+            render(false, Some(&render_defaults))?,
+            vec!["specSearch.allPass", "specSearch.start"]
+        );
+        assert_eq!(render(false, None)?, vec!["specSearch.start"]);
+        assert_eq!(
+            render(true, None)?,
+            vec!["specSearch.allPass", "specSearch.start", "specSearch.step"]
+        );
         Ok(())
     }
 }

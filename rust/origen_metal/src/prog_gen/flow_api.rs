@@ -77,6 +77,14 @@ pub fn set_test_attr(
     Ok(())
 }
 
+/// Render the given attribute of a test even when its value is the attribute's default, which is
+/// otherwise left out unless all defaults are rendered, see Test::render_defaults
+pub fn render_test_attr_default(id: usize, name: &str, meta: Option<Meta>) -> Result<()> {
+    let n = node!(PGM::RenderDefault, id, name.to_owned(); meta);
+    FLOW.push(n)?;
+    Ok(())
+}
+
 pub fn set_test_limit(
     test_id: Option<usize>,
     inv_id: Option<usize>,
@@ -264,6 +272,18 @@ pub fn start_condition_with_list_form(
     meta: Option<Meta>,
 ) -> Result<usize> {
     let n = node!(PGM::Condition, condition; meta).with_list_form(list_form);
+    FLOW.push_and_open(n)
+}
+
+/// As start_condition(), marking the condition as given as Origen 1's `whenever` when whenever
+/// is true, which a renderer may lay out as Origen 1 lays out a `whenever` block, see
+/// Node::whenever()
+pub fn start_condition_with_whenever(
+    condition: FlowCondition,
+    whenever: bool,
+    meta: Option<Meta>,
+) -> Result<usize> {
+    let n = node!(PGM::Condition, condition; meta).with_whenever(whenever);
     FLOW.push_and_open(n)
 }
 

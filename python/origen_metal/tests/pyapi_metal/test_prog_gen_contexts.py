@@ -337,6 +337,65 @@ def _render_smt8_flows(tmp_path):
             for f in files if str(f).endswith(".flow")}
 
 
+@pytest.mark.parametrize("empty_else", [True, False])
+@pytest.mark.parametrize("o1_formatting", [False, True])
+def test_smt8_whenever_expressions_are_laid_out_as_origen_1_does(tmp_path, o1_formatting,
+                                                                 empty_else):
+    interface = om.interface.PyInterface()
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    with interface.if_expr("A == 1 || B == 1", whenever=True):
+        interface.set_flag("any")
+    with interface.unless_expr("C == 1", whenever=True):
+        interface.set_flag("not_c")
+    with interface.if_expr("D == 1"):
+        interface.set_flag("plain")
+    om.prog_gen.end_flow(refs)
+    try:
+        om.prog_gen.set_smt8_options(False, False, empty_else=empty_else,
+                                     o1_formatting=o1_formatting)
+        rendered = _render_smt8_flows(tmp_path)["MAIN.flow"]
+    finally:
+        om.prog_gen.set_smt8_options(True, True)
+    if o1_formatting:
+        any_of = "        if (A == 1 || B == 1)\n        {\n            ANY = 1;\n        }\n"
+        if empty_else:
+            any_of += "        else\n        {\n        }\n"
+        not_c = ("        if (C == 1)\n        {\n        }\n        else\n        {\n"
+                 "            NOT_C = 1;\n        }\n")
+    else:
+        any_of = "        if (A == 1 || B == 1) {\n            ANY = 1;\n        }"
+        any_of += " else {\n        }\n" if empty_else else "\n"
+        not_c = "        if (C == 1) {\n        } else {\n            NOT_C = 1;\n        }\n"
+    assert any_of + "        if (C == 1)" in rendered
+    assert not_c in rendered
+    # An expression which is not a whenever is laid out as before
+    assert "        if (D == 1) {\n            PLAIN = 1;\n        }" in rendered
+
+
+@pytest.mark.parametrize("render_default", [False, True])
+def test_an_attribute_set_to_render_its_default_is_rendered(tmp_path, render_default):
+    interface = om.interface.PyInterface()
+    v93k = om.tester_apis.V93K(7)
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    tm = v93k.new_test_method("spec_search", library="ac_tml")
+    tm.set_attr("output", "None", render_default=render_default)
+    tm.set_attr("max", "2")
+    ts = v93k.new_test_suite("search")
+    ts.test_method = tm
+    interface.add_test(ts)
+    om.prog_gen.end_flow(refs)
+    try:
+        om.prog_gen.set_smt7_options(False)
+        files = om.prog_gen.render_program_for("v93ksmt7", str(tmp_path / "flows"))
+    finally:
+        om.prog_gen.set_smt7_options(True)
+    rendered = open(next(f for f in files if str(f).endswith("main.tf"))).read()
+    assert '"max" = "2";' in rendered
+    # Other defaults are left out
+    assert '"testName"' not in rendered
+    assert ('"output" = "None";' in rendered) == render_default
+
+
 @pytest.mark.parametrize("declare_local", [False, True])
 def test_a_test_result_read_by_a_sibling_flow_is_passed_to_it(tmp_path, declare_local):
     interface = om.interface.PyInterface()
