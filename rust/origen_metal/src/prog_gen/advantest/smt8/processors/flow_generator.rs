@@ -169,6 +169,9 @@ struct FlowFile {
     bypassed_sub_flows: HashSet<String>,
     /// Repeats rendered before the suite they repeat, resolved when the flow file is closed
     pending_suite_repeats: Vec<PendingSuiteRepeat>,
+    /// The length of the limits file when this flow file was opened, the placeholder rows of its
+    /// pending repeats are after it
+    limits_start: usize,
     flow_data: FlowData,
 }
 
@@ -196,6 +199,30 @@ struct PendingSuiteRepeat {
 impl PendingSuiteRepeat {
     /// Marks the placeholders, it cannot be in a suite name or a flow
     const MARKER: char = '\u{1}';
+
+    /// Returns the text with the placeholders which have a value replaced by it, in one pass;
+    /// the others are left as they are
+    fn replace_placeholders(text: &str, values: &HashMap<String, String>) -> String {
+        let mut replaced = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find(Self::MARKER) {
+            replaced.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            match after.find(Self::MARKER) {
+                Some(len) => {
+                    let token = &rest[start..start + len + 2];
+                    replaced.push_str(values.get(token).map(|v| v.as_str()).unwrap_or(token));
+                    rest = &after[len + 1..];
+                }
+                None => {
+                    replaced.push_str(&rest[start..]);
+                    rest = "";
+                }
+            }
+        }
+        replaced.push_str(rest);
+        replaced
+    }
 }
 
 enum SubFlowTarget {
@@ -1497,6 +1524,11 @@ impl FlowGenerator {
             child_dir,
             omit_if_empty,
             render_bins: true,
+            limits_start: self
+                .limits_file
+                .as_ref()
+                .map(|l| l.contents.len())
+                .unwrap_or(0),
             flow_data,
             ..Default::default()
         });
@@ -1845,8 +1877,8 @@ impl FlowGenerator {
     fn resolve_pending_suite_repeats(&mut self) -> Result<()> {
         let pending =
             std::mem::take(&mut self.flow_stack.last_mut().unwrap().pending_suite_repeats);
-        let mut names: Vec<(String, String)> = vec![];
-        let mut rows: Vec<(String, String)> = vec![];
+        let mut names: HashMap<String, String> = HashMap::new();
+        let mut rows: HashMap<String, String> = HashMap::new();
         for repeat in &pending {
             let current_flow = self.flow_stack.last().unwrap();
             // Looked up as when the repeat is rendered after the declaration
@@ -1885,7 +1917,7 @@ impl FlowGenerator {
             if let Some(token) = &repeat.limits_token {
                 let (test_number, lo_limit, hi_limit, tname) =
                     self.repeated_suite_limits(declared_id, repeat.number_override);
-                rows.push((
+                rows.insert(
                     token.clone(),
                     Self::format_test_limits_row(
                         repeat.flow_path.as_deref(),
@@ -1897,20 +1929,16 @@ impl FlowGenerator {
                         repeat.bin,
                         repeat.softbin,
                     ),
-                ));
+                );
             }
             if let Some(token) = &repeat.name_token {
-                names.push((token.clone(), test_name));
+                names.insert(token.clone(), test_name);
             }
         }
         let current_flow = self.flow_stack.last_mut().unwrap();
         for line in current_flow.execute_lines.iter_mut() {
             if line.contains(PendingSuiteRepeat::MARKER) {
-                for (token, name) in &names {
-                    if line.contains(token.as_str()) {
-                        *line = line.replace(token.as_str(), name);
-                    }
-                }
+                *line = PendingSuiteRepeat::replace_placeholders(line, &names);
                 if line.contains(PendingSuiteRepeat::MARKER) {
                     bail!(
                         "In SMT8 flow '{}', a repeated test suite was not resolved (an Origen Metal bug): {:?}",
@@ -1921,15 +1949,15 @@ impl FlowGenerator {
             }
         }
         if !rows.is_empty() {
-            // The rows of this flow's repeats, those of the flows which call it are resolved when
-            // they are closed
+            // Only the rows written since this flow was opened can be its placeholders, the
+            // placeholders of the flows which call it are left to be resolved when they close
+            let limits_start = current_flow.limits_start;
             let limits = self.limits_file.as_mut().unwrap();
-            let mut contents = String::from_utf8(std::mem::take(&mut limits.contents))
+            let tail = String::from_utf8(limits.contents.split_off(limits_start))
                 .map_err(|e| crate::Error::new(&e.to_string()))?;
-            for (token, row) in &rows {
-                contents = contents.replace(token.as_str(), row);
-            }
-            limits.contents = contents.into_bytes();
+            limits.contents.extend_from_slice(
+                PendingSuiteRepeat::replace_placeholders(&tail, &rows).as_bytes(),
+            );
         }
         Ok(())
     }
@@ -7194,6 +7222,76 @@ mod tests {
             assert_eq!(rows[4], "CHILD.full,full,,full,2,10,,", "{}", limits);
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_limits_rows_of_forward_repeats_are_resolved_by_their_own_flows() -> crate::Result<()> {
+        // main repeats `full` before declaring it, and within that the group `child`, which
+        // main's placeholder row comes before, repeats `inner` before declaring it
+        let mut nodes = suite_def_nodes(10, 1, "chain", None, None, None);
+        nodes.extend(suite_def_nodes(11, 1, "full", None, None, None));
+        nodes.extend(suite_def_nodes(12, 1, "inner_chain", None, None, None));
+        nodes.extend(suite_def_nodes(13, 1, "inner", None, None, None));
+        nodes.push(node!(PGM::Test, 10, FlowID::from_str("chain") =>
+            node!(PGM::OnFailed, FlowID::from_str("chain") =>
+                flow_group(
+                    "child",
+                    vec![node!(PGM::Test, 12, FlowID::from_str("inner_chain") =>
+                        node!(PGM::OnFailed, FlowID::from_str("inner_chain") =>
+                            node!(PGM::Test, 13, FlowID::from_str("inner"))
+                        ),
+                        node!(PGM::OnPassed, FlowID::from_str("inner_chain") =>
+                            repeat_of("inner", None, "inner_again").with_repeat_number(Some(2))
+                        )
+                    )],
+                ),
+                node!(PGM::Test, 11, FlowID::from_str("full"))
+            ),
+            node!(PGM::OnPassed, FlowID::from_str("chain") =>
+                repeat_of("full", None, "full_again").with_repeat_number(Some(1))
+            )
+        ));
+        let files = render_suite_files(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+            false,
+            true,
+        )?;
+        let limits = &files["Main.MAIN_Tests.csv"];
+        let rows: Vec<&str> = limits.lines().skip(2).collect();
+        assert_eq!(
+            rows,
+            vec![
+                "chain,chain,,chain,,,,",
+                "full,full,1,full,,,,",
+                "CHILD.inner_chain,inner_chain,,inner_chain,,,,",
+                "CHILD.inner,inner,2,inner,,,,",
+                "CHILD.inner,inner,,inner,,,,",
+                "full,full,,full,,,,",
+            ],
+            "{}",
+            limits
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn placeholders_are_replaced_in_one_pass_leaving_unknown_ones() {
+        let m = super::PendingSuiteRepeat::MARKER;
+        let a = format!("{}A{}", m, m);
+        let b = format!("{}B{}", m, m);
+        let values: std::collections::HashMap<String, String> =
+            [(a.clone(), "a_1".to_string())].into();
+        assert_eq!(
+            super::PendingSuiteRepeat::replace_placeholders(
+                &format!("x{}.execute();{}{} y {}", a, b, a, m),
+                &values
+            ),
+            format!("xa_1.execute();{}a_1 y {}", b, m)
+        );
+        assert_eq!(
+            super::PendingSuiteRepeat::replace_placeholders("no placeholders", &values),
+            "no placeholders"
+        );
     }
 
     #[test]
