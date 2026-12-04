@@ -122,6 +122,8 @@ struct FlowGenerator {
     flow_package: String,
     /// Optional package prefix prepended to generated flow `calls` references
     calls_package_prefix: Option<String>,
+    /// The number of repeats rendered before the suite they repeat, see PendingSuiteRepeat
+    pending_suite_repeat_count: usize,
     writer: FileWriter,
 }
 
@@ -165,7 +167,62 @@ struct FlowFile {
     declared_sub_flows_by_name: HashMap<String, usize>,
     /// Sub-flows which are called with bypass enabled
     bypassed_sub_flows: HashSet<String>,
+    /// Repeats rendered before the suite they repeat, resolved when the flow file is closed
+    pending_suite_repeats: Vec<PendingSuiteRepeat>,
+    /// The length of the limits file when this flow file was opened, the placeholder rows of its
+    /// pending repeats are after it
+    limits_start: usize,
     flow_data: FlowData,
+}
+
+/// A repeat of a test suite which is rendered before the suite's declaration, e.g. one in a
+/// test's pass branch of a suite declared in its fail branch, which is rendered after it. Whether
+/// it is valid, and which declaration it refers to, are decided when its flow file is closed,
+/// with the same outcome as if the declaration had been rendered first. Until then, its suite
+/// name (when not known) and its limits row are written as placeholders.
+struct PendingSuiteRepeat {
+    /// The invocation ID of a PGM::Test repeat, which is looked up first
+    repeat_id: Option<usize>,
+    /// The suite name, looked up when the invocation ID is not declared
+    name: String,
+    /// The placeholder written for the suite name in the execute lines, if the name was not known
+    name_token: Option<String>,
+    /// The placeholder line written in the limits file for the repeat's row, if it has one
+    limits_token: Option<String>,
+    /// The path of the flow within the top-level flow, for the limits row
+    flow_path: Option<String>,
+    bin: Option<usize>,
+    softbin: Option<usize>,
+    number_override: Option<usize>,
+}
+
+impl PendingSuiteRepeat {
+    /// Marks the placeholders, it cannot be in a suite name or a flow
+    const MARKER: char = '\u{1}';
+
+    /// Returns the text with the placeholders which have a value replaced by it, in one pass;
+    /// the others are left as they are
+    fn replace_placeholders(text: &str, values: &HashMap<String, String>) -> String {
+        let mut replaced = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find(Self::MARKER) {
+            replaced.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            match after.find(Self::MARKER) {
+                Some(len) => {
+                    let token = &rest[start..start + len + 2];
+                    replaced.push_str(values.get(token).map(|v| v.as_str()).unwrap_or(token));
+                    rest = &after[len + 1..];
+                }
+                None => {
+                    replaced.push_str(&rest[start..]);
+                    rest = "";
+                }
+            }
+        }
+        replaced.push_str(rest);
+        replaced
+    }
 }
 
 enum SubFlowTarget {
@@ -440,6 +497,7 @@ impl FlowGenerator {
             emit_suite_bypass: options.emit_suite_bypass,
             flow_package: options.flow_package().to_owned(),
             calls_package_prefix: options.calls_package_prefix.clone(),
+            pending_suite_repeat_count: 0,
             writer: FileWriter::new(),
         }
     }
@@ -1466,6 +1524,11 @@ impl FlowGenerator {
             child_dir,
             omit_if_empty,
             render_bins: true,
+            limits_start: self
+                .limits_file
+                .as_ref()
+                .map(|l| l.contents.len())
+                .unwrap_or(0),
             flow_data,
             ..Default::default()
         });
@@ -1500,7 +1563,32 @@ impl FlowGenerator {
         bin: Option<usize>,
         softbin: Option<usize>,
     ) -> Result<()> {
-        let test_path = match self.current_flow_path() {
+        let row = Self::format_test_limits_row(
+            self.current_flow_path().as_deref(),
+            test_name,
+            tname,
+            test_number,
+            lo_limit,
+            hi_limit,
+            bin,
+            softbin,
+        );
+        writeln!(&mut self.limits_file.as_mut().unwrap().contents, "{}", row)?;
+        Ok(())
+    }
+
+    /// Returns a test's row of the limits file, without its line ending
+    fn format_test_limits_row(
+        flow_path: Option<&str>,
+        test_name: &str,
+        tname: Option<&str>,
+        test_number: &str,
+        lo_limit: &str,
+        hi_limit: &str,
+        bin: Option<usize>,
+        softbin: Option<usize>,
+    ) -> String {
+        let test_path = match flow_path {
             Some(p) => format!("{}.{}", p, test_name),
             None => test_name.to_string(),
         };
@@ -1517,8 +1605,7 @@ impl FlowGenerator {
         } else {
             test_name.to_string()
         };
-        writeln!(
-            &mut self.limits_file.as_mut().unwrap().contents,
+        format!(
             "{},{},{},{},{},{},,{}",
             test_path,
             tname.unwrap_or(test_name),
@@ -1527,8 +1614,7 @@ impl FlowGenerator {
             lo_limit,
             hi_limit,
             b
-        )?;
-        Ok(())
+        )
     }
 
     /// Validates that a separate test invocation object repeated by name does not specify
@@ -1683,26 +1769,9 @@ impl FlowGenerator {
         softbin: Option<usize>,
         number_override: Option<usize>,
     ) -> Result<()> {
-        let (test_number, lo_limit, hi_limit, tname) = {
-            let declared_invocation = &self.model.test_invocations[&declared_id];
-            let test_number = number_override
-                .or(declared_invocation.number)
-                .map(|tn| format!("{}", tn))
-                .unwrap_or_default();
-            let lo_limit = declared_invocation
-                .lo_limit
-                .as_ref()
-                .map(|l| format!("{}{}", l.value, l.unit_str()))
-                .unwrap_or_default();
-            let hi_limit = declared_invocation
-                .hi_limit
-                .as_ref()
-                .map(|h| format!("{}{}", h.value, h.unit_str()))
-                .unwrap_or_default();
-            let tname = declared_invocation.tname.clone();
-            (test_number, lo_limit, hi_limit, tname)
-        };
         if !self.resources_block && self.options.create_limits_file {
+            let (test_number, lo_limit, hi_limit, tname) =
+                self.repeated_suite_limits(declared_id, number_override);
             self.write_test_limits_row(
                 test_name,
                 tname.as_deref(),
@@ -1723,7 +1792,178 @@ impl FlowGenerator {
         Ok(())
     }
 
+    /// Returns the test number, low and high limits and test name of a repeat's limits row, which
+    /// are those of the declared suite, unless the repeat overrides the number
+    fn repeated_suite_limits(
+        &self,
+        declared_id: usize,
+        number_override: Option<usize>,
+    ) -> (String, String, String, Option<String>) {
+        let declared_invocation = &self.model.test_invocations[&declared_id];
+        let test_number = number_override
+            .or(declared_invocation.number)
+            .map(|tn| format!("{}", tn))
+            .unwrap_or_default();
+        let lo_limit = declared_invocation
+            .lo_limit
+            .as_ref()
+            .map(|l| format!("{}{}", l.value, l.unit_str()))
+            .unwrap_or_default();
+        let hi_limit = declared_invocation
+            .hi_limit
+            .as_ref()
+            .map(|h| format!("{}{}", h.value, h.unit_str()))
+            .unwrap_or_default();
+        let tname = declared_invocation.tname.clone();
+        (test_number, lo_limit, hi_limit, tname)
+    }
+
+    /// Emits a repeat of a suite which the current flow has not declared yet, as
+    /// emit_repeated_suite does, with placeholders for what depends on the declaration, see
+    /// PendingSuiteRepeat. `repeat_id` is the invocation ID of a PGM::Test repeat, whose suite
+    /// name is not known until then, it may be a numbered one.
+    fn emit_pending_repeated_suite(
+        &mut self,
+        node: &Node<PGM>,
+        repeat_id: Option<usize>,
+        name: &str,
+        bin: Option<usize>,
+        softbin: Option<usize>,
+        number_override: Option<usize>,
+    ) -> Result<()> {
+        let marker = PendingSuiteRepeat::MARKER;
+        let n = self.pending_suite_repeat_count;
+        self.pending_suite_repeat_count += 1;
+        let name_token = repeat_id.map(|_| format!("{}SMT8_REPEAT_{}{}", marker, n, marker));
+        let limits_token = if !self.resources_block && self.options.create_limits_file {
+            let token = format!("{}SMT8_REPEAT_LIMITS_{}{}", marker, n, marker);
+            writeln!(
+                &mut self.limits_file.as_mut().unwrap().contents,
+                "{}",
+                token
+            )?;
+            Some(token)
+        } else {
+            None
+        };
+        let subject = name_token.clone().unwrap_or_else(|| name.to_string());
+        let flow_path = self.current_flow_path();
+        self.flow_stack
+            .last_mut()
+            .unwrap()
+            .pending_suite_repeats
+            .push(PendingSuiteRepeat {
+                repeat_id,
+                name: name.to_string(),
+                name_token,
+                limits_token,
+                flow_path,
+                bin,
+                softbin,
+                number_override,
+            });
+        if !self.resources_block {
+            self.flow_stack
+                .last_mut()
+                .unwrap()
+                .execute_line(format!("{}.execute();", subject));
+            self.render_result_branches(&node.children, &subject, true)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves the repeats of the current flow file which were rendered before the suite they
+    /// repeat, now that all of its suites are declared, see PendingSuiteRepeat
+    fn resolve_pending_suite_repeats(&mut self) -> Result<()> {
+        let pending =
+            std::mem::take(&mut self.flow_stack.last_mut().unwrap().pending_suite_repeats);
+        let mut names: HashMap<String, String> = HashMap::new();
+        let mut rows: HashMap<String, String> = HashMap::new();
+        for repeat in &pending {
+            let current_flow = self.flow_stack.last().unwrap();
+            // Looked up as when the repeat is rendered after the declaration
+            let declared = repeat
+                .repeat_id
+                .and_then(|id| {
+                    current_flow
+                        .declared_suite_by_id
+                        .get(&id)
+                        .map(|name| (name.clone(), id))
+                })
+                .or_else(|| {
+                    current_flow
+                        .declared_suites
+                        .get(&repeat.name)
+                        .map(|id| (repeat.name.clone(), *id))
+                });
+            let (test_name, declared_id) = match declared {
+                Some(declared) => declared,
+                None => bail!(
+                    "In SMT8 flow '{}', cannot repeat test suite '{}' because it has not been declared in this flow",
+                    current_flow.name,
+                    repeat.name
+                ),
+            };
+            if let Some(repeat_id) = repeat.repeat_id {
+                if repeat_id != declared_id {
+                    self.check_repeat_suite_compatibility(
+                        &current_flow.name,
+                        &test_name,
+                        &self.model.test_invocations[&declared_id],
+                        &self.model.test_invocations[&repeat_id],
+                    )?;
+                }
+            }
+            if let Some(token) = &repeat.limits_token {
+                let (test_number, lo_limit, hi_limit, tname) =
+                    self.repeated_suite_limits(declared_id, repeat.number_override);
+                rows.insert(
+                    token.clone(),
+                    Self::format_test_limits_row(
+                        repeat.flow_path.as_deref(),
+                        &test_name,
+                        tname.as_deref(),
+                        &test_number,
+                        &lo_limit,
+                        &hi_limit,
+                        repeat.bin,
+                        repeat.softbin,
+                    ),
+                );
+            }
+            if let Some(token) = &repeat.name_token {
+                names.insert(token.clone(), test_name);
+            }
+        }
+        let current_flow = self.flow_stack.last_mut().unwrap();
+        for line in current_flow.execute_lines.iter_mut() {
+            if line.contains(PendingSuiteRepeat::MARKER) {
+                *line = PendingSuiteRepeat::replace_placeholders(line, &names);
+                if line.contains(PendingSuiteRepeat::MARKER) {
+                    bail!(
+                        "In SMT8 flow '{}', a repeated test suite was not resolved (an Origen Metal bug): {:?}",
+                        current_flow.name,
+                        line
+                    );
+                }
+            }
+        }
+        if !rows.is_empty() {
+            // Only the rows written since this flow was opened can be its placeholders, the
+            // placeholders of the flows which call it are left to be resolved when they close
+            let limits_start = current_flow.limits_start;
+            let limits = self.limits_file.as_mut().unwrap();
+            let tail = String::from_utf8(limits.contents.split_off(limits_start))
+                .map_err(|e| crate::Error::new(&e.to_string()))?;
+            limits.contents.extend_from_slice(
+                PendingSuiteRepeat::replace_placeholders(&tail, &rows).as_bytes(),
+            );
+        }
+        Ok(())
+    }
+
     fn close_flow_file(&mut self, namespace: Option<String>) -> Result<FlowFile> {
+        self.resolve_pending_suite_repeats()?;
         let flow_file = self.flow_stack.pop().unwrap();
         flow_file.check_instance_names(self.keep_sub_flow_instance_case)?;
         let init_flags: Vec<String> = if self.o1_formatting {
@@ -1914,6 +2154,15 @@ impl FlowGenerator {
         self.writer.write(flow_file.path.clone(), f);
         if self.flow_stack.is_empty() {
             if let Some(limits) = self.limits_file.take() {
+                if limits
+                    .contents
+                    .contains(&(PendingSuiteRepeat::MARKER as u8))
+                {
+                    bail!(
+                        "In SMT8 flow '{}', the limits row of a repeated test suite was not resolved (an Origen Metal bug)",
+                        flow_file.name
+                    );
+                }
                 self.generated_files.insert(0, limits.path.clone());
                 self.writer.write(limits.path, limits.contents);
             }
@@ -2037,7 +2286,9 @@ impl Processor<PGM> for FlowGenerator {
             PGM::Test(id, _flow_id) => {
                 if node.repeat() {
                     let (bin, softbin) = extract_bin(&node.children);
-                    let (test_name, declared_id) = {
+                    let softbin = softbin.or_else(|| node.repeat_softbin());
+                    // The declaration, or the suite name if it has not been declared yet
+                    let declared = {
                         let test_invocation =
                             self.model.test_invocations.get(id).ok_or_else(|| {
                                 crate::Error::new(&format!(
@@ -2046,46 +2297,52 @@ impl Processor<PGM> for FlowGenerator {
                                 ))
                             })?;
                         let current_flow = self.flow_stack.last().unwrap();
-                        let (test_name, declared_id) = if let Some(declared_name) =
+                        let declared = if let Some(declared_name) =
                             current_flow.declared_suite_by_id.get(id)
                         {
-                            (declared_name.clone(), *id)
+                            Ok((declared_name.clone(), *id))
                         } else {
                             let name = match test_invocation.get("name")? {
                                 Some(name) => name.to_string(),
                                 None => test_invocation.name.clone(),
                             };
-                            let declared_id = current_flow
-                                .declared_suites
-                                .get(&name)
-                                .copied()
-                                .ok_or_else(|| {
-                                    crate::Error::new(&format!(
-                                        "In SMT8 flow '{}', cannot repeat test suite '{}' because it has not been declared in this flow",
-                                        current_flow.name, name
-                                    ))
-                                })?;
-                            (name, declared_id)
+                            match current_flow.declared_suites.get(&name) {
+                                Some(declared_id) => Ok((name, *declared_id)),
+                                // Resolved when the flow is closed, see PendingSuiteRepeat
+                                None => Err(name),
+                            }
                         };
-                        if *id != declared_id {
-                            let declared_invocation = &self.model.test_invocations[&declared_id];
-                            self.check_repeat_suite_compatibility(
-                                &current_flow.name,
-                                &test_name,
-                                declared_invocation,
-                                test_invocation,
-                            )?;
+                        if let Ok((test_name, declared_id)) = &declared {
+                            if id != declared_id {
+                                let declared_invocation = &self.model.test_invocations[declared_id];
+                                self.check_repeat_suite_compatibility(
+                                    &current_flow.name,
+                                    test_name,
+                                    declared_invocation,
+                                    test_invocation,
+                                )?;
+                            }
                         }
-                        (test_name, declared_id)
+                        declared
                     };
-                    self.emit_repeated_suite(
-                        node,
-                        &test_name,
-                        declared_id,
-                        bin,
-                        softbin.or_else(|| node.repeat_softbin()),
-                        node.repeat_number(),
-                    )?;
+                    match declared {
+                        Ok((test_name, declared_id)) => self.emit_repeated_suite(
+                            node,
+                            &test_name,
+                            declared_id,
+                            bin,
+                            softbin,
+                            node.repeat_number(),
+                        )?,
+                        Err(name) => self.emit_pending_repeated_suite(
+                            node,
+                            Some(*id),
+                            &name,
+                            bin,
+                            softbin,
+                            node.repeat_number(),
+                        )?,
+                    }
                     return Ok(Return::ProcessChildren);
                 }
                 let mut test_number = "".to_string();
@@ -2173,28 +2430,25 @@ impl Processor<PGM> for FlowGenerator {
             }
             PGM::TestStr(name, _flow_id, bin, softbin, number) => {
                 if node.repeat() {
-                    let declared_id = {
-                        let current_flow = self.flow_stack.last().unwrap();
-                        current_flow
-                            .declared_suites
-                            .get(name)
-                            .copied()
-                            .ok_or_else(|| {
-                                crate::Error::new(&format!(
-                                    "In SMT8 flow '{}', cannot repeat test suite '{}' because it has not been declared in this flow",
-                                    current_flow.name, name
-                                ))
-                            })?
-                    };
+                    let declared_id = self
+                        .flow_stack
+                        .last()
+                        .unwrap()
+                        .declared_suites
+                        .get(name)
+                        .copied();
                     let (child_bin, child_softbin) = extract_bin(&node.children);
-                    self.emit_repeated_suite(
-                        node,
-                        name,
-                        declared_id,
-                        bin.or(child_bin),
-                        softbin.or(child_softbin).or_else(|| node.repeat_softbin()),
-                        (*number).or_else(|| node.repeat_number()),
-                    )?;
+                    let bin = bin.or(child_bin);
+                    let softbin = softbin.or(child_softbin).or_else(|| node.repeat_softbin());
+                    let number = (*number).or_else(|| node.repeat_number());
+                    match declared_id {
+                        Some(declared_id) => {
+                            self.emit_repeated_suite(node, name, declared_id, bin, softbin, number)?
+                        }
+                        // Resolved when the flow is closed, see PendingSuiteRepeat
+                        None => self
+                            .emit_pending_repeated_suite(node, None, name, bin, softbin, number)?,
+                    }
                     return Ok(Return::ProcessChildren);
                 }
                 if !self.resources_block && self.options.create_limits_file {
@@ -6754,6 +7008,440 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("test method class"), "{}", err);
+        Ok(())
+    }
+
+    /// A repeat of the suite `name`, `PGM::TestStr` when no invocation ID is given
+    fn repeat_of(name: &str, id: Option<usize>, flow_id: &str) -> crate::ast::Node<PGM> {
+        match id {
+            Some(id) => node!(PGM::Test, id, FlowID::from_str(flow_id)),
+            None => node!(
+                PGM::TestStr,
+                name.to_string(),
+                FlowID::from_str(flow_id),
+                None,
+                None,
+                None
+            ),
+        }
+        .with_repeat(true)
+    }
+
+    /// `chain`, whose fail branch declares `full` and whose pass branch, which is rendered first,
+    /// repeats it
+    fn repeat_in_pass_branch_of_suite_declared_in_fail_branch(
+        repeat: crate::ast::Node<PGM>,
+    ) -> crate::ast::Node<PGM> {
+        node!(PGM::Test, 10, FlowID::from_str("chain") =>
+            node!(PGM::OnFailed, FlowID::from_str("chain") =>
+                node!(PGM::Test, 11, FlowID::from_str("full"))
+            ),
+            node!(PGM::OnPassed, FlowID::from_str("chain") => repeat)
+        )
+    }
+
+    #[test]
+    fn a_repeat_may_be_rendered_before_the_suite_it_repeats() -> crate::Result<()> {
+        // By name, by the declaring invocation, and by another invocation of the same name
+        for repeat in [
+            repeat_of("full", None, "full_again"),
+            repeat_of("full", Some(11), "full_again"),
+            repeat_of("full", Some(12), "full_again"),
+        ] {
+            let mut nodes = suite_def_nodes(10, 1, "chain", None, None, None);
+            nodes.extend(suite_def_nodes(11, 1, "full", None, None, None));
+            nodes.extend(suite_def_nodes(12, 1, "full", None, None, None));
+            nodes.push(repeat_in_pass_branch_of_suite_declared_in_fail_branch(
+                repeat,
+            ));
+            let main = render_suite_flows(
+                crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+                false,
+            )?["MAIN.flow"]
+                .clone();
+            assert_eq!(main.matches("suite full calls ").count(), 1, "{}", main);
+            assert!(!main.contains("full_1"), "{}", main);
+            assert!(
+                main.contains(concat!(
+                    "        chain.execute();\n",
+                    "        if (chain.pass) {\n",
+                    "            full.execute();\n",
+                    "        } else {\n",
+                    "            full.execute();\n",
+                    "        }\n",
+                )),
+                "{}",
+                main
+            );
+            assert!(!main.contains('\u{1}'), "{}", main);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeat_rendered_before_a_numbered_suite_executes_it_by_its_number() -> crate::Result<()> {
+        // `check` (10) is declared first, then its pass branch repeats 11, which its fail branch
+        // declares as check_1
+        let mut nodes = suite_def_nodes(10, 1, "check", None, None, None);
+        nodes.extend(suite_def_nodes(11, 1, "check", None, None, None));
+        nodes.push(node!(PGM::Test, 10, FlowID::from_str("first") =>
+            node!(PGM::OnFailed, FlowID::from_str("first") =>
+                node!(PGM::Test, 11, FlowID::from_str("second"))
+            ),
+            node!(PGM::OnPassed, FlowID::from_str("first") =>
+                repeat_of("check", Some(11), "second_again")
+            )
+        ));
+        let main = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+            false,
+        )?["MAIN.flow"]
+            .clone();
+        // As when the declaration is rendered first, the repeat of 11 finds the suite `check`
+        // by name since 11 has not been declared when it is reached
+        assert!(
+            main.contains(concat!(
+                "        check.execute();\n",
+                "        if (check.pass) {\n",
+                "            check.execute();\n",
+                "        } else {\n",
+                "            check_1.execute();\n",
+                "        }\n",
+            )),
+            "{}",
+            main
+        );
+
+        // Repeating an ID first declared later as check_1, with no suite named after the
+        // invocation declared before it
+        let mut nodes = suite_def_nodes(10, 1, "other", None, None, None);
+        nodes.extend(suite_def_nodes(11, 1, "check", None, None, None));
+        nodes.extend(suite_def_nodes(12, 1, "check", None, None, None));
+        nodes.push(node!(PGM::Test, 10, FlowID::from_str("first") =>
+            node!(PGM::OnFailed, FlowID::from_str("first") =>
+                node!(PGM::Test, 11, FlowID::from_str("a")),
+                node!(PGM::Test, 12, FlowID::from_str("b"))
+            ),
+            node!(PGM::OnPassed, FlowID::from_str("first") =>
+                repeat_of("check", Some(12), "b_again")
+            )
+        ));
+        let main = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+            false,
+        )?["MAIN.flow"]
+            .clone();
+        assert!(
+            main.contains(concat!(
+                "        other.execute();\n",
+                "        if (other.pass) {\n",
+                "            check_1.execute();\n",
+                "        } else {\n",
+                "            check.execute();\n",
+                "            check_1.execute();\n",
+                "        }\n",
+            )),
+            "{}",
+            main
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeat_rendered_before_the_suite_it_repeats_is_checked_against_it() -> crate::Result<()> {
+        let mut nodes = suite_def_nodes(10, 1, "chain", None, None, None);
+        nodes.extend(suite_def_nodes(11, 1, "full", Some("pat_a"), None, None));
+        nodes.extend(suite_def_nodes(12, 1, "full", Some("pat_b"), None, None));
+        nodes.push(repeat_in_pass_branch_of_suite_declared_in_fail_branch(
+            repeat_of("full", Some(12), "full_again"),
+        ));
+        let err = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("In SMT8 flow 'MAIN'"), "{}", err);
+        assert!(err.contains("sets pattern = 'pat_b'"), "{}", err);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeat_rendered_before_the_suite_it_repeats_has_its_limits() -> crate::Result<()> {
+        use crate::prog_gen::{Limit, LimitSelector, LimitType};
+
+        for repeat in [
+            node!(
+                PGM::TestStr,
+                "full".to_string(),
+                FlowID::from_str("full_again"),
+                Some(5),
+                None,
+                Some(77)
+            )
+            .with_repeat(true),
+            repeat_of("full", Some(11), "full_again")
+                .with_repeat_number(Some(77))
+                .with_repeat_softbin(Some(5)),
+        ] {
+            let mut nodes = suite_def_nodes(10, 1, "chain", None, None, None);
+            nodes.extend(suite_def_nodes(11, 1, "full", None, None, None));
+            for (selector, kind, value) in [
+                (LimitSelector::Lo, LimitType::GTE, 2),
+                (LimitSelector::Hi, LimitType::LTE, 10),
+            ] {
+                nodes.push(node!(
+                    PGM::SetLimit,
+                    None,
+                    Some(11),
+                    selector,
+                    Some(Limit {
+                        kind,
+                        value: ParamValue::Int(value),
+                        unit: None,
+                    })
+                ));
+            }
+            // In a group, so that the rows have a flow path
+            nodes.push(flow_group(
+                "child",
+                vec![repeat_in_pass_branch_of_suite_declared_in_fail_branch(
+                    repeat,
+                )],
+            ));
+            let files = render_suite_files(
+                crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+                false,
+                true,
+            )?;
+            let limits = &files["Main.MAIN_Tests.csv"];
+            let rows: Vec<&str> = limits.lines().collect();
+            assert_eq!(rows.len(), 5, "{}", limits);
+            assert_eq!(rows[2], "CHILD.chain,chain,,chain,,,,", "{}", limits);
+            assert_eq!(rows[3], "CHILD.full,full,77,full,2,10,,5", "{}", limits);
+            assert_eq!(rows[4], "CHILD.full,full,,full,2,10,,", "{}", limits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_limits_rows_of_forward_repeats_are_resolved_by_their_own_flows() -> crate::Result<()> {
+        // main repeats `full` before declaring it, and within that the group `child`, which
+        // main's placeholder row comes before, repeats `inner` before declaring it
+        let mut nodes = suite_def_nodes(10, 1, "chain", None, None, None);
+        nodes.extend(suite_def_nodes(11, 1, "full", None, None, None));
+        nodes.extend(suite_def_nodes(12, 1, "inner_chain", None, None, None));
+        nodes.extend(suite_def_nodes(13, 1, "inner", None, None, None));
+        nodes.push(node!(PGM::Test, 10, FlowID::from_str("chain") =>
+            node!(PGM::OnFailed, FlowID::from_str("chain") =>
+                flow_group(
+                    "child",
+                    vec![node!(PGM::Test, 12, FlowID::from_str("inner_chain") =>
+                        node!(PGM::OnFailed, FlowID::from_str("inner_chain") =>
+                            node!(PGM::Test, 13, FlowID::from_str("inner"))
+                        ),
+                        node!(PGM::OnPassed, FlowID::from_str("inner_chain") =>
+                            repeat_of("inner", None, "inner_again").with_repeat_number(Some(2))
+                        )
+                    )],
+                ),
+                node!(PGM::Test, 11, FlowID::from_str("full"))
+            ),
+            node!(PGM::OnPassed, FlowID::from_str("chain") =>
+                repeat_of("full", None, "full_again").with_repeat_number(Some(1))
+            )
+        ));
+        let files = render_suite_files(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+            false,
+            true,
+        )?;
+        let limits = &files["Main.MAIN_Tests.csv"];
+        let rows: Vec<&str> = limits.lines().skip(2).collect();
+        assert_eq!(
+            rows,
+            vec![
+                "chain,chain,,chain,,,,",
+                "full,full,1,full,,,,",
+                "CHILD.inner_chain,inner_chain,,inner_chain,,,,",
+                "CHILD.inner,inner,2,inner,,,,",
+                "CHILD.inner,inner,,inner,,,,",
+                "full,full,,full,,,,",
+            ],
+            "{}",
+            limits
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn placeholders_are_replaced_in_one_pass_leaving_unknown_ones() {
+        let m = super::PendingSuiteRepeat::MARKER;
+        let a = format!("{}A{}", m, m);
+        let b = format!("{}B{}", m, m);
+        let values: std::collections::HashMap<String, String> =
+            [(a.clone(), "a_1".to_string())].into();
+        assert_eq!(
+            super::PendingSuiteRepeat::replace_placeholders(
+                &format!("x{}.execute();{}{} y {}", a, b, a, m),
+                &values
+            ),
+            format!("xa_1.execute();{}a_1 y {}", b, m)
+        );
+        assert_eq!(
+            super::PendingSuiteRepeat::replace_placeholders("no placeholders", &values),
+            "no placeholders"
+        );
+    }
+
+    #[test]
+    fn repeats_rendered_before_the_suites_they_repeat_in_a_fallback_chain() -> crate::Result<()> {
+        // As amd_scan_tp's incremental fallback: when the chain test of a step fails, that of
+        // the next step runs, and when it passes, the step's full test, and when that fails, the
+        // full test of the next step. The full tests of the later steps are declared first,
+        // under the fail branches of the earlier chain tests, and the full tests of the earlier
+        // steps, which are rendered first, under their pass branches, repeat them.
+        let suffixes = ["", "_fb1", "_fb2"];
+        let mut nodes = vec![];
+        for (i, suffix) in suffixes.iter().enumerate() {
+            nodes.extend(suite_def_nodes(
+                10 + i,
+                1,
+                &format!("chain{}", suffix),
+                None,
+                None,
+                None,
+            ));
+            nodes.extend(suite_def_nodes(
+                20 + i,
+                1,
+                &format!("full{}", suffix),
+                None,
+                None,
+                None,
+            ));
+        }
+        fn bin_out(flow_id: &str) -> crate::ast::Node<PGM> {
+            node!(PGM::OnFailed, FlowID::from_str(flow_id) =>
+                node!(PGM::Bin, 9, None, crate::prog_gen::BinType::Bad)
+            )
+        }
+        fn full_test(
+            index: usize,
+            suffixes: &[&str],
+            run: &mut std::collections::HashSet<String>,
+        ) -> crate::ast::Node<PGM> {
+            let name = format!("full{}", suffixes[index]);
+            let flow_id = format!("{}_{}", name, run.len());
+            let mut test = if run.contains(&name) {
+                repeat_of(&name, None, &flow_id)
+            } else {
+                node!(PGM::Test, 20 + index, FlowID::from_str(&flow_id))
+            };
+            run.insert(name);
+            if index < suffixes.len() - 1 {
+                test.add_child(node!(PGM::OnFailed, FlowID::from_str(&flow_id) =>
+                    full_test(index + 1, suffixes, run)
+                ));
+            } else {
+                test.add_child(bin_out(&flow_id));
+            }
+            test
+        }
+        fn chain_test(
+            index: usize,
+            suffixes: &[&str],
+            run: &mut std::collections::HashSet<String>,
+        ) -> crate::ast::Node<PGM> {
+            let flow_id = format!("chain{}", suffixes[index]);
+            let mut test = node!(PGM::Test, 10 + index, FlowID::from_str(&flow_id));
+            if index < suffixes.len() - 1 {
+                test.add_child(node!(PGM::OnFailed, FlowID::from_str(&flow_id) =>
+                    chain_test(index + 1, suffixes, run)
+                ));
+            } else {
+                test.add_child(bin_out(&flow_id));
+            }
+            test.add_child(node!(PGM::OnPassed, FlowID::from_str(&flow_id) =>
+                full_test(index, suffixes, run)
+            ));
+            test
+        }
+        nodes.push(chain_test(
+            0,
+            &suffixes,
+            &mut std::collections::HashSet::new(),
+        ));
+        let files = render_suite_files(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+            false,
+            true,
+        )?;
+        let main = &files["MAIN.flow"];
+        for (i, suffix) in suffixes.iter().enumerate() {
+            for name in [format!("chain{}", suffix), format!("full{}", suffix)] {
+                assert_eq!(
+                    main.matches(&format!("suite {} calls ", name)).count(),
+                    1,
+                    "{}",
+                    main
+                );
+                assert!(!main.contains(&format!("{}_1", name)), "{}", main);
+            }
+            // The full test of each step runs once for it and each earlier step
+            assert_eq!(
+                main.matches(&format!("full{}.execute();", suffix)).count(),
+                i + 1,
+                "{}",
+                main
+            );
+        }
+        assert!(!main.contains('\u{1}'), "{}", main);
+        let limits = &files["Main.MAIN_Tests.csv"];
+        assert!(!limits.contains('\u{1}'), "{}", limits);
+        // A row for each of the 3 chain tests and 6 full test runs
+        assert_eq!(limits.lines().count(), 2 + 3 + 6, "{}", limits);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeat_rendered_before_a_suite_declared_by_another_flow_is_an_error() -> crate::Result<()>
+    {
+        // Repeated in the flow before a sub-flow declares it
+        for repeat in [
+            repeat_of("inner", None, "r"),
+            repeat_of("inner", Some(10), "r"),
+        ] {
+            let mut nodes = suite_def_nodes(10, 1, "inner", None, None, None);
+            nodes.push(repeat);
+            nodes.push(flow_group(
+                "child",
+                vec![node!(PGM::Test, 10, FlowID::from_str("child_decl"))],
+            ));
+            let err = render_suite_flows(
+                crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("In SMT8 flow 'MAIN'"), "{}", err);
+            assert!(err.contains("cannot repeat test suite 'inner'"), "{}", err);
+        }
+        // Repeated in a sub-flow before the flow which calls it declares it
+        let mut nodes = suite_def_nodes(10, 1, "outer", None, None, None);
+        nodes.push(flow_group(
+            "child",
+            vec![repeat_of("outer", None, "child_repeat")],
+        ));
+        nodes.push(node!(PGM::Test, 10, FlowID::from_str("parent_decl")));
+        let err = render_suite_flows(
+            crate::ast::Node::new_with_children(PGM::Flow("main".to_string()), nodes),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("In SMT8 flow 'CHILD'"), "{}", err);
+        assert!(err.contains("cannot repeat test suite 'outer'"), "{}", err);
         Ok(())
     }
 
