@@ -1,3 +1,16 @@
+(release-origen-metal-1-14-1)=
+# Origen Metal 1.14.1
+
+- **Released:** 2026-12-04
+- **Author:** Stephen McGinty
+- **Tag:** `origen-metal-v1.14.1`
+
+This release fixes repeated SMT8 test suites whose repeat is rendered before the suite's first execution.
+
+- Fixed `PyInterface.repeat_test()` (`Node::repeat`) being rejected with "cannot repeat test suite '...' because it has not been declared in this flow" when the SMT8 flow generator renders the repeat before the suite's declaration, e.g. a repeat in a test's pass branch of a suite declared in its fail branch, which is rendered after it. A repeat is now valid when the suite is declared anywhere in the same flow file, and it is rendered, numbered and given its limits row as when the declaration comes first. Suite numbering and all other output are unchanged. Repeating a suite which the flow file does not declare, or with settings which conflict with its declaration, is still an error. Contributed by Stephen McGinty in #270.
+
+---
+
 (release-origen-metal-1-14-0)=
 # Origen Metal 1.14.0
 

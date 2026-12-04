@@ -812,7 +812,7 @@ wheels = [
 
 [[package]]
 name = "origen-metal"
-version = "1.14.0"
+version = "1.14.1"
 source = { directory = "../origen_metal" }
 dependencies = [
     { name = "colorama" },
