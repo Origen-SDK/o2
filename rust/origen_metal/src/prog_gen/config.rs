@@ -29,6 +29,15 @@ pub struct Config {
     /// Leave TName blank for unnamed UltraFLEX flow lines; `None` follows
     /// `ultraflex_basic_flow_tables`
     ultraflex_blank_unnamed_tname: RwLock<Option<bool>>,
+    /// Write the `Vcl_default`, `Vch_default` and `Vph_default` rows at the top of each
+    /// UltraFLEX global spec sheet
+    ultraflex_global_spec_defaults: RwLock<bool>,
+    /// Sort the rows of each UltraFLEX global spec sheet by symbol, rather than keep the
+    /// order in which they were defined
+    ultraflex_sort_global_specs: RwLock<bool>,
+    /// Write UltraFLEX spec values as they were given, without the `=` that makes each one a
+    /// formula
+    ultraflex_spec_values_as_given: RwLock<bool>,
     /// Custom relative flow package/path for V93K SMT8 flows instead of `flows`
     smt8_flow_path: RwLock<Option<String>>,
     /// Package prefix prepended to V93K SMT8 `calls` references for generated flows
@@ -69,6 +78,9 @@ impl Default for Config {
             smt8_emit_suite_bypass: RwLock::new(false),
             ultraflex_basic_flow_tables: RwLock::new(false),
             ultraflex_blank_unnamed_tname: RwLock::new(None),
+            ultraflex_global_spec_defaults: RwLock::new(true),
+            ultraflex_sort_global_specs: RwLock::new(true),
+            ultraflex_spec_values_as_given: RwLock::new(false),
             smt8_flow_path: RwLock::new(None),
             smt8_calls_package_prefix: RwLock::new(None),
         }
@@ -256,6 +268,43 @@ impl Config {
         self.ultraflex_blank_unnamed_tname
             .read()
             .unwrap_or_else(|| self.ultraflex_basic_flow_tables())
+    }
+
+    /// Set whether each UltraFLEX global spec sheet starts with the `Vcl_default`,
+    /// `Vch_default` and `Vph_default` rows, which it does by default. Without them a sheet
+    /// holds only the specs that were defined, e.g. a test program's sheet of one insertion's
+    /// values, with the defaults defined as specs of a sheet that every insertion loads.
+    pub fn set_ultraflex_global_spec_defaults(&self, defaults: bool) {
+        *self.ultraflex_global_spec_defaults.write() = defaults;
+    }
+
+    /// Returns true if each UltraFLEX global spec sheet starts with the default clamp rows
+    pub fn ultraflex_global_spec_defaults(&self) -> bool {
+        *self.ultraflex_global_spec_defaults.read()
+    }
+
+    /// Set whether the rows of each UltraFLEX global spec sheet are sorted by symbol, which
+    /// they are by default, or kept in the order in which they were defined
+    pub fn set_ultraflex_sort_global_specs(&self, sort: bool) {
+        *self.ultraflex_sort_global_specs.write() = sort;
+    }
+
+    /// Returns true if the rows of each UltraFLEX global spec sheet are sorted by symbol
+    pub fn ultraflex_sort_global_specs(&self) -> bool {
+        *self.ultraflex_sort_global_specs.read()
+    }
+
+    /// Set whether UltraFLEX global, AC and DC spec values are written as they were given,
+    /// e.g. `1.7` or `=_VDD_CORE_amps * 25`, which they are not by default: a value that doesn't
+    /// start with `=` is then written as a formula, `=1.7`. Values given as numbers are
+    /// formatted as before.
+    pub fn set_ultraflex_spec_values_as_given(&self, as_given: bool) {
+        *self.ultraflex_spec_values_as_given.write() = as_given;
+    }
+
+    /// Returns true if UltraFLEX spec values are written as they were given
+    pub fn ultraflex_spec_values_as_given(&self) -> bool {
+        *self.ultraflex_spec_values_as_given.read()
     }
 
     /// Set a custom relative flow package/path for V93K SMT8 flows instead of the default `flows`,

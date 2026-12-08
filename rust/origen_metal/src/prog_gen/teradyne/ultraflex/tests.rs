@@ -255,6 +255,165 @@ fn renders_flow_conditions_and_core_worksheets() -> Result<()> {
     Ok(())
 }
 
+fn spec_row(kind: IGXLResourceKind, name: &str, values: &[(&str, &str)]) -> ResourceRow {
+    ResourceRow {
+        sheet: "GLS_insertion1".to_string(),
+        kind,
+        name: name.to_string(),
+        values: values
+            .iter()
+            .map(|(key, value)| (key.to_string(), vec![value.to_string()]))
+            .collect(),
+    }
+}
+
+fn global_spec_rows() -> Vec<ResourceRow> {
+    vec![
+        spec_row(
+            IGXLResourceKind::GlobalSpecs,
+            "core_clamp",
+            &[
+                ("value", "=_VDD_CORE_amps * 25"),
+                ("comment", "Clamp - 10 A"),
+            ],
+        ),
+        spec_row(
+            IGXLResourceKind::GlobalSpecs,
+            "CLK_Frequency",
+            &[("value", "100000000")],
+        ),
+    ]
+}
+
+#[test]
+fn global_spec_sheets_have_default_rows_sorted_formulas_by_default() -> Result<()> {
+    let dir = tempdir()?;
+    let files = ResourceGenerator::new(global_spec_rows())
+        .with_options(resources::SpecSheetOptions::default())
+        .render(dir.path())?;
+    assert_eq!(
+        normalize_line_endings(&std::fs::read_to_string(&files[0])?),
+        "DTGlobalSpecSheet,version=2.0:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1\tGlobal Specs\n\
+         \n\
+         \tSymbol\tJob\tValue\tComment\n\
+         \tVcl_default\t\t-1\tDetector clamp voltage low\n\
+         \tVch_default\t\t6\tDetector clamp voltage high\n\
+         \tVph_default\t\t5\t\n\
+         \tCLK_Frequency\t\t=100000000\t\n\
+         \tcore_clamp\t\t=_VDD_CORE_amps * 25\tClamp - 10 A\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn global_spec_sheets_can_hold_only_their_specs_in_order_as_given() -> Result<()> {
+    let dir = tempdir()?;
+    let files = ResourceGenerator::new(global_spec_rows())
+        .with_options(resources::SpecSheetOptions {
+            global_spec_defaults: false,
+            sort_global_specs: false,
+            values_as_given: true,
+        })
+        .render(dir.path())?;
+    assert_eq!(files, vec![dir.path().join("GLS_insertion1.txt")]);
+    assert_eq!(
+        normalize_line_endings(&std::fs::read_to_string(&files[0])?),
+        "DTGlobalSpecSheet,version=2.0:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1\tGlobal Specs\n\
+         \n\
+         \tSymbol\tJob\tValue\tComment\n\
+         \tcore_clamp\t\t=_VDD_CORE_amps * 25\tClamp - 10 A\n\
+         \tCLK_Frequency\t\t100000000\t\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn global_spec_sheet_options_are_independent() -> Result<()> {
+    let header = "DTGlobalSpecSheet,version=2.0:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1\tGlobal Specs\n\
+                  \n\
+                  \tSymbol\tJob\tValue\tComment\n";
+    let defaults = "\tVcl_default\t\t-1\tDetector clamp voltage low\n\
+                    \tVch_default\t\t6\tDetector clamp voltage high\n\
+                    \tVph_default\t\t5\t\n";
+    let clamp = "\tcore_clamp\t\t=_VDD_CORE_amps * 25\tClamp - 10 A\n";
+    let frequency = |value: &str| format!("\tCLK_Frequency\t\t{}\t\n", value);
+    for (options, expected) in [
+        // The default rows, in definition order
+        (
+            resources::SpecSheetOptions {
+                sort_global_specs: false,
+                ..Default::default()
+            },
+            format!("{}{}{}{}", header, defaults, clamp, frequency("=100000000")),
+        ),
+        // No default rows, sorted
+        (
+            resources::SpecSheetOptions {
+                global_spec_defaults: false,
+                ..Default::default()
+            },
+            format!("{}{}{}", header, frequency("=100000000"), clamp),
+        ),
+        // The default rows, sorted, values as given
+        (
+            resources::SpecSheetOptions {
+                values_as_given: true,
+                ..Default::default()
+            },
+            format!("{}{}{}{}", header, defaults, frequency("100000000"), clamp),
+        ),
+    ] {
+        let dir = tempdir()?;
+        let files = ResourceGenerator::new(global_spec_rows())
+            .with_options(options)
+            .render(dir.path())?;
+        assert_eq!(
+            normalize_line_endings(&std::fs::read_to_string(&files[0])?),
+            expected,
+            "with {:?}",
+            options
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ac_and_dc_spec_values_can_be_written_as_given() -> Result<()> {
+    let rows = vec![spec_row(
+        IGXLResourceKind::DCSpecs,
+        "VDD_CORE",
+        &[
+            ("specset", "default"),
+            ("selector", "nom"),
+            ("typ", "1.7"),
+            ("min", "1.5"),
+            ("max", "=_VDD_CORE_max"),
+        ],
+    )];
+    for (as_given, expected) in [
+        (false, "\t=1.7\t=1.5\t=_VDD_CORE_max\t"),
+        (true, "\t1.7\t1.5\t=_VDD_CORE_max\t"),
+    ] {
+        let dir = tempdir()?;
+        let files = ResourceGenerator::new(rows.clone())
+            .with_options(resources::SpecSheetOptions {
+                values_as_given: as_given,
+                ..Default::default()
+            })
+            .render(dir.path())?;
+        let sheet = std::fs::read_to_string(&files[0])?;
+        assert!(
+            sheet
+                .lines()
+                .any(|line| line.starts_with("\tVDD_CORE\t") && line.ends_with(expected)),
+            "expected a VDD_CORE row ending {:?}, its comment empty, in:\n{}",
+            expected,
+            sheet
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn aggregates_shared_resources_from_multiple_flows() -> Result<()> {
     let rows = vec![
@@ -336,7 +495,7 @@ fn renders_supported_control_opcodes_and_rejects_unsupported_ones() -> Result<()
     assert_eq!(resources::uflex_expression("=10*ns", false), "=10*ns");
     assert_eq!(resources::uflex_expression("", true), "disable");
     assert_eq!(resources::uflex_expression("", false), "");
-    assert_eq!(resources::uflex_spec_expression(""), "0");
+    assert_eq!(resources::uflex_spec_value("", "0", false), "0");
     assert_eq!(normalize_line_endings("a\r\nb\r\n"), "a\nb\n");
     let mut model = Model::new(SupportedTester::ULTRAFLEX);
     model.create_flow("control")?;
@@ -523,6 +682,7 @@ fn rejects_ambiguous_specs_and_limit_units() -> Result<()> {
         &dir.path().join("SpecsAC.txt"),
         IGXLResourceKind::ACSpecs,
         "AC",
+        resources::SpecSheetOptions::default(),
     )
     .unwrap_err();
     assert!(error.to_string().contains("inconsistent categories"));
