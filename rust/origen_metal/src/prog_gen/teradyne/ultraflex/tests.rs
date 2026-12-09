@@ -597,6 +597,101 @@ fn the_else_branch_of_combined_conditions_is_rendered_as_the_opposite_condition(
 }
 
 #[test]
+fn enable_expressions_join_alternatives_with_or_and_nested_conditions_with_and() {
+    assert_eq!(flow::enable_expression(&[]), "");
+    assert_eq!(flow::enable_expression(&["A"]), "A");
+    assert_eq!(flow::enable_expression(&["A,B"]), "A || B");
+    assert_eq!(flow::enable_expression(&["A", "B"]), "A && B");
+    assert_eq!(flow::enable_expression(&["A,B", "C"]), "(A || B) && C");
+    assert_eq!(flow::enable_expression(&["", "A, B"]), "A || B");
+}
+
+/// The Enable column, opcode and parameter of each flow line of a flow of nested enable
+/// conditions and log messages
+fn enable_and_log_rows(options: Option<flow::FlowRowOptions>) -> Result<Vec<Vec<String>>> {
+    let mut model = Model::new(SupportedTester::ULTRAFLEX);
+    model.create_flow("main")?;
+    let mut generator = FlowGenerator::new(model);
+    if let Some(options) = options {
+        generator = generator.with_row_options(options);
+    }
+    let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    let node = node!(PGM::Flow, "main".to_string() =>
+        node!(PGM::Log, "Main flow".to_string()),
+        node!(PGM::Condition, FlowCondition::IfEnable(words(&["OFFLINE", "SAMPLE"])) =>
+            node!(PGM::Log, "either".to_string()),
+            node!(PGM::Condition, FlowCondition::IfEnable(words(&["DEBUG"])) =>
+                node!(PGM::Log, "both".to_string())
+            )
+        )
+    );
+    node.process(&mut generator)?;
+    Ok(generator
+        .classic_rows()
+        .iter()
+        .map(|row| row.split('\t').skip(1).collect::<Vec<_>>())
+        .filter(|columns| columns.len() > 6 && !columns[5].is_empty())
+        .map(|columns| {
+            vec![
+                columns[1].to_string(),
+                columns[5].to_string(),
+                columns[6].to_string(),
+            ]
+        })
+        .collect())
+}
+
+#[test]
+fn enable_words_and_log_messages_are_written_as_before_by_default() -> Result<()> {
+    let row = |enable: &str, text: &str| {
+        vec![enable.to_string(), "logprint".to_string(), text.to_string()]
+    };
+    assert_eq!(
+        enable_and_log_rows(None)?,
+        vec![
+            row("", "Main flow"),
+            row("OFFLINE,SAMPLE", "either"),
+            // Any of them, though nested conditions need both
+            row("OFFLINE,SAMPLE,DEBUG", "both"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn enable_words_can_be_expressions_and_log_messages_quoted_prints() -> Result<()> {
+    let row =
+        |enable: &str, text: &str| vec![enable.to_string(), "print".to_string(), text.to_string()];
+    assert_eq!(
+        enable_and_log_rows(Some(flow::FlowRowOptions {
+            enable_expressions: true,
+            log_opcode: "print".to_string(),
+            quote_log_text: true,
+        }))?,
+        vec![
+            row("", "\"Main flow\""),
+            row("OFFLINE || SAMPLE", "\"either\""),
+            row("(OFFLINE || SAMPLE) && DEBUG", "\"both\""),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_log_opcode_must_be_an_ultraflex_print_opcode() {
+    let config = crate::prog_gen::config::Config::default();
+    for opcode in ["logprint", "print", "error-print"] {
+        config.set_ultraflex_log_opcode(opcode).unwrap();
+        assert_eq!(config.ultraflex_log_opcode(), opcode);
+    }
+    let error = config.set_ultraflex_log_opcode("printf").unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("must be one of logprint, print, error-print"));
+    assert_eq!(config.ultraflex_log_opcode(), "error-print");
+}
+
+#[test]
 fn supports_independent_resource_sheet_names() -> Result<()> {
     let mut model = Model::new(SupportedTester::ULTRAFLEX);
     model.create_flow("resources")?;

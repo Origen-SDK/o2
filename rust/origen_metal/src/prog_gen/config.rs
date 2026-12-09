@@ -2,6 +2,10 @@ use super::{flow_api, UniquenessOption};
 use parking_lot::RwLock;
 use std::path::PathBuf;
 
+/// The UltraFLEX flow opcodes that a log message can be written with, see
+/// `Config::set_ultraflex_log_opcode`
+pub const ULTRAFLEX_LOG_OPCODES: [&str; 3] = ["logprint", "print", "error-print"];
+
 /// Configuration for the program generator, an singleton is instantiated as
 /// `PROG_GEN_CONFIG` in `lib.rs`
 #[derive(Debug)]
@@ -38,6 +42,13 @@ pub struct Config {
     /// Write UltraFLEX spec values as they were given, without the `=` that makes each one a
     /// formula
     ultraflex_spec_values_as_given: RwLock<bool>,
+    /// Write UltraFLEX enable words as expressions: `A || B` for any of several, and
+    /// `A && B` for nested conditions, instead of a comma-separated list
+    ultraflex_enable_expressions: RwLock<bool>,
+    /// The UltraFLEX flow opcode of a log message: `logprint`, `print` or `error-print`
+    ultraflex_log_opcode: RwLock<String>,
+    /// Write the text of an UltraFLEX log message in double quotes
+    ultraflex_quote_log_text: RwLock<bool>,
     /// Custom relative flow package/path for V93K SMT8 flows instead of `flows`
     smt8_flow_path: RwLock<Option<String>>,
     /// Package prefix prepended to V93K SMT8 `calls` references for generated flows
@@ -81,6 +92,9 @@ impl Default for Config {
             ultraflex_global_spec_defaults: RwLock::new(true),
             ultraflex_sort_global_specs: RwLock::new(true),
             ultraflex_spec_values_as_given: RwLock::new(false),
+            ultraflex_enable_expressions: RwLock::new(false),
+            ultraflex_log_opcode: RwLock::new("logprint".to_string()),
+            ultraflex_quote_log_text: RwLock::new(false),
             smt8_flow_path: RwLock::new(None),
             smt8_calls_package_prefix: RwLock::new(None),
         }
@@ -305,6 +319,50 @@ impl Config {
     /// Returns true if UltraFLEX spec values are written as they were given
     pub fn ultraflex_spec_values_as_given(&self) -> bool {
         *self.ultraflex_spec_values_as_given.read()
+    }
+
+    /// Set whether the Enable column of an UltraFLEX flow line is written as an expression,
+    /// which it is not by default. A condition on any of several enable words is then
+    /// `A || B`, and a line within nested conditions `A && B`, e.g. `(A || B) && C`; by
+    /// default both are a comma-separated list, `A,B,C`, which IG-XL reads as any of them.
+    pub fn set_ultraflex_enable_expressions(&self, expressions: bool) {
+        *self.ultraflex_enable_expressions.write() = expressions;
+    }
+
+    /// Returns true if the Enable column of an UltraFLEX flow line is written as an expression
+    pub fn ultraflex_enable_expressions(&self) -> bool {
+        *self.ultraflex_enable_expressions.read()
+    }
+
+    /// Set the UltraFLEX flow opcode of a log message, `logprint` by default. IG-XL writes
+    /// each to the datalog when datalogging is enabled; otherwise `print` and `error-print`
+    /// write to the Test Program Output window in debug mode, and `logprint` nowhere.
+    pub fn set_ultraflex_log_opcode(&self, opcode: &str) -> crate::Result<()> {
+        if !ULTRAFLEX_LOG_OPCODES.contains(&opcode) {
+            bail!(
+                "UltraFLEX log_opcode must be one of {}, got '{}'",
+                ULTRAFLEX_LOG_OPCODES.join(", "),
+                opcode
+            );
+        }
+        *self.ultraflex_log_opcode.write() = opcode.to_string();
+        Ok(())
+    }
+
+    /// Returns the UltraFLEX flow opcode of a log message
+    pub fn ultraflex_log_opcode(&self) -> String {
+        self.ultraflex_log_opcode.read().clone()
+    }
+
+    /// Set whether the text of an UltraFLEX log message is written in double quotes, e.g.
+    /// `print "Main flow"`, which it is not by default
+    pub fn set_ultraflex_quote_log_text(&self, quote: bool) {
+        *self.ultraflex_quote_log_text.write() = quote;
+    }
+
+    /// Returns true if the text of an UltraFLEX log message is written in double quotes
+    pub fn ultraflex_quote_log_text(&self) -> bool {
+        *self.ultraflex_quote_log_text.read()
     }
 
     /// Set a custom relative flow package/path for V93K SMT8 flows instead of the default `flows`,
