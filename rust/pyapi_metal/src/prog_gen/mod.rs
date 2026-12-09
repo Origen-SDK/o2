@@ -206,8 +206,11 @@ fn set_flow_visualization(enabled: bool) -> PyResult<()> {
 /// comma-separated list, see Config::set_ultraflex_enable_expressions. log_opcode is the
 /// opcode of a log message's flow line, "logprint" (the default), "print" or "error-print",
 /// and with quote_log_text=True its text is written in double quotes, see
-/// Config::set_ultraflex_log_opcode. Like the other options, omitted arguments take their
-/// defaults.
+/// Config::set_ultraflex_log_opcode and Config::set_ultraflex_quote_log_text.
+///
+/// Every call sets every option: an omitted argument takes its default, whatever an earlier
+/// call set, e.g. set_ultraflex_options(enable_expressions=True) also sets
+/// basic_flow_tables=False. Pass all of the options that the program uses in one call.
 #[pyfunction]
 #[pyo3(signature=(
     basic_flow_tables=false,

@@ -355,7 +355,9 @@ impl Config {
     }
 
     /// Set whether the text of an UltraFLEX log message is written in double quotes, e.g.
-    /// `print "Main flow"`, which it is not by default
+    /// `print "Main flow"`, which it is not by default. A message that contains a double
+    /// quote is then an error when the flow is rendered: IG-XL's print opcodes take literal
+    /// text, with no way to escape one.
     pub fn set_ultraflex_quote_log_text(&self, quote: bool) {
         *self.ultraflex_quote_log_text.write() = quote;
     }

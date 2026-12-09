@@ -678,6 +678,91 @@ fn enable_words_can_be_expressions_and_log_messages_quoted_prints() -> Result<()
 }
 
 #[test]
+fn flow_row_options_are_independent() -> Result<()> {
+    let row = |enable: &str, opcode: &str, text: &str| {
+        vec![enable.to_string(), opcode.to_string(), text.to_string()]
+    };
+    let defaults = flow::FlowRowOptions::default();
+    for (options, expected) in [
+        // Only the Enable column changes
+        (
+            flow::FlowRowOptions {
+                enable_expressions: true,
+                ..defaults.clone()
+            },
+            vec![
+                row("", "logprint", "Main flow"),
+                row("OFFLINE || SAMPLE", "logprint", "either"),
+                row("(OFFLINE || SAMPLE) && DEBUG", "logprint", "both"),
+            ],
+        ),
+        // Only the opcode
+        (
+            flow::FlowRowOptions {
+                log_opcode: "error-print".to_string(),
+                ..defaults.clone()
+            },
+            vec![
+                row("", "error-print", "Main flow"),
+                row("OFFLINE,SAMPLE", "error-print", "either"),
+                row("OFFLINE,SAMPLE,DEBUG", "error-print", "both"),
+            ],
+        ),
+        // Only the quotes
+        (
+            flow::FlowRowOptions {
+                quote_log_text: true,
+                ..defaults.clone()
+            },
+            vec![
+                row("", "logprint", "\"Main flow\""),
+                row("OFFLINE,SAMPLE", "logprint", "\"either\""),
+                row("OFFLINE,SAMPLE,DEBUG", "logprint", "\"both\""),
+            ],
+        ),
+    ] {
+        assert_eq!(
+            enable_and_log_rows(Some(options.clone()))?,
+            expected,
+            "with {:?}",
+            options
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_log_message_with_a_double_quote_cannot_be_quoted() -> Result<()> {
+    let flow = || {
+        node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Log, "say \"hello\"".to_string())
+        )
+    };
+    let generator = |quote_log_text: bool| -> Result<FlowGenerator> {
+        let mut model = Model::new(SupportedTester::ULTRAFLEX);
+        model.create_flow("main")?;
+        Ok(
+            FlowGenerator::new(model).with_row_options(flow::FlowRowOptions {
+                quote_log_text,
+                ..Default::default()
+            }),
+        )
+    };
+    // Written as it is without quotes
+    let mut unquoted = generator(false)?;
+    flow().process(&mut unquoted)?;
+    assert!(unquoted
+        .classic_rows()
+        .iter()
+        .any(|row| row.contains("\tlogprint\tsay \"hello\"\t")));
+    let error = flow().process(&mut generator(true)?).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("can't be written in double quotes: it contains one"));
+    Ok(())
+}
+
+#[test]
 fn the_log_opcode_must_be_an_ultraflex_print_opcode() {
     let config = crate::prog_gen::config::Config::default();
     for opcode in ["logprint", "print", "error-print"] {

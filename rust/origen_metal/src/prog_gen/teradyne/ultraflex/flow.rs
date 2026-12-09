@@ -315,6 +315,8 @@ impl FlowGenerator {
             };
             fields[2] = job_cell;
         }
+        // The Enable column: as an expression here, else merged with the other gate
+        // fields below
         if self.row_options.enable_expressions {
             let mut parts: Vec<&str> = vec![];
             if !fields[1].is_empty() {
@@ -1079,13 +1081,20 @@ impl Processor<PGM> for FlowGenerator {
                 Return::None
             }
             PGM::Log(text) => {
-                let text = if self.row_options.quote_log_text {
-                    format!("\"{}\"", text)
-                } else {
-                    text.clone()
-                };
                 let opcode = self.row_options.log_opcode.clone();
-                self.simple_row(&opcode, &text);
+                if self.row_options.quote_log_text {
+                    // IG-XL's print opcodes take literal text, with no way to escape a quote
+                    if text.contains('"') {
+                        bail!(
+                            "The UltraFLEX log message '{}' can't be written in double quotes: \
+                             it contains one",
+                            text
+                        );
+                    }
+                    self.simple_row(&opcode, &format!("\"{}\"", text));
+                } else {
+                    self.simple_row(&opcode, text);
+                }
                 Return::None
             }
             PGM::Render(text) => {
@@ -1395,25 +1404,26 @@ fn flow_line_tname(name: &str, is_unnamed: bool, blank_unnamed_tname: bool) -> S
 /// nested ones, with the alternatives of a condition in parentheses among others, e.g.
 /// `(A || B) && C`
 pub(super) fn enable_expression(conditions: &[&str]) -> String {
-    let alternatives: Vec<String> = conditions
+    // Each condition's words joined with ||, and whether it has several
+    let alternatives: Vec<(String, bool)> = conditions
         .iter()
         .map(|condition| {
-            condition
+            let words: Vec<&str> = condition
                 .split(',')
                 .map(str::trim)
                 .filter(|word| !word.is_empty())
-                .collect::<Vec<_>>()
-                .join(" || ")
+                .collect();
+            (words.join(" || "), words.len() > 1)
         })
-        .filter(|alternative| !alternative.is_empty())
+        .filter(|(alternative, _)| !alternative.is_empty())
         .collect();
     if alternatives.len() == 1 {
-        return alternatives[0].clone();
+        return alternatives[0].0.clone();
     }
     alternatives
         .iter()
-        .map(|alternative| {
-            if alternative.contains(" || ") {
+        .map(|(alternative, several)| {
+            if *several {
                 format!("({})", alternative)
             } else {
                 alternative.clone()
