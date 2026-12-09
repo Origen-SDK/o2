@@ -201,7 +201,16 @@ fn set_flow_visualization(enabled: bool) -> PyResult<()> {
 /// spec_values_as_given=True, global, AC and DC spec values are written as they were given,
 /// without an added "=", see Config::set_ultraflex_global_spec_defaults,
 /// Config::set_ultraflex_sort_global_specs and Config::set_ultraflex_spec_values_as_given.
-/// Like the other options, omitted arguments take their defaults.
+/// With enable_expressions=True, a flow line's Enable column is an expression, "A || B" for
+/// any of several enable words and "A && B" within nested conditions, instead of a
+/// comma-separated list, see Config::set_ultraflex_enable_expressions. log_opcode is the
+/// opcode of a log message's flow line, "logprint" (the default), "print" or "error-print",
+/// and with quote_log_text=True its text is written in double quotes, see
+/// Config::set_ultraflex_log_opcode and Config::set_ultraflex_quote_log_text.
+///
+/// Every call sets every option: an omitted argument takes its default, whatever an earlier
+/// call set, e.g. set_ultraflex_options(enable_expressions=True) also sets
+/// basic_flow_tables=False. Pass all of the options that the program uses in one call.
 #[pyfunction]
 #[pyo3(signature=(
     basic_flow_tables=false,
@@ -209,6 +218,9 @@ fn set_flow_visualization(enabled: bool) -> PyResult<()> {
     global_spec_defaults=true,
     sort_global_specs=true,
     spec_values_as_given=false,
+    enable_expressions=false,
+    log_opcode="logprint",
+    quote_log_text=false,
 ))]
 fn set_ultraflex_options(
     basic_flow_tables: bool,
@@ -216,12 +228,19 @@ fn set_ultraflex_options(
     global_spec_defaults: bool,
     sort_global_specs: bool,
     spec_values_as_given: bool,
+    enable_expressions: bool,
+    log_opcode: &str,
+    quote_log_text: bool,
 ) -> PyResult<()> {
+    // Checked first, so that an invalid opcode leaves every option as it was
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_log_opcode(log_opcode)?;
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_basic_flow_tables(basic_flow_tables);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_blank_unnamed_tname(blank_unnamed_tname);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_global_spec_defaults(global_spec_defaults);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_sort_global_specs(sort_global_specs);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_spec_values_as_given(spec_values_as_given);
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_enable_expressions(enable_expressions);
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_quote_log_text(quote_log_text);
     Ok(())
 }
 

@@ -23,6 +23,39 @@ struct Gate {
     group_name: Option<String>,
 }
 
+/// How UltraFLEX flow rows are written, see `Config::set_ultraflex_enable_expressions`,
+/// `Config::set_ultraflex_log_opcode` and `Config::set_ultraflex_quote_log_text`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FlowRowOptions {
+    /// Write the Enable column as an expression, `A || B` and `A && B`
+    pub(super) enable_expressions: bool,
+    /// The opcode of a log message
+    pub(super) log_opcode: String,
+    /// Write the text of a log message in double quotes
+    pub(super) quote_log_text: bool,
+}
+
+impl Default for FlowRowOptions {
+    fn default() -> Self {
+        Self {
+            enable_expressions: false,
+            log_opcode: "logprint".to_string(),
+            quote_log_text: false,
+        }
+    }
+}
+
+impl FlowRowOptions {
+    pub(super) fn from_config() -> Self {
+        let config = &crate::PROG_GEN_CONFIG;
+        Self {
+            enable_expressions: config.ultraflex_enable_expressions(),
+            log_opcode: config.ultraflex_log_opcode(),
+            quote_log_text: config.ultraflex_quote_log_text(),
+        }
+    }
+}
+
 /// The flow columns of a row, Label to Comment, of which the last is the comment
 pub(super) const FLOW_COLUMNS: usize = 32;
 /// The CT Profile Data columns of a Basic flow table, after the Sites column
@@ -193,6 +226,7 @@ pub(super) struct FlowGenerator {
     group_results: Vec<(String, String)>,
     pub(super) instance_names: HashMap<usize, String>,
     blank_unnamed_tname: bool,
+    row_options: FlowRowOptions,
 }
 
 impl FlowGenerator {
@@ -227,7 +261,15 @@ impl FlowGenerator {
             group_results: vec![],
             instance_names,
             blank_unnamed_tname,
+            row_options: FlowRowOptions::from_config(),
         }
+    }
+
+    /// The generator with these row options instead of the configuration's
+    #[cfg(test)]
+    pub(super) fn with_row_options(mut self, options: FlowRowOptions) -> Self {
+        self.row_options = options;
+        self
     }
 
     fn emit(&mut self, fields: Vec<String>) {
@@ -273,8 +315,20 @@ impl FlowGenerator {
             };
             fields[2] = job_cell;
         }
+        // The Enable column: as an expression here, else merged with the other gate
+        // fields below
+        if self.row_options.enable_expressions {
+            let mut parts: Vec<&str> = vec![];
+            if !fields[1].is_empty() {
+                parts.push(fields[1].as_str());
+            }
+            parts.extend(self.gates.iter().filter_map(|gate| gate.enable.as_deref()));
+            fields[1] = enable_expression(&parts);
+        }
         for gate in &self.gates {
-            merge_field(&mut fields[1], gate.enable.as_deref());
+            if !self.row_options.enable_expressions {
+                merge_field(&mut fields[1], gate.enable.as_deref());
+            }
             if basic_job_gate.is_none() {
                 merge_field(&mut fields[2], gate.job.as_deref());
             }
@@ -1027,7 +1081,20 @@ impl Processor<PGM> for FlowGenerator {
                 Return::None
             }
             PGM::Log(text) => {
-                self.simple_row("logprint", text);
+                let opcode = self.row_options.log_opcode.clone();
+                if self.row_options.quote_log_text {
+                    // IG-XL's print opcodes take literal text, with no way to escape a quote
+                    if text.contains('"') {
+                        bail!(
+                            "The UltraFLEX log message '{}' can't be written in double quotes: \
+                             it contains one",
+                            text
+                        );
+                    }
+                    self.simple_row(&opcode, &format!("\"{}\"", text));
+                } else {
+                    self.simple_row(&opcode, text);
+                }
                 Return::None
             }
             PGM::Render(text) => {
@@ -1329,6 +1396,41 @@ fn flow_line_tname(name: &str, is_unnamed: bool, blank_unnamed_tname: bool) -> S
     } else {
         name.to_string()
     }
+}
+
+/// The Enable column of a flow line within conditions on these enable words, each a
+/// comma-separated list of any of which enables the line, as an expression, see
+/// `Config::set_ultraflex_enable_expressions`: `A || B` for one condition, `A && B` for
+/// nested ones, with the alternatives of a condition in parentheses among others, e.g.
+/// `(A || B) && C`
+pub(super) fn enable_expression(conditions: &[&str]) -> String {
+    // Each condition's words joined with ||, and whether it has several
+    let alternatives: Vec<(String, bool)> = conditions
+        .iter()
+        .map(|condition| {
+            let words: Vec<&str> = condition
+                .split(',')
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+                .collect();
+            (words.join(" || "), words.len() > 1)
+        })
+        .filter(|(alternative, _)| !alternative.is_empty())
+        .collect();
+    if alternatives.len() == 1 {
+        return alternatives[0].0.clone();
+    }
+    alternatives
+        .iter()
+        .map(|(alternative, several)| {
+            if *several {
+                format!("({})", alternative)
+            } else {
+                alternative.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" && ")
 }
 
 fn merge_field(field: &mut String, value: Option<&str>) {
