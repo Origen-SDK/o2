@@ -14,11 +14,57 @@ pub(super) struct ResourceRow {
 
 pub(super) struct ResourceGenerator {
     rows: Vec<ResourceRow>,
+    options: SpecSheetOptions,
 }
 
 impl ResourceGenerator {
+    /// A generator of the given rows' sheets, with the spec sheet options of the
+    /// configuration, see `SpecSheetOptions::from_config()`
     pub(super) fn new(rows: Vec<ResourceRow>) -> Self {
-        Self { rows }
+        Self {
+            rows,
+            options: SpecSheetOptions::from_config(),
+        }
+    }
+
+    /// The generator with these spec sheet options instead of the configuration's
+    #[cfg(test)]
+    pub(super) fn with_options(mut self, options: SpecSheetOptions) -> Self {
+        self.options = options;
+        self
+    }
+}
+
+/// How UltraFLEX spec sheets are written, see `Config::set_ultraflex_global_spec_defaults`,
+/// `Config::set_ultraflex_sort_global_specs` and `Config::set_ultraflex_spec_values_as_given`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SpecSheetOptions {
+    /// Start each global spec sheet with the default clamp rows
+    pub(super) global_spec_defaults: bool,
+    /// Sort the rows of each global spec sheet by symbol
+    pub(super) sort_global_specs: bool,
+    /// Write global, AC and DC spec values as they were given, without an added `=`
+    pub(super) values_as_given: bool,
+}
+
+impl Default for SpecSheetOptions {
+    fn default() -> Self {
+        Self {
+            global_spec_defaults: true,
+            sort_global_specs: true,
+            values_as_given: false,
+        }
+    }
+}
+
+impl SpecSheetOptions {
+    pub(super) fn from_config() -> Self {
+        let config = &crate::PROG_GEN_CONFIG;
+        Self {
+            global_spec_defaults: config.ultraflex_global_spec_defaults(),
+            sort_global_specs: config.ultraflex_sort_global_specs(),
+            values_as_given: config.ultraflex_spec_values_as_given(),
+        }
     }
 }
 
@@ -60,6 +106,7 @@ impl Drop for PartFileGuard {
 
 impl ResourceGenerator {
     pub(super) fn render(self, output_dir: &Path) -> Result<Vec<PathBuf>> {
+        let options = self.options;
         let all_resource_rows = self.rows;
         let mut files = vec![];
         let mut resource_sheets = vec![];
@@ -75,19 +122,21 @@ impl ResourceGenerator {
                 .cloned()
                 .collect::<Vec<_>>();
             let mut parts = PartFileGuard::default();
+            let write_global_specs =
+                |rows: &[ResourceRow], path: &Path| Self::write_global_specs(rows, path, options);
             for (part_index, (suffix, writer)) in [
                 (
                     "references",
-                    ResourceGenerator::write_references
-                        as fn(&[ResourceRow], &Path) -> Result<bool>,
+                    &ResourceGenerator::write_references
+                        as &dyn Fn(&[ResourceRow], &Path) -> Result<bool>,
                 ),
-                ("jobs", ResourceGenerator::write_jobs),
-                ("global_specs", ResourceGenerator::write_global_specs),
-                ("pinmap", ResourceGenerator::write_pinmap),
-                ("levels", ResourceGenerator::write_levels),
-                ("edgesets", ResourceGenerator::write_edgesets),
-                ("timesets", ResourceGenerator::write_timesets),
-                ("timesets_basic", ResourceGenerator::write_timesets_basic),
+                ("jobs", &ResourceGenerator::write_jobs),
+                ("global_specs", &write_global_specs),
+                ("pinmap", &ResourceGenerator::write_pinmap),
+                ("levels", &ResourceGenerator::write_levels),
+                ("edgesets", &ResourceGenerator::write_edgesets),
+                ("timesets", &ResourceGenerator::write_timesets),
+                ("timesets_basic", &ResourceGenerator::write_timesets_basic),
             ]
             .into_iter()
             .enumerate()
@@ -113,7 +162,7 @@ impl ResourceGenerator {
                     sheet_index, part_index, suffix
                 ));
                 parts.track(path.clone());
-                if Self::write_specs(&rows, &path, kind, title)? {
+                if Self::write_specs(&rows, &path, kind, title, options)? {
                     parts.mark_created(path);
                 }
             }
@@ -212,7 +261,11 @@ impl ResourceGenerator {
         Ok(true)
     }
 
-    fn write_global_specs(resource_rows: &[ResourceRow], path: &Path) -> Result<bool> {
+    fn write_global_specs(
+        resource_rows: &[ResourceRow],
+        path: &Path,
+        options: SpecSheetOptions,
+    ) -> Result<bool> {
         let rows = resource_rows
             .iter()
             .filter(|row| row.kind == IGXLResourceKind::GlobalSpecs)
@@ -224,18 +277,26 @@ impl ResourceGenerator {
         writeln!(file, "DTGlobalSpecSheet,version=2.0:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1\tGlobal Specs")?;
         writeln!(file)?;
         writeln!(file, "\tSymbol\tJob\tValue\tComment")?;
-        writeln!(file, "\tVcl_default\t\t-1\tDetector clamp voltage low")?;
-        writeln!(file, "\tVch_default\t\t6\tDetector clamp voltage high")?;
-        writeln!(file, "\tVph_default\t\t5\t")?;
+        if options.global_spec_defaults {
+            writeln!(file, "\tVcl_default\t\t-1\tDetector clamp voltage low")?;
+            writeln!(file, "\tVch_default\t\t6\tDetector clamp voltage high")?;
+            writeln!(file, "\tVph_default\t\t5\t")?;
+        }
         let mut rows = rows;
-        rows.sort_by(|left, right| left.name.cmp(&right.name));
+        if options.sort_global_specs {
+            rows.sort_by(|left, right| left.name.cmp(&right.name));
+        }
         for row in rows {
             writeln!(
                 file,
                 "\t{}\t{}\t{}\t{}",
                 row.name,
                 resource_value(&row.values, "job"),
-                uflex_expression(&resource_value(&row.values, "value"), false),
+                uflex_spec_value(
+                    &resource_value(&row.values, "value"),
+                    "",
+                    options.values_as_given,
+                ),
                 resource_value(&row.values, "comment")
             )?;
         }
@@ -247,6 +308,7 @@ impl ResourceGenerator {
         path: &Path,
         kind: IGXLResourceKind,
         title: &str,
+        options: SpecSheetOptions,
     ) -> Result<bool> {
         let rows = resource_rows
             .iter()
@@ -310,9 +372,13 @@ impl ResourceGenerator {
                     } else {
                         category = Some((current_category, specset));
                     }
-                    fields.push(uflex_spec_expression(&resource_value(&row.values, "typ")));
-                    fields.push(uflex_spec_expression(&resource_value(&row.values, "min")));
-                    fields.push(uflex_spec_expression(&resource_value(&row.values, "max")));
+                    for key in ["typ", "min", "max"] {
+                        fields.push(uflex_spec_value(
+                            &resource_value(&row.values, key),
+                            "0",
+                            options.values_as_given,
+                        ));
+                    }
                 } else {
                     fields.extend(["0".to_string(), "0".to_string(), "0".to_string()]);
                 }
@@ -582,9 +648,15 @@ pub(super) fn uflex_expression(value: &str, disable_when_empty: bool) -> String 
     }
 }
 
-pub(super) fn uflex_spec_expression(value: &str) -> String {
-    if value.trim().is_empty() {
-        "0".to_string()
+/// A spec value as a sheet writes it, `when_empty` if there is none, e.g. `""` in a global
+/// spec sheet and `"0"` in an AC or DC one: as it was given with `values_as_given`, see
+/// `SpecSheetOptions`, else as a formula, see `uflex_expression()`
+pub(super) fn uflex_spec_value(value: &str, when_empty: &str, values_as_given: bool) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        when_empty.to_string()
+    } else if values_as_given {
+        value.to_string()
     } else {
         uflex_expression(value, false)
     }

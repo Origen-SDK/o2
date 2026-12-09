@@ -195,16 +195,33 @@ fn set_flow_visualization(enabled: bool) -> PyResult<()> {
 /// flow table, with its test instances on its flow lines and no separate test instance sheet,
 /// see Config::set_ultraflex_basic_flow_tables. With blank_unnamed_tname=None (the default),
 /// unnamed flow lines leave TName blank when basic_flow_tables=True and keep "_" in classic mode;
-/// pass True or False to override explicitly. Like the other options, omitted arguments take
-/// their defaults.
+/// pass True or False to override explicitly. With global_spec_defaults=False, global spec
+/// sheets don't start with the Vcl_default, Vch_default and Vph_default rows; with
+/// sort_global_specs=False, their rows keep the order in which they were defined; and with
+/// spec_values_as_given=True, global, AC and DC spec values are written as they were given,
+/// without an added "=", see Config::set_ultraflex_global_spec_defaults,
+/// Config::set_ultraflex_sort_global_specs and Config::set_ultraflex_spec_values_as_given.
+/// Like the other options, omitted arguments take their defaults.
 #[pyfunction]
-#[pyo3(signature=(basic_flow_tables=false, blank_unnamed_tname=None))]
+#[pyo3(signature=(
+    basic_flow_tables=false,
+    blank_unnamed_tname=None,
+    global_spec_defaults=true,
+    sort_global_specs=true,
+    spec_values_as_given=false,
+))]
 fn set_ultraflex_options(
     basic_flow_tables: bool,
     blank_unnamed_tname: Option<bool>,
+    global_spec_defaults: bool,
+    sort_global_specs: bool,
+    spec_values_as_given: bool,
 ) -> PyResult<()> {
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_basic_flow_tables(basic_flow_tables);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_blank_unnamed_tname(blank_unnamed_tname);
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_global_spec_defaults(global_spec_defaults);
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_sort_global_specs(sort_global_specs);
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_spec_values_as_given(spec_values_as_given);
     Ok(())
 }
 
