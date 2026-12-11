@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.7, <3.13"
 resolution-markers = [
     "python_full_version >= '3.11'",
@@ -804,7 +804,7 @@ wheels = [
 
 [[package]]
 name = "origen-metal"
-version = "1.14.1"
+version = "1.14.2"
 source = { directory = "../../python/origen_metal" }
 dependencies = [
     { name = "colorama" },

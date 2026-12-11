@@ -1,3 +1,18 @@
+(release-origen-metal-1-14-2)=
+# Origen Metal 1.14.2
+
+- **Released:** 2026-12-11
+- **Author:** Ronnie Lajaunie
+- **Tag:** `origen-metal-v1.14.2`
+
+This release adds UltraFLEX options for writing global, AC and DC spec sheets and the Enable column and log messages of flow lines as hand-written IG-XL test programs do.
+
+- New `set_ultraflex_options()` spec sheet options: with `global_spec_defaults=False` a global spec sheet doesn't start with the `Vcl_default`, `Vch_default` and `Vph_default` rows, with `sort_global_specs=False` its rows keep the order in which they were defined, and with `spec_values_as_given=True` global, AC and DC spec values are written as they were given, e.g. `1.7`, rather than as a formula, `=1.7`. Their defaults leave the output unchanged. Rust: `Config::set_ultraflex_global_spec_defaults`, `Config::set_ultraflex_sort_global_specs`, `Config::set_ultraflex_spec_values_as_given`. Contributed by Ronnie Lajaunie in #271.
+- New `set_ultraflex_options(enable_expressions=True)` writes a flow line's Enable column as an expression: `A || B` for a condition on any of several enable words, and `A && B` for a line within nested conditions, e.g. `(A || B) && C`. By default both are still a comma-separated list, which IG-XL reads as any of the words, so a line within nested enable conditions runs when any of them is enabled rather than all of them; consider enabling this option. Rust: `Config::set_ultraflex_enable_expressions`. Contributed by Ronnie Lajaunie in #272.
+- New `set_ultraflex_options(log_opcode=..., quote_log_text=...)` options: a log message's flow line is written with the `logprint` (the default), `print` or `error-print` opcode, which differ when datalogging is disabled, and with `quote_log_text=True` its text is written in double quotes, e.g. `print "Main flow"`; a quoted message that contains a double quote is an error. Rust: `Config::set_ultraflex_log_opcode`, `Config::set_ultraflex_quote_log_text`, `ULTRAFLEX_LOG_OPCODES`. Contributed by Ronnie Lajaunie in #272.
+
+---
+
 (release-origen-metal-1-14-1)=
 # Origen Metal 1.14.1
 
