@@ -205,6 +205,8 @@ impl PyInterface {
     }
 
     /// Call an external SMT8 flow by its qualified dotted path without generating a child flow file.
+    /// For UltraFLEX, the path is the name of the flow sheet that a `call` line calls, e.g.
+    /// `Flow_powerdown`, which takes no parameters.
     #[pyo3(signature=(path, name=None, params=None, bypass=false, **kwargs))]
     fn call_external_flow(
         &self,
@@ -328,6 +330,32 @@ impl PyInterface {
             Ok(v) => Ok(Condition::new_listed(
                 has_list(jobs),
                 FlowCondition::UnlessJob(v),
+            )),
+            Err(e) => Err(PyTypeError::new_err(e.to_string())),
+        }
+    }
+
+    /// [IG-XL only] Gate the flow lines of the block by the part that the program is run for,
+    /// any of the given parts, written to their Gate Part column
+    #[pyo3(signature=(*parts, **_kwargs))]
+    fn if_part(&mut self, parts: &PyTuple, _kwargs: Option<&PyDict>) -> PyResult<Condition> {
+        match extract_to_string_vec(parts) {
+            Ok(v) => Ok(Condition::new_listed(
+                has_list(parts),
+                FlowCondition::IfPart(v),
+            )),
+            Err(e) => Err(PyTypeError::new_err(e.to_string())),
+        }
+    }
+
+    /// [IG-XL only] Gate the flow lines of the block by the part that the program is run for,
+    /// none of the given parts
+    #[pyo3(signature=(*parts, **_kwargs))]
+    fn unless_part(&mut self, parts: &PyTuple, _kwargs: Option<&PyDict>) -> PyResult<Condition> {
+        match extract_to_string_vec(parts) {
+            Ok(v) => Ok(Condition::new_listed(
+                has_list(parts),
+                FlowCondition::UnlessPart(v),
             )),
             Err(e) => Err(PyTypeError::new_err(e.to_string())),
         }

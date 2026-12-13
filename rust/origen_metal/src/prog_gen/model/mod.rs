@@ -117,6 +117,15 @@ pub enum FlowCondition {
     /// Condition that passes when the DUT was NOT placed into the given bin.
     /// Symmetric with IfBin.
     UnlessBin(usize, BinType),
+
+    /// Condition that passes when the part, e.g. the device or package variant that the
+    /// program is run for, is one of the given names. Written to the Gate Part column of an
+    /// IG-XL flow line; other testers have no equivalent and reject it.
+    IfPart(Vec<String>),
+
+    /// Condition that passes when the part is NOT one of the given names. Symmetric with
+    /// IfPart.
+    UnlessPart(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

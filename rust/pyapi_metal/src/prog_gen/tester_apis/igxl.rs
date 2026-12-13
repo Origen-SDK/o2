@@ -249,6 +249,38 @@ impl IGXL {
         Ok(())
     }
 
+    /// Add a row to the flow as it is given, for an opcode that the flow API does not
+    /// otherwise write, e.g. `opcode_line("set-error-bin", bin_fail=0, sort_fail=0)` or
+    /// `opcode_line("limits-all")`. The other columns are given by name: label, enable, job,
+    /// part, env, tname, tnum, lolim, hilim, scale, units, format, bin_pass, bin_fail,
+    /// sort_pass, sort_fail, result, flag_pass, flag_fail, state, group_specifier,
+    /// group_sense, group_condition, group_name, device_sense, device_condition,
+    /// device_name, debug_assume, debug_sites and comment. The conditions that enclose the
+    /// row gate it, as they gate any other.
+    #[pyo3(signature=(opcode, parameter=None, **columns))]
+    fn opcode_line(
+        &mut self,
+        opcode: String,
+        parameter: Option<&PyAny>,
+        columns: Option<&PyDict>,
+    ) -> PyResult<()> {
+        let parameter = match parameter {
+            Some(value) if !value.is_none() => value.str()?.to_string(),
+            _ => String::new(),
+        };
+        let mut values: Vec<(String, String)> = vec![];
+        if let Some(columns) = columns {
+            for (name, value) in columns {
+                if value.is_none() {
+                    continue;
+                }
+                values.push((name.extract::<String>()?, value.str()?.to_string()));
+            }
+        }
+        flow_api::igxl_opcode_line(opcode, parameter, values, src_caller_meta())?;
+        Ok(())
+    }
+
     fn test_instance_group(&mut self, name: String) -> PyResult<Group> {
         let g = Group::new(name, Some(self.tester), GroupType::Test, None);
         Ok(g)

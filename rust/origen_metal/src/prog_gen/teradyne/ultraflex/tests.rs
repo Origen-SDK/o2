@@ -776,6 +776,286 @@ fn the_log_opcode_must_be_an_ultraflex_print_opcode() {
     assert_eq!(config.ultraflex_log_opcode(), "error-print");
 }
 
+/// The columns of the rows of a flow, of a Basic flow table if `basic`
+fn flow_columns(flow: Node<PGM>, basic: bool) -> Result<Vec<Vec<String>>> {
+    let mut model = Model::new(SupportedTester::ULTRAFLEX);
+    model.create_flow("main")?;
+    let mut generator = FlowGenerator::with_context(model, basic, false, vec![], None)
+        .with_row_options(flow::FlowRowOptions {
+            enable_expressions: basic,
+            ..Default::default()
+        });
+    flow.process(&mut generator)?;
+    let rows = if basic {
+        generator.basic_rows(&HashMap::new())?
+    } else {
+        generator.classic_rows()
+    };
+    Ok(rows
+        .iter()
+        .map(|row| row.split('\t').skip(1).map(str::to_string).collect())
+        .collect())
+}
+
+#[test]
+fn igxl_opcode_lines_are_written_as_given_and_gated_by_their_conditions() -> Result<()> {
+    let line = |opcode: &str, parameter: &str, columns: &[(&str, &str)]| {
+        node!(
+            PGM::IGXLOpcodeLine,
+            opcode.to_string(),
+            parameter.to_string(),
+            columns
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        )
+    };
+    let flow = || {
+        node!(PGM::Flow, "main".to_string() =>
+            line("set-error-bin", "", &[("bin_fail", "0"), ("sort_fail", "0")]),
+            line("create-site-var", "PASS_BIN", &[]),
+            node!(PGM::Condition, FlowCondition::IfEnable(vec!["A".to_string()]) =>
+                node!(PGM::Condition, FlowCondition::IfJob(vec!["ft".to_string()]) =>
+                    line("call", "Flow_sub", &[("enable", "B"), ("part", "P1,P2")])
+                )
+            ),
+            line(
+                "set-device",
+                "",
+                &[("bin_pass", "PASS_BIN"), ("result", "Pass"), ("comment", "a\tb")]
+            ),
+            line("return", "", &[])
+        )
+    };
+    for basic in [false, true] {
+        let rows = flow_columns(flow(), basic)?;
+        let lines = rows
+            .iter()
+            .filter(|columns| columns.len() > 6 && !columns[5].is_empty())
+            .collect::<Vec<_>>();
+        let column = |row: usize, index: usize| lines[row][index].as_str();
+        assert_eq!(
+            lines.iter().map(|c| c[5].as_str()).collect::<Vec<_>>(),
+            [
+                "set-error-bin",
+                "create-site-var",
+                "call",
+                "set-device",
+                "return"
+            ],
+            "basic: {}",
+            basic
+        );
+        // Bin Number Fail (15) and Sort Number Fail (17)
+        assert_eq!((column(0, 15), column(0, 17)), ("0", "0"));
+        assert_eq!(column(1, 6), "PASS_BIN");
+        // Its own Enable word with the condition's, its Job the condition's, its Part its own
+        let enable = if basic { "B && A" } else { "B,A" };
+        assert_eq!(
+            (column(2, 1), column(2, 2), column(2, 3), column(2, 6)),
+            (enable, "FT", "P1,P2", "Flow_sub")
+        );
+        // Bin Number Pass (14) and Result (18)
+        assert_eq!((column(3, 14), column(3, 18)), ("PASS_BIN", "Pass"));
+        // A comment can't break the row
+        assert!(
+            lines[3].iter().any(|value| value == "a_b"),
+            "{:?}",
+            lines[3]
+        );
+        assert_eq!(column(4, 6), "");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_igxl_opcode_line_must_have_an_opcode_and_known_columns() {
+    use crate::prog_gen::flow_api::igxl_opcode_line;
+
+    let error = igxl_opcode_line(" ".to_string(), String::new(), vec![], None).unwrap_err();
+    assert!(error.to_string().contains("needs an opcode"), "{}", error);
+    let error = igxl_opcode_line(
+        "set-device".to_string(),
+        String::new(),
+        vec![("bin".to_string(), "1".to_string())],
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("'bin' is not a column of an IG-XL opcode line, the columns are: label,"),
+        "{}",
+        error
+    );
+}
+
+#[test]
+fn part_conditions_gate_flow_lines_by_their_part_column() -> Result<()> {
+    let parts = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    let log = |text: &str| node!(PGM::Log, text.to_string());
+    let flow = || {
+        node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfPart(parts(&["PART_A", "PART_B"])) =>
+                log("either part"),
+                node!(PGM::Condition, FlowCondition::IfJob(vec!["ws".to_string()]) =>
+                    log("either part at ws")
+                )
+            ),
+            node!(PGM::Condition, FlowCondition::UnlessPart(parts(&["PART_A", "PART_B"])) =>
+                log("neither part")
+            ),
+            log("any part")
+        )
+    };
+    for basic in [false, true] {
+        let rows = flow_columns(flow(), basic)?;
+        let gates = rows
+            .iter()
+            .filter(|columns| columns.len() > 6 && columns[5] == "logprint")
+            .map(|columns| {
+                (
+                    columns[6].as_str(),
+                    columns[2].as_str(),
+                    columns[3].as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            gates,
+            [
+                ("either part", "", "PART_A,PART_B"),
+                ("either part at ws", "WS", "PART_A,PART_B"),
+                ("neither part", "", "!PART_A,!PART_B"),
+                ("any part", "", ""),
+            ],
+            "basic: {}",
+            basic
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v93k_flows_reject_part_conditions() -> Result<()> {
+    let condition = FlowCondition::IfPart(vec!["P1".to_string()]);
+    let mut ast = crate::ast::AST::new();
+    ast.start(node!(PGM::Flow, "main".to_string() =>
+        node!(PGM::Condition, condition =>
+            node!(PGM::TestStr, "t".to_string(), FlowID::from_str("t"), None, None, Some(1))
+        )
+    ));
+    let (v93k_ast, v93k_model) = process_flow(
+        &ast,
+        Model::new(SupportedTester::V93KSMT8),
+        SupportedTester::V93KSMT8,
+        true,
+    )?;
+    let dir = tempdir()?;
+    let error = crate::prog_gen::advantest::smt8::processors::flow_generator::run(
+        &v93k_ast,
+        dir.path(),
+        v93k_model,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no equivalent of a part condition"),
+        "{}",
+        error
+    );
+    Ok(())
+}
+
+#[test]
+fn expression_conditions_are_if_blocks() -> Result<()> {
+    let log = |text: &str| node!(PGM::Log, text.to_string());
+    let expr = |e: &str| FlowCondition::IfExpr(e.to_string());
+    let unless_expr = |e: &str| FlowCondition::UnlessExpr(e.to_string());
+    let source = node!(PGM::Flow, "main".to_string() =>
+        node!(PGM::Condition, FlowCondition::IfEnable(vec!["E".to_string()]) =>
+            node!(PGM::Condition, expr("OFFLINE") => log("offline")),
+            node!(PGM::Condition, unless_expr("OFFLINE") => log("online"))
+        ),
+        node!(PGM::Condition, unless_expr("count > 1") =>
+            node!(PGM::Condition, expr("A && B") => log("nested"))
+        )
+    );
+    // Processed, the adjacent opposite conditions are combined into an If and Else block
+    let mut ast = crate::ast::AST::new();
+    ast.start(source);
+    for basic in [false, true] {
+        let (ast, model) = process_flow(
+            &ast,
+            Model::new(SupportedTester::ULTRAFLEX),
+            SupportedTester::ULTRAFLEX,
+            true,
+        )?;
+        let mut generator = FlowGenerator::with_context(model, basic, false, vec![], None)
+            .with_row_options(flow::FlowRowOptions {
+                enable_expressions: basic,
+                ..Default::default()
+            });
+        ast.process(&mut generator)?;
+        let rows = if basic {
+            generator.basic_rows(&HashMap::new())?
+        } else {
+            generator.classic_rows()
+        };
+        let lines = rows
+            .iter()
+            .map(|row| row.split('\t').skip(1).collect::<Vec<_>>())
+            .filter(|columns| columns.len() > 6 && !columns[5].is_empty())
+            .map(|columns| [columns[1], columns[5], columns[6]].map(str::to_string))
+            .collect::<Vec<_>>();
+        let line = |enable: &str, opcode: &str, parameter: &str| {
+            [enable, opcode, parameter].map(str::to_string)
+        };
+        assert_eq!(
+            lines,
+            [
+                // Gated by the enclosing condition, as its rows are
+                line("E", "If", "OFFLINE"),
+                line("E", "logprint", "offline"),
+                line("E", "Else", ""),
+                line("E", "logprint", "online"),
+                line("E", "EndIf", ""),
+                line("", "If", "!(count > 1)"),
+                line("", "If", "A && B"),
+                line("", "logprint", "nested"),
+                line("", "EndIf", ""),
+                line("", "EndIf", ""),
+            ],
+            "basic: {}",
+            basic
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_if_block_cannot_contain_a_goto() -> Result<()> {
+    let blocks = [
+        node!(PGM::Goto, "SKIP".to_string()),
+        node!(PGM::Condition, FlowCondition::UnlessEnable(vec!["E".to_string()]) =>
+            node!(PGM::Log, "unless E".to_string())
+        ),
+    ];
+    for (block, cause) in blocks.into_iter().zip(["go to a label", "unless_enable"]) {
+        let flow = node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Condition, FlowCondition::IfExpr("A".to_string()) => block)
+        );
+        let error = flow_columns(flow, false).unwrap_err().to_string();
+        assert!(
+            error.contains(cause) && error.contains("an If block can't contain"),
+            "{}",
+            error
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn supports_independent_resource_sheet_names() -> Result<()> {
     let mut model = Model::new(SupportedTester::ULTRAFLEX);
@@ -1499,6 +1779,7 @@ fn unnamed_test_invocation_preserves_def_test_inv_ast_and_exhaustive_pgm_enum() 
             | PGM::Namespace(_)
             | PGM::Uniqueness(_)
             | PGM::IGXLSetWaitFlags(_, _)
+            | PGM::IGXLOpcodeLine(_, _, _)
             | PGM::IGXLResource(_)
             | PGM::IGXLResourcesFilename(_, _)
             | PGM::FlowData(_)
@@ -2323,9 +2604,19 @@ fn basic_flow_table_uses_effective_job_gate_for_nested_conditions() -> Result<()
 fn rejects_smt8_external_and_repeated_flow_nodes() -> crate::Result<()> {
     use crate::prog_gen::flow_api::{external_flow_node, repeat_sub_flow_node};
 
-    let ext = external_flow_node("pkg.flows.POWERDOWN", None, vec![], None, None)?;
+    // An external flow is called by name, without parameters
+    let ext = external_flow_node(
+        "Flow_powerdown",
+        None,
+        vec![("count".to_string(), "3".to_string())],
+        None,
+        None,
+    )?;
     let rep = repeat_sub_flow_node("SHARED", None, None)?;
-    for bad_node in [ext, rep] {
+    for (bad_node, message) in [
+        (ext, "a call opcode takes only the flow sheet's name"),
+        (rep, "only supported for V93KSMT8"),
+    ] {
         let mut ast = crate::ast::AST::new();
         ast.start(node!(PGM::Flow, "main".to_string() => bad_node));
         let (processed, model) = process_flow(
@@ -2336,7 +2627,49 @@ fn rejects_smt8_external_and_repeated_flow_nodes() -> crate::Result<()> {
         )?;
         let mut generator = FlowGenerator::new(model);
         let err = processed.process(&mut generator).unwrap_err().to_string();
-        assert!(err.contains("only supported for V93KSMT8"), "{}", err);
+        assert!(err.contains(message), "{}", err);
     }
+    Ok(())
+}
+
+#[test]
+fn an_external_flow_is_a_call_of_its_flow_sheet() -> crate::Result<()> {
+    use crate::prog_gen::flow_api::external_flow_node;
+
+    let flow = node!(PGM::Flow, "main".to_string() =>
+        external_flow_node("Flow_powerdown", None, vec![], None, None)?,
+        node!(PGM::Condition, FlowCondition::IfEnable(vec!["DEBUG".to_string()]) =>
+            external_flow_node("Flow_debug", Some("debug"), vec![], None, None)?
+        )
+    );
+    let mut ast = crate::ast::AST::new();
+    ast.start(flow);
+    let (processed, model) = process_flow(
+        &ast,
+        Model::new(SupportedTester::ULTRAFLEX),
+        SupportedTester::ULTRAFLEX,
+        true,
+    )?;
+    let mut generator = FlowGenerator::new(model);
+    processed.process(&mut generator)?;
+    let calls = generator
+        .classic_rows()
+        .iter()
+        .map(|row| {
+            row.split('\t')
+                .skip(1)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|columns| columns.len() > 6 && columns[5] == "call")
+        .map(|columns| (columns[1].clone(), columns[6].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [
+            (String::new(), "Flow_powerdown".to_string()),
+            ("DEBUG".to_string(), "Flow_debug".to_string()),
+        ]
+    );
     Ok(())
 }

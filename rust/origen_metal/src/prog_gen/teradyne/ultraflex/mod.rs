@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub use flow::OPCODE_LINE_COLUMNS;
 use flow::{collect_job_bindings, collect_wait_flags, FlowGenerator, JobSheetBinding};
 use patterns::write_referenced_list;
 use resources::{ResourceGenerator, ResourceRow};

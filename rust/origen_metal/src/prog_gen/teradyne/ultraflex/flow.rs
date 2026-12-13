@@ -14,6 +14,7 @@ use std::collections::HashMap;
 struct Gate {
     enable: Option<String>,
     job: Option<String>,
+    part: Option<String>,
     device_sense: Option<String>,
     device_condition: Option<String>,
     device_name: Option<String>,
@@ -58,6 +59,41 @@ impl FlowRowOptions {
 
 /// The flow columns of a row, Label to Comment, of which the last is the comment
 pub(super) const FLOW_COLUMNS: usize = 32;
+
+/// The columns of a flow row that an IG-XL opcode line gives by name, besides its opcode and
+/// parameter, and their indexes in the row, see `flow_api::igxl_opcode_line`
+pub const OPCODE_LINE_COLUMNS: [(&str, usize); 30] = [
+    ("label", 0),
+    ("enable", 1),
+    ("job", 2),
+    ("part", 3),
+    ("env", 4),
+    ("tname", 7),
+    ("tnum", 8),
+    ("lolim", 9),
+    ("hilim", 10),
+    ("scale", 11),
+    ("units", 12),
+    ("format", 13),
+    ("bin_pass", 14),
+    ("bin_fail", 15),
+    ("sort_pass", 16),
+    ("sort_fail", 17),
+    ("result", 18),
+    ("flag_pass", 19),
+    ("flag_fail", 20),
+    ("state", 21),
+    ("group_specifier", 22),
+    ("group_sense", 23),
+    ("group_condition", 24),
+    ("group_name", 25),
+    ("device_sense", 26),
+    ("device_condition", 27),
+    ("device_name", 28),
+    ("debug_assume", 29),
+    ("debug_sites", 30),
+    ("comment", 31),
+];
 /// The CT Profile Data columns of a Basic flow table, after the Sites column
 const CT_PROFILE_COLUMNS: usize = 5;
 
@@ -220,6 +256,8 @@ pub(super) struct FlowGenerator {
     pub(super) wait_flags: HashMap<usize, Vec<String>>,
     effective_wait_flags: Option<HashMap<usize, Vec<String>>>,
     label_counter: usize,
+    /// The If blocks that the rows being written are within, see `PGM::Condition`
+    if_depth: usize,
     pub(super) resources_rows: Vec<ResourceRow>,
     resource_filename: String,
     resource_filenames: HashMap<IGXLResourceKind, String>,
@@ -255,6 +293,7 @@ impl FlowGenerator {
             wait_flags: HashMap::new(),
             effective_wait_flags,
             label_counter: 0,
+            if_depth: 0,
             resources_rows: vec![],
             resource_filename: "global".to_string(),
             resource_filenames: HashMap::new(),
@@ -332,6 +371,7 @@ impl FlowGenerator {
             if basic_job_gate.is_none() {
                 merge_field(&mut fields[2], gate.job.as_deref());
             }
+            merge_field(&mut fields[3], gate.part.as_deref());
             if let Some(value) = &gate.device_sense {
                 fields[26] = value.clone();
             }
@@ -408,6 +448,19 @@ impl FlowGenerator {
         row[5] = opcode.to_string();
         row[6] = sanitize(parameter);
         self.emit(row);
+    }
+
+    /// Write a goto row, which IG-XL does not allow within an If block
+    fn goto_row(&mut self, label: &str, cause: &str) -> Result<()> {
+        if self.if_depth > 0 {
+            bail!(
+                "UltraFLEX IG-XL flows can't {} within an if_expr or unless_expr condition: \
+                 it is written as a goto, which an If block can't contain",
+                cause
+            );
+        }
+        self.simple_row("goto", label);
+        Ok(())
     }
 
     fn test_row(
@@ -976,6 +1029,22 @@ impl FlowGenerator {
                 ),
                 ..Default::default()
             }),
+            // The Gate Part column, which IG-XL matches against the part that the program is
+            // run for: any of the given parts, or with "!" none of them
+            FlowCondition::IfPart(values) => Some(Gate {
+                part: Some(values.join(",")),
+                ..Default::default()
+            }),
+            FlowCondition::UnlessPart(values) => Some(Gate {
+                part: Some(
+                    values
+                        .iter()
+                        .map(|v| format!("!{}", v))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                ..Default::default()
+            }),
             FlowCondition::IfEnable(values) => Some(Gate {
                 enable: Some(values.join(",")),
                 ..Default::default()
@@ -1097,11 +1166,57 @@ impl Processor<PGM> for FlowGenerator {
                 }
                 Return::None
             }
+            PGM::IGXLOpcodeLine(opcode, parameter, columns) => {
+                let mut row = vec![String::new(); FLOW_COLUMNS];
+                row[5] = opcode.clone();
+                row[6] = sanitize(parameter);
+                for (name, value) in columns {
+                    match OPCODE_LINE_COLUMNS
+                        .iter()
+                        .find(|(column, _)| column == name)
+                    {
+                        Some((_, index)) => row[*index] = sanitize(value),
+                        None => bail!("'{}' is not a column of an IG-XL opcode line", name),
+                    }
+                }
+                self.emit(row);
+                Return::None
+            }
             PGM::Render(text) => {
                 if !self.resources {
                     self.rows
                         .extend(text.lines().map(|line| FlowRow::Raw(line.to_string())));
                 }
+                Return::None
+            }
+            // A condition on an expression is an If block, `If <expression>`, its else branch,
+            // if any, an Else block, and `EndIf`. The expression is IG-XL's Boolean expression,
+            // e.g. of enable words, flags and site variables: `A && !B` or `count > 1`.
+            PGM::Condition(
+                condition @ (FlowCondition::IfExpr(_) | FlowCondition::UnlessExpr(_)),
+            ) => {
+                let expression = match condition {
+                    FlowCondition::IfExpr(expression) => expression.trim().to_string(),
+                    FlowCondition::UnlessExpr(expression) => format!("!({})", expression.trim()),
+                    _ => unreachable!(),
+                };
+                self.if_depth += 1;
+                self.simple_row("If", &expression);
+                for child in &node.children {
+                    if !matches!(child.attrs, PGM::Else) {
+                        child.process(self)?;
+                    }
+                }
+                for else_branch in node
+                    .children
+                    .iter()
+                    .filter(|c| matches!(c.attrs, PGM::Else))
+                {
+                    self.simple_row("Else", "");
+                    else_branch.process_children(self)?;
+                }
+                self.simple_row("EndIf", "");
+                self.if_depth -= 1;
                 Return::None
             }
             // A condition with an else branch, made by combining adjacent opposite conditions, is
@@ -1150,8 +1265,9 @@ impl Processor<PGM> for FlowGenerator {
                             enable: Some(word.clone()),
                             ..Default::default()
                         });
-                        self.simple_row("goto", &label);
+                        let written = self.goto_row(&label, "skip by an unless_enable condition");
                         self.gates.pop();
+                        written?;
                     }
                     for child in &node.children {
                         if !matches!(child.attrs, PGM::Else) {
@@ -1197,7 +1313,7 @@ impl Processor<PGM> for FlowGenerator {
                 Return::None
             }
             PGM::Goto(label) => {
-                self.simple_row("goto", label);
+                self.goto_row(label, "go to a label")?;
                 Return::None
             }
             PGM::Comment(comment) => {
@@ -1276,10 +1392,18 @@ impl Processor<PGM> for FlowGenerator {
             }
             PGM::SubFlow(name, _) => {
                 if node.is_external_flow() {
-                    bail!(
-                        "External flow call '{}' is only supported for V93KSMT8 flows",
-                        name
-                    );
+                    // A call of a flow sheet that the program has, by its name, e.g.
+                    // `call Flow_powerdown`, which takes no parameters
+                    if !node.external_flow_params().unwrap_or_default().is_empty() {
+                        bail!(
+                            "External flow call '{}' passes parameters, which an UltraFLEX \
+                             IG-XL flow can't: a call opcode takes only the flow sheet's name",
+                            name
+                        );
+                    }
+                    let sheet = node.external_flow_path().unwrap_or(name).to_string();
+                    self.simple_row("call", &sheet);
+                    return Ok(Return::None);
                 }
                 if node.is_repeated_flow() {
                     bail!(

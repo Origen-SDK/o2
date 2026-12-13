@@ -1137,3 +1137,69 @@ def test_ultraflex_basic_flow_tables_flat_duplicate_and_disjoint_job_gates(
         r for r in disjoint_lines[4:] if r[6] == "Test" and r[7] == "shared"
     ]
     assert disjoint_rows == []
+
+
+@pytest.mark.parametrize("basic_flow_tables", [False, True])
+def test_ultraflex_opcode_lines_calls_parts_and_if_blocks(tmp_path, basic_flow_tables):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    igxl.opcode_line("set-error-bin", bin_fail=0, sort_fail=0)
+    igxl.opcode_line("create-site-var", "PASS_BIN")
+    with interface.if_enable("DEBUG"):
+        interface.call_external_flow("Flow_log")
+    with interface.if_part("P1", "P2"):
+        interface.log("either part")
+    with interface.unless_part("P1"):
+        interface.log("not P1")
+    igxl.new_custom_test_instance("t1", "my_tml.Test", proc_type=".NET")
+    # As a flow option
+    interface.add_test("t1", if_part="P2")
+    with interface.if_expr("OFFLINE"):
+        interface.log("offline")
+    igxl.opcode_line("set-device", bin_pass="PASS_BIN", result="Pass")
+    igxl.opcode_line("return")
+    om.prog_gen.end_flow(refs)
+
+    out_dir = tmp_path / ("basic" if basic_flow_tables else "classic")
+    try:
+        om.prog_gen.set_ultraflex_options(basic_flow_tables=basic_flow_tables)
+        om.prog_gen.render_program_for("ultraflex", str(out_dir))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+
+    lines = [
+        line.split("\t")
+        for line in open(out_dir / "main_flow.txt").read().splitlines()[4:]
+    ]
+    # Enable (2), Part (4), Opcode (6), Parameter (7)
+    rows = [(r[2], r[4], r[6], r[7]) for r in lines if len(r) > 7 and r[6]]
+    assert rows == [
+        ("", "", "set-error-bin", ""),
+        ("", "", "create-site-var", "PASS_BIN"),
+        ("DEBUG", "", "call", "Flow_log"),
+        ("", "P1,P2", "logprint", "either part"),
+        ("", "!P1", "logprint", "not P1"),
+        ("", "P2", "Test", "t1"),
+        ("", "", "If", "OFFLINE"),
+        ("", "", "logprint", "offline"),
+        ("", "", "EndIf", ""),
+        ("", "", "set-device", ""),
+        ("", "", "return", ""),
+    ]
+    # Bin Number Fail (16) and Sort Number Fail (18) of set-error-bin, Bin Number Pass (15)
+    # and Result (19) of set-device
+    assert (lines[0][16], lines[0][18]) == ("0", "0")
+    set_device = next(r for r in lines if len(r) > 7 and r[6] == "set-device")
+    assert (set_device[15], set_device[19]) == ("PASS_BIN", "Pass")
+
+
+def test_an_opcode_line_column_must_be_known():
+    igxl = om.tester_apis.IGXL("ultraflex")
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    try:
+        with pytest.raises(Exception, match="'bin' is not a column of an IG-XL opcode line"):
+            igxl.opcode_line("set-device", bin=1)
+    finally:
+        om.prog_gen.end_flow(refs)
