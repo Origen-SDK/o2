@@ -380,12 +380,31 @@ def test_repeat_sub_flow_enforces_flow_scope_and_empty_body(tmp_path):
 def test_external_and_repeated_flows_rejected_on_non_smt8_and_gated_by_tester_eq(
     tmp_path, tester
 ):
-    # Direct external flow call on unsupported tester errors
+    # Direct external flow call errors on SMT7. UltraFLEX calls the flow sheet that it names,
+    # which takes no parameters.
     refs = om.prog_gen.start_new_flow("bad_ext", None, None, None)
-    prog_gen.call_external_flow("pkg.flows.POWERDOWN")
+    if tester == "ULTRAFLEX":
+        prog_gen.call_external_flow("Flow_powerdown", params={"timeout_ms": 5})
+    else:
+        prog_gen.call_external_flow("pkg.flows.POWERDOWN")
     om.prog_gen.end_flow(refs)
-    with pytest.raises(RuntimeError, match="only supported for V93KSMT8"):
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "a call opcode takes only the flow sheet's name"
+            if tester == "ULTRAFLEX"
+            else "only supported for V93KSMT8"
+        ),
+    ):
         om.prog_gen.render_program_for(tester, str(tmp_path / "ext"))
+    if tester == "ULTRAFLEX":
+        om.prog_gen.reset()
+        refs = om.prog_gen.start_new_flow("ext", None, None, None)
+        prog_gen.call_external_flow("Flow_powerdown")
+        om.prog_gen.end_flow(refs)
+        om.prog_gen.render_program_for(tester, str(tmp_path / "call"))
+        flow = (tmp_path / "call" / "ext_flow.txt").read_text()
+        assert "\tcall\tFlow_powerdown\t" in flow
 
     # Direct repeated sub-flow on unsupported tester errors
     om.prog_gen.reset()

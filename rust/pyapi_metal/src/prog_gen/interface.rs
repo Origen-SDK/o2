@@ -204,9 +204,11 @@ impl PyInterface {
         Ok(g)
     }
 
-    /// Call an external SMT8 flow by its qualified dotted path without generating a child flow file.
-    /// For UltraFLEX, the path is the name of the flow sheet that a `call` line calls, e.g.
-    /// `Flow_powerdown`, which takes no parameters.
+    /// Call an external flow, one that the program has but doesn't generate, without generating
+    /// a child flow file. For V93K SMT8, the path is the flow's qualified dotted path, e.g.
+    /// `pkg.flows.POWERDOWN`, and params are its inputs. For UltraFLEX, it is the name of the
+    /// flow sheet that a `call` line calls, e.g. `Flow_powerdown`, which takes no params. Other
+    /// testers reject it.
     #[pyo3(signature=(path, name=None, params=None, bypass=false, **kwargs))]
     fn call_external_flow(
         &self,

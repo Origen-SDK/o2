@@ -94,6 +94,26 @@ pub const OPCODE_LINE_COLUMNS: [(&str, usize); 30] = [
     ("debug_sites", 30),
     ("comment", 31),
 ];
+
+/// The index in a flow row of the column of an IG-XL opcode line that `name` names, see
+/// `OPCODE_LINE_COLUMNS`
+pub fn opcode_line_column(name: &str) -> Result<usize> {
+    match OPCODE_LINE_COLUMNS
+        .iter()
+        .find(|(column, _)| *column == name)
+    {
+        Some((_, index)) => Ok(*index),
+        None => bail!(
+            "'{}' is not a column of an IG-XL opcode line, the columns are: {}",
+            name,
+            OPCODE_LINE_COLUMNS
+                .iter()
+                .map(|(column, _)| *column)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
 /// The CT Profile Data columns of a Basic flow table, after the Sites column
 const CT_PROFILE_COLUMNS: usize = 5;
 
@@ -460,6 +480,27 @@ impl FlowGenerator {
             );
         }
         self.simple_row("goto", label);
+        Ok(())
+    }
+
+    /// Write the If block of an expression condition: `If <expression>`, the condition's
+    /// rows, an `Else` block of its else branch, if any, and `EndIf`
+    fn if_block(&mut self, node: &Node<PGM>, expression: &str) -> Result<()> {
+        self.simple_row("If", expression);
+        for child in &node.children {
+            if !matches!(child.attrs, PGM::Else) {
+                child.process(self)?;
+            }
+        }
+        for else_branch in node
+            .children
+            .iter()
+            .filter(|c| matches!(c.attrs, PGM::Else))
+        {
+            self.simple_row("Else", "");
+            else_branch.process_children(self)?;
+        }
+        self.simple_row("EndIf", "");
         Ok(())
     }
 
@@ -1168,16 +1209,10 @@ impl Processor<PGM> for FlowGenerator {
             }
             PGM::IGXLOpcodeLine(opcode, parameter, columns) => {
                 let mut row = vec![String::new(); FLOW_COLUMNS];
-                row[5] = opcode.clone();
+                row[5] = sanitize(opcode);
                 row[6] = sanitize(parameter);
                 for (name, value) in columns {
-                    match OPCODE_LINE_COLUMNS
-                        .iter()
-                        .find(|(column, _)| column == name)
-                    {
-                        Some((_, index)) => row[*index] = sanitize(value),
-                        None => bail!("'{}' is not a column of an IG-XL opcode line", name),
-                    }
+                    row[opcode_line_column(name)?] = sanitize(value);
                 }
                 self.emit(row);
                 Return::None
@@ -1201,22 +1236,9 @@ impl Processor<PGM> for FlowGenerator {
                     _ => unreachable!(),
                 };
                 self.if_depth += 1;
-                self.simple_row("If", &expression);
-                for child in &node.children {
-                    if !matches!(child.attrs, PGM::Else) {
-                        child.process(self)?;
-                    }
-                }
-                for else_branch in node
-                    .children
-                    .iter()
-                    .filter(|c| matches!(c.attrs, PGM::Else))
-                {
-                    self.simple_row("Else", "");
-                    else_branch.process_children(self)?;
-                }
-                self.simple_row("EndIf", "");
+                let written = self.if_block(node, &expression);
                 self.if_depth -= 1;
+                written?;
                 Return::None
             }
             // A condition with an else branch, made by combining adjacent opposite conditions, is

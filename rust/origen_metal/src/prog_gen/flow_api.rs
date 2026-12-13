@@ -419,31 +419,22 @@ pub fn set_wait_flags(ti_id: usize, flags: Vec<String>, meta: Option<Meta>) -> R
 /// does not otherwise write, e.g. `set-error-bin` or `limits-all`: its opcode, its
 /// parameter, and any other columns by name, e.g. `bin_fail`, see
 /// `teradyne::ultraflex::OPCODE_LINE_COLUMNS`. Like any other row, it is gated by the
-/// conditions that enclose it, its own `enable` and `job` combined with theirs.
+/// conditions that enclose it, its own `enable` and `job` combined with theirs. Each value is
+/// written with any tab or line break replaced, as any other row's is.
 pub fn igxl_opcode_line(
     opcode: String,
     parameter: String,
     columns: Vec<(String, String)>,
     meta: Option<Meta>,
 ) -> Result<()> {
-    use crate::prog_gen::teradyne::ultraflex::OPCODE_LINE_COLUMNS;
+    use crate::prog_gen::teradyne::ultraflex::opcode_line_column;
 
     let opcode = opcode.trim().to_string();
     if opcode.is_empty() || opcode.contains(['\t', '\r', '\n']) {
         bail!("An IG-XL opcode line needs an opcode, with no tab or line break, got '{opcode}'");
     }
     for (name, _) in &columns {
-        if !OPCODE_LINE_COLUMNS.iter().any(|(column, _)| column == name) {
-            bail!(
-                "'{}' is not a column of an IG-XL opcode line, the columns are: {}",
-                name,
-                OPCODE_LINE_COLUMNS
-                    .iter()
-                    .map(|(column, _)| *column)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+        opcode_line_column(name)?;
     }
     let n = node!(PGM::IGXLOpcodeLine, opcode, parameter, columns; meta);
     FLOW.push(n)

@@ -256,7 +256,8 @@ impl IGXL {
     /// sort_pass, sort_fail, result, flag_pass, flag_fail, state, group_specifier,
     /// group_sense, group_condition, group_name, device_sense, device_condition,
     /// device_name, debug_assume, debug_sites and comment. The conditions that enclose the
-    /// row gate it, as they gate any other.
+    /// row gate it, as they gate any other. A column given as None is left empty, as one
+    /// that isn't given is.
     #[pyo3(signature=(opcode, parameter=None, **columns))]
     fn opcode_line(
         &mut self,
