@@ -1,3 +1,21 @@
+(release-origen-metal-1-15-0)=
+# Origen Metal 1.15.0
+
+- **Released:** 2026-12-14
+- **Author:** Ronnie Lajaunie
+- **Tag:** `origen-metal-v1.15.0`
+
+This release adds UltraFLEX flow lines for any IG-XL opcode, part conditions, If blocks, flow sheet calls, and options for writing a program's flow sheets as hand-written IG-XL test programs do.
+
+- New `IGXL.opcode_line(opcode, parameter=None, **columns)` writes a flow line of an IG-XL opcode that the flow API doesn't otherwise write, e.g. `set-error-bin`, `limits-all`, `create-site-var`, `assign-site-var`, `set-device` with variable bins, `nop` or `return`, its other columns given by name, e.g. `bin_fail` or `result`; the conditions that enclose it gate it as they gate any other line. Rust: `flow_api::igxl_opcode_line`, `PGM::IGXLOpcodeLine`. Contributed by Ronnie Lajaunie in #273.
+- New `if_part` and `unless_part` conditions, as context managers and flow options, write the Gate Part column of UltraFLEX flow lines, e.g. `P1,P2` or `!P1`; V93K SMT7 and SMT8 reject them. Rust: `FlowCondition::IfPart`, `FlowCondition::UnlessPart`. Contributed by Ronnie Lajaunie in #273.
+- UltraFLEX `if_expr` and `unless_expr` conditions are now written as IG-XL If blocks, `If <expression>`, `Else` and `EndIf`; they were previously ignored, their content written ungated. A goto within an If block is an error. Contributed by Ronnie Lajaunie in #273.
+- `call_external_flow()` on UltraFLEX now writes a `call` line of the named flow sheet, rather than raising an error; it takes no parameters. Contributed by Ronnie Lajaunie in #273.
+- New `set_ultraflex_options()` flow sheet options: `classic_flows` names the flows written as classic flow tables when the others are Basic ones, `classic_flow_table_version="3.0"` writes classic flow tables as IG-XL 10 does, with the CT Profile Data columns, and with `omit_empty_sheets=True` a flow has no empty pattern set sheet, nor a classic flow table without tests an empty test instance sheet; the Job List names only the sheets that are written. Their defaults leave the output unchanged. Rust: `Config::set_ultraflex_classic_flows`, `Config::set_ultraflex_classic_flow_table_version`, `Config::set_ultraflex_omit_empty_sheets`. Contributed by Ronnie Lajaunie in #274.
+- Fixed tests that a Basic flow table defines but that no Basic flow's lines run, e.g. within a resources block, being written nowhere; they are now written to the flow's test instance sheet. Contributed by Ronnie Lajaunie in #274.
+
+---
+
 (release-origen-metal-1-14-2)=
 # Origen Metal 1.14.2
 
