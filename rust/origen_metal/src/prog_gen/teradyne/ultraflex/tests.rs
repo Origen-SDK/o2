@@ -1056,6 +1056,246 @@ fn an_if_block_cannot_contain_a_goto() -> Result<()> {
     Ok(())
 }
 
+/// Flows `main`, which runs test a; `sub`, which runs test b and defines test c within a
+/// resources block, without running it; and `all_run`, which runs test d. None has patterns.
+fn sheet_option_flows() -> Result<(Vec<(String, Node<PGM>)>, Model)> {
+    let def = |id: usize, name: &str| {
+        node!(
+            PGM::DefTest,
+            id,
+            name.to_string(),
+            SupportedTester::ULTRAFLEX,
+            "std".to_string(),
+            "functional".to_string()
+        )
+    };
+    let run = |id: usize, test: usize, name: &str| {
+        vec![
+            node!(
+                PGM::DefTestInv,
+                id,
+                name.to_string(),
+                SupportedTester::ULTRAFLEX
+            ),
+            node!(PGM::AssignTestToInv, id, test),
+            node!(PGM::Test, id, FlowID::from_str(name)),
+        ]
+    };
+    let mut main = vec![def(1, "a")];
+    main.extend(run(11, 1, "run_a"));
+    main.push(node!(PGM::Comment, "main comment".to_string()));
+    let mut sub = vec![def(2, "b"), node!(PGM::Resources => def(3, "c"))];
+    sub.extend(run(12, 2, "run_b"));
+    let mut all_run = vec![def(4, "d")];
+    all_run.extend(run(14, 4, "run_d"));
+    let mut model = Model::new(SupportedTester::ULTRAFLEX);
+    let mut processed = vec![];
+    for (name, children) in [("main", main), ("sub", sub), ("all_run", all_run)] {
+        let mut flow = Node::new(PGM::Flow(name.to_string()));
+        flow.children = children.into_iter().map(Box::new).collect();
+        let mut ast = crate::ast::AST::new();
+        ast.start(flow);
+        let (processed_ast, next_model) =
+            process_flow(&ast, model, SupportedTester::ULTRAFLEX, true)?;
+        model = next_model;
+        processed.push((name.to_string(), processed_ast));
+    }
+    Ok((processed, model))
+}
+
+#[test]
+fn basic_mode_can_write_classic_flows_and_the_tests_that_no_row_runs() -> Result<()> {
+    let (processed, model) = sheet_option_flows()?;
+    let dir = tempdir()?;
+    let options = SheetOptions {
+        classic_flows: vec!["main".to_string()],
+        classic_v3: true,
+        omit_empty_sheets: true,
+    };
+    let (_, files, _, _) = render_basic_flows_with(&processed, dir.path(), model, true, &options)?;
+    let mut names = files
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    names.sort();
+    // main's instance sheet as a classic flow, sub's of the test that no row runs, and no
+    // empty pattern set sheets
+    assert_eq!(
+        names,
+        [
+            "all_run_flow.txt",
+            "main_flow.txt",
+            "main_instances.txt",
+            "sub_flow.txt",
+            "sub_instances.txt",
+        ]
+    );
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name));
+    let main = read("main_flow.txt")?;
+    let lines = main.lines().collect::<Vec<_>>();
+    assert!(
+        lines[0].starts_with("DTFlowtableSheet,version=3.0:"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines.iter().all(|line| line.split('\t').count() == 39),
+        "{}",
+        main
+    );
+    let titles = lines[3].split('\t').collect::<Vec<_>>();
+    assert_eq!(
+        (titles[12], titles[32], titles[36], titles[37]),
+        (
+            "Datalog Display Scale",
+            "Elapsed Time (s)",
+            "Flow Step Locked",
+            "Comment"
+        )
+    );
+    let test = lines[4..]
+        .iter()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .find(|fields| fields[6] == "Test")
+        .expect("main's test row");
+    assert_eq!(test[7], "a");
+    let comment = lines
+        .iter()
+        .find(|line| line.contains("main comment"))
+        .unwrap();
+    assert_eq!(comment.split('\t').nth(37), Some("main comment"));
+    assert!(read("main_instances.txt")?.contains("\ta\t"));
+
+    let sub = read("sub_flow.txt")?;
+    assert!(sub.starts_with("DTFlowtableBasicSheet"));
+    let sub_instances = read("sub_instances.txt")?;
+    assert!(sub_instances.contains("\tc\t"), "{}", sub_instances);
+    assert!(!sub_instances.contains("\tb\t"), "{}", sub_instances);
+    Ok(())
+}
+
+#[test]
+fn basic_flow_sheets_by_default_have_pattern_sets_and_no_classic_flows() -> Result<()> {
+    let (processed, model) = sheet_option_flows()?;
+    let dir = tempdir()?;
+    let (_, files, _, _) = render_basic_flows(&processed, dir.path(), model, true)?;
+    let mut names = files
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    names.sort();
+    // Every flow a Basic flow table with its pattern set sheet; sub's test that no row runs
+    // has an instance sheet, as before it had none at all
+    assert_eq!(
+        names,
+        [
+            "all_run_flow.txt",
+            "all_run_patsets.txt",
+            "main_flow.txt",
+            "main_patsets.txt",
+            "sub_flow.txt",
+            "sub_instances.txt",
+            "sub_patsets.txt",
+        ]
+    );
+    assert!(std::fs::read_to_string(dir.path().join("main_flow.txt"))?
+        .starts_with("DTFlowtableBasicSheet"));
+    Ok(())
+}
+
+#[test]
+fn the_job_list_names_only_the_flow_sheets_that_are_written() {
+    let mut rows = vec![ResourceRow {
+        sheet: "global".to_string(),
+        kind: IGXLResourceKind::Jobs,
+        name: "job".to_string(),
+        values: IndexMap::from([
+            (
+                "instances".to_string(),
+                vec!["main_instances,sub_instances, external_instances".to_string()],
+            ),
+            (
+                "patsets".to_string(),
+                vec!["main_patsets.txt,sub_patsets".to_string()],
+            ),
+        ]),
+    }];
+    let omitted = HashSet::from(["sub_instances".to_string(), "main_patsets".to_string()]);
+    reconcile_job_sheets(&mut rows, &omitted);
+    assert_eq!(
+        rows[0].values["instances"],
+        ["main_instances", "external_instances"]
+    );
+    assert_eq!(rows[0].values["patsets"], ["sub_patsets"]);
+}
+
+#[test]
+fn a_classic_flow_without_tests_can_have_no_instance_sheet() -> Result<()> {
+    for omit_empty_sheets in [false, true] {
+        let mut ast = crate::ast::AST::new();
+        ast.start(node!(PGM::Flow, "main".to_string() =>
+            node!(PGM::Log, "no tests".to_string())
+        ));
+        let (processed, model) = process_flow(
+            &ast,
+            Model::new(SupportedTester::ULTRAFLEX),
+            SupportedTester::ULTRAFLEX,
+            true,
+        )?;
+        let dir = tempdir()?;
+        let options = SheetOptions {
+            omit_empty_sheets,
+            ..Default::default()
+        };
+        let rendered = render_flow_sheets(
+            &processed,
+            dir.path(),
+            model,
+            "main",
+            false,
+            false,
+            None,
+            None,
+            &options,
+        )?;
+        let mut names = rendered
+            .files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        names.sort();
+        let expected: &[&str] = if omit_empty_sheets {
+            &["main_flow.txt"]
+        } else {
+            &["main_flow.txt", "main_instances.txt", "main_patsets.txt"]
+        };
+        assert_eq!(names, expected);
+        assert_eq!(
+            dir.path().join("main_instances.txt").exists(),
+            !omit_empty_sheets
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_classic_flow_table_version_must_be_known() {
+    let config = crate::prog_gen::config::Config::default();
+    assert_eq!(config.ultraflex_classic_flow_table_version(), "2.2");
+    config
+        .set_ultraflex_classic_flow_table_version("3.0")
+        .unwrap();
+    let error = config
+        .set_ultraflex_classic_flow_table_version("3")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("must be one of 2.2, 3.0"),
+        "{}",
+        error
+    );
+    assert_eq!(config.ultraflex_classic_flow_table_version(), "3.0");
+}
+
 #[test]
 fn supports_independent_resource_sheet_names() -> Result<()> {
     let mut model = Model::new(SupportedTester::ULTRAFLEX);
@@ -2083,7 +2323,7 @@ fn basic_mode_omits_generated_instance_sheets_from_job_list_while_keeping_extern
 
     let mut basic_rows = make_rows();
     let omitted = HashSet::from(["prb1_instances".to_string()]);
-    reconcile_basic_job_instances(&mut basic_rows, &omitted);
+    reconcile_job_sheets(&mut basic_rows, &omitted);
     let dir = tempdir()?;
     ResourceGenerator::new(basic_rows).render(dir.path())?;
     let job_list = std::fs::read_to_string(dir.path().join("global.txt"))?;
@@ -2103,7 +2343,7 @@ fn basic_mode_omits_generated_instance_sheets_from_job_list_while_keeping_extern
 
     // Classic mode (no omitted sheets) leaves references untouched
     let mut classic_rows = make_rows();
-    reconcile_basic_job_instances(&mut classic_rows, &HashSet::new());
+    reconcile_job_sheets(&mut classic_rows, &HashSet::new());
     let classic_dir = tempdir()?;
     ResourceGenerator::new(classic_rows).render(classic_dir.path())?;
     let classic_job_list = std::fs::read_to_string(classic_dir.path().join("global.txt"))?;

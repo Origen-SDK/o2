@@ -207,6 +207,13 @@ fn set_flow_visualization(enabled: bool) -> PyResult<()> {
 /// opcode of a log message's flow line, "logprint" (the default), "print" or "error-print",
 /// and with quote_log_text=True its text is written in double quotes, see
 /// Config::set_ultraflex_log_opcode and Config::set_ultraflex_quote_log_text.
+/// classic_flows are the flows written as classic flow tables, with a test instance sheet,
+/// when the others are Basic ones; classic_flow_table_version is the version of a classic
+/// flow table, "2.2" (the default) or "3.0", as IG-XL 10 writes it; and with
+/// omit_empty_sheets=True, a flow that has no pattern sets has no pattern set sheet, and a
+/// classic flow table that has no tests no test instance sheet,
+/// see Config::set_ultraflex_classic_flows, Config::set_ultraflex_classic_flow_table_version
+/// and Config::set_ultraflex_omit_empty_sheets.
 ///
 /// Every call sets every option: an omitted argument takes its default, whatever an earlier
 /// call set, e.g. set_ultraflex_options(enable_expressions=True) also sets
@@ -221,6 +228,9 @@ fn set_flow_visualization(enabled: bool) -> PyResult<()> {
     enable_expressions=false,
     log_opcode="logprint",
     quote_log_text=false,
+    classic_flows=None,
+    classic_flow_table_version="2.2",
+    omit_empty_sheets=false,
 ))]
 fn set_ultraflex_options(
     basic_flow_tables: bool,
@@ -231,9 +241,18 @@ fn set_ultraflex_options(
     enable_expressions: bool,
     log_opcode: &str,
     quote_log_text: bool,
+    classic_flows: Option<Vec<String>>,
+    classic_flow_table_version: &str,
+    omit_empty_sheets: bool,
 ) -> PyResult<()> {
-    // Checked first, so that an invalid opcode leaves every option as it was
-    origen_metal::PROG_GEN_CONFIG.set_ultraflex_log_opcode(log_opcode)?;
+    // Checked first, so that an invalid opcode or version leaves every option as it was
+    let config = &origen_metal::PROG_GEN_CONFIG;
+    let previous_version = config.ultraflex_classic_flow_table_version();
+    config.set_ultraflex_classic_flow_table_version(classic_flow_table_version)?;
+    if let Err(error) = config.set_ultraflex_log_opcode(log_opcode) {
+        config.set_ultraflex_classic_flow_table_version(&previous_version)?;
+        return Err(error.into());
+    }
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_basic_flow_tables(basic_flow_tables);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_blank_unnamed_tname(blank_unnamed_tname);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_global_spec_defaults(global_spec_defaults);
@@ -241,6 +260,8 @@ fn set_ultraflex_options(
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_spec_values_as_given(spec_values_as_given);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_enable_expressions(enable_expressions);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_quote_log_text(quote_log_text);
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_classic_flows(classic_flows.unwrap_or_default());
+    origen_metal::PROG_GEN_CONFIG.set_ultraflex_omit_empty_sheets(omit_empty_sheets);
     Ok(())
 }
 

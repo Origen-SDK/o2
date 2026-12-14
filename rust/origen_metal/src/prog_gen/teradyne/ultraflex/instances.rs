@@ -83,6 +83,21 @@ pub(super) fn build_instance_names(model: &Model) -> HashMap<usize, String> {
 
 impl FlowGenerator {
     pub(super) fn write_instances(&self, path: &Path, flow_name: &str) -> Result<()> {
+        let ids = self
+            .model
+            .get_flow(Some(flow_name))
+            .map(|flow| flow.tests.clone())
+            .unwrap_or_default();
+        self.write_instance_sheet(path, ids, &self.wait_flags)
+    }
+
+    /// Write a test instance sheet of the given tests, each with its wait flags
+    pub(super) fn write_instance_sheet(
+        &self,
+        path: &Path,
+        ids: Vec<usize>,
+        wait_flags: &HashMap<usize, Vec<String>>,
+    ) -> Result<()> {
         let mut file = std::fs::File::create(path)?;
         for (index, line) in INSTANCE_PREFIX.iter().enumerate() {
             if index == 3 {
@@ -111,11 +126,6 @@ impl FlowGenerator {
                 writeln!(file, "{}", line)?;
             }
         }
-        let ids = self
-            .model
-            .get_flow(Some(flow_name))
-            .map(|flow| flow.tests.clone())
-            .unwrap_or_default();
         let mut ids = ids;
         ids.sort_by(|left, right| {
             let left_name = self
@@ -130,7 +140,7 @@ impl FlowGenerator {
         });
         let mut rendered_names = HashSet::new();
         for id in ids {
-            if let Some(fields) = self.instance_fields(id, &self.wait_flags)? {
+            if let Some(fields) = self.instance_fields(id, wait_flags)? {
                 if !rendered_names.insert(fields[0].clone()) {
                     continue;
                 }

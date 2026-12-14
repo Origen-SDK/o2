@@ -8,7 +8,7 @@ use crate::prog_gen::{
 };
 use crate::Result;
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Default)]
 struct Gate {
@@ -424,6 +424,36 @@ impl FlowGenerator {
             .map(|row| match row {
                 FlowRow::Fields { fields, .. } => format!("\t{}", fields.join("\t")),
                 FlowRow::Raw(line) => line.clone(),
+            })
+            .collect()
+    }
+
+    /// The flow sheet's rows, as a version 3.0 classic flow table writes them: the flow
+    /// columns, the CT Profile Data columns, the comment and an empty last column
+    pub(super) fn classic_v3_rows(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .map(|row| match row {
+                FlowRow::Fields { fields, .. } => {
+                    let mut columns: Vec<String> = vec![String::new()];
+                    columns.extend(fields[..FLOW_COLUMNS - 1].iter().cloned());
+                    columns.extend(vec![String::new(); CT_PROFILE_COLUMNS]);
+                    columns.push(fields[FLOW_COLUMNS - 1].clone());
+                    columns.push(String::new());
+                    columns.join("\t")
+                }
+                FlowRow::Raw(line) => line.clone(),
+            })
+            .collect()
+    }
+
+    /// The tests that the flow's rows run
+    pub(super) fn row_test_ids(&self) -> HashSet<usize> {
+        self.rows
+            .iter()
+            .filter_map(|row| match row {
+                FlowRow::Fields { test_id, .. } => *test_id,
+                FlowRow::Raw(_) => None,
             })
             .collect()
     }

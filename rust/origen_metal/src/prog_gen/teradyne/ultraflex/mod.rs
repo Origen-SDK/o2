@@ -28,6 +28,56 @@ const FLOW_HEADER: [&str; 4] = [
 /// Arg129), the comment and an empty last column
 const BASIC_FLOW_FIELDS: usize = 181;
 
+/// The fields of each line of a version 3.0 classic flow table: an empty first column, the
+/// flow columns (Label to Sites), the CT Profile Data columns, the comment and an empty last
+/// column
+const CLASSIC_V3_FLOW_FIELDS: usize = 39;
+
+/// The header of a version 3.0 classic flow table, as IG-XL 10 writes it: the columns of a
+/// Basic flow table without its test instance columns
+fn classic_v3_flow_header() -> Vec<String> {
+    let line = |titles: &[(usize, &str)]| -> String {
+        let mut fields = vec![String::new(); CLASSIC_V3_FLOW_FIELDS];
+        for (field, title) in titles {
+            fields[*field] = title.to_string();
+        }
+        fields.join("\t")
+    };
+    let basic = basic_flow_header();
+    // Label to Flow Step Locked, as a Basic flow table has them
+    let flow_columns = basic[3].split('\t').take(37).collect::<Vec<_>>();
+    let mut columns = flow_columns
+        .iter()
+        .enumerate()
+        .map(|(field, title)| (field, *title))
+        .collect::<Vec<_>>();
+    columns.push((37, "Comment"));
+    vec![
+        line(&[
+            (
+                0,
+                "DTFlowtableSheet,version=3.0:platform=Jaguar:toprow=-1:leftcol=-1:rightcol=-1",
+            ),
+            (1, "Flow Table"),
+        ]),
+        line(&[(6, "Flow Domain:")]),
+        line(&[
+            (3, "Gate"),
+            (6, "Command"),
+            (10, "Limits"),
+            (12, "Datalog Display Results"),
+            (15, "Bin Number"),
+            (17, "Sort Number"),
+            (20, "Action"),
+            (23, "Group"),
+            (27, "Device"),
+            (30, "Debug"),
+            (32, "CT Profile Data"),
+        ]),
+        line(&columns),
+    ]
+}
+
 /// The header of a Basic flow table, each line's titles by their field
 fn basic_flow_header() -> Vec<String> {
     let mut columns: Vec<String> = [
@@ -138,9 +188,11 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let mut referenced_patterns = vec![];
     let basic = PROG_GEN_CONFIG.ultraflex_basic_flow_tables();
     let blank_unnamed_tname = PROG_GEN_CONFIG.ultraflex_blank_unnamed_tname();
-    let mut omitted_instance_sheets = HashSet::new();
+    let options = SheetOptions::from_config();
+    let mut flow_names = vec![];
     let model = FLOW.with_all_flows(|flows| {
         let mut model = Model::new(SupportedTester::ULTRAFLEX);
+        flow_names = flows.keys().cloned().collect::<Vec<_>>();
         if basic {
             let mut processed_flows = Vec::with_capacity(flows.len());
             for (name, flow) in flows {
@@ -155,12 +207,16 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
                         output_dir,
                     )?);
                 }
-                omitted_instance_sheets.insert(format!("{}_instances", name));
                 model = next_model;
                 processed_flows.push((name.clone(), ast));
             }
-            let (next_model, mut files, mut rows, mut patterns) =
-                render_basic_flows(&processed_flows, output_dir, model, blank_unnamed_tname)?;
+            let (next_model, mut files, mut rows, mut patterns) = render_basic_flows_with(
+                &processed_flows,
+                output_dir,
+                model,
+                blank_unnamed_tname,
+                &options,
+            )?;
             model = next_model;
             generated.append(&mut files);
             resource_rows.append(&mut rows);
@@ -178,7 +234,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
                         output_dir,
                     )?);
                 }
-                let (next_model, mut files, mut rows, mut patterns) = render_flow_as(
+                let mut rendered = render_flow_sheets(
                     &ast,
                     output_dir,
                     next_model,
@@ -187,21 +243,62 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
                     blank_unnamed_tname,
                     None,
                     None,
+                    &options,
                 )?;
-                model = next_model;
-                generated.append(&mut files);
-                resource_rows.append(&mut rows);
-                referenced_patterns.append(&mut patterns);
+                model = rendered.model;
+                generated.append(&mut rendered.files);
+                resource_rows.append(&mut rendered.resource_rows);
+                referenced_patterns.append(&mut rendered.patterns);
             }
         }
         Ok(model)
     })?;
-    reconcile_basic_job_instances(&mut resource_rows, &omitted_instance_sheets);
+    // The sheets of the flows that weren't written: a Basic flow's test instance sheet, and
+    // with omit_empty_sheets an empty one, which the Job List can't name
+    let omitted_sheets = flow_names
+        .iter()
+        .flat_map(|name| [format!("{}_instances", name), format!("{}_patsets", name)])
+        .filter(|sheet| !generated.contains(&output_dir.join(format!("{}.txt", sheet))))
+        .collect::<HashSet<_>>();
+    reconcile_job_sheets(&mut resource_rows, &omitted_sheets);
     generated.append(&mut ResourceGenerator::new(resource_rows).render(output_dir)?);
     if let Some(path) = write_referenced_list(output_dir, referenced_patterns)? {
         generated.push(path);
     }
     Ok((generated, model))
+}
+
+/// How the sheets of the flows are written, see `Config::set_ultraflex_classic_flows`,
+/// `Config::set_ultraflex_classic_flow_table_version` and
+/// `Config::set_ultraflex_omit_empty_sheets`
+#[derive(Clone, Debug, Default)]
+struct SheetOptions {
+    /// The flows written as classic flow tables in Basic mode
+    classic_flows: Vec<String>,
+    /// Write classic flow tables as version 3.0
+    classic_v3: bool,
+    /// Leave out an empty pattern set sheet, and a classic flow's empty test instance sheet
+    omit_empty_sheets: bool,
+}
+
+impl SheetOptions {
+    fn from_config() -> Self {
+        Self {
+            classic_flows: PROG_GEN_CONFIG.ultraflex_classic_flows(),
+            classic_v3: PROG_GEN_CONFIG.ultraflex_classic_flow_table_version() == "3.0",
+            omit_empty_sheets: PROG_GEN_CONFIG.ultraflex_omit_empty_sheets(),
+        }
+    }
+}
+
+/// A flow's rendering: the model after it, its files, its resource rows, the patterns that
+/// it references and the tests that its rows run
+struct RenderedFlow {
+    model: Model,
+    files: Vec<PathBuf>,
+    resource_rows: Vec<ResourceRow>,
+    patterns: Vec<String>,
+    row_test_ids: HashSet<usize>,
 }
 
 /// Render a flow using the current global UltraFLEX configuration.
@@ -224,44 +321,100 @@ fn render_flow(
     )
 }
 
-/// Render all processed flows as Basic flow tables after every flow's definitions and
-/// post-cleaning wait flags have been collected.
+/// Render all processed flows as `render_basic_flows_with` does, with the default options
+#[cfg(test)]
 fn render_basic_flows(
+    processed_flows: &[(String, Node<PGM>)],
+    output_dir: &Path,
+    model: Model,
+    blank_unnamed_tname: bool,
+) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
+    render_basic_flows_with(
+        processed_flows,
+        output_dir,
+        model,
+        blank_unnamed_tname,
+        &SheetOptions::default(),
+    )
+}
+
+/// Render all processed flows as Basic flow tables after every flow's definitions and
+/// post-cleaning wait flags have been collected, but those of `options.classic_flows`,
+/// which are classic flow tables. A Basic flow that defines tests that no Basic flow's rows
+/// run, e.g. within a resources block, has a test instance sheet of them.
+fn render_basic_flows_with(
     processed_flows: &[(String, Node<PGM>)],
     output_dir: &Path,
     mut model: Model,
     blank_unnamed_tname: bool,
+    options: &SheetOptions,
 ) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
+    let is_classic = |name: &str| options.classic_flows.iter().any(|flow| flow == name);
     let mut effective_wait_flags = HashMap::new();
     let mut job_bindings = vec![];
-    for (_, ast) in processed_flows {
-        collect_wait_flags(ast, &mut effective_wait_flags);
-        collect_job_bindings(ast, &mut job_bindings);
+    for (name, ast) in processed_flows {
+        if !is_classic(name) {
+            collect_wait_flags(ast, &mut effective_wait_flags);
+            collect_job_bindings(ast, &mut job_bindings);
+        }
     }
     let mut generated = vec![];
     let mut resource_rows = vec![];
     let mut referenced_patterns = vec![];
+    let mut row_test_ids = HashSet::new();
     for (name, ast) in processed_flows {
-        let (next_model, mut files, mut rows, mut patterns) = render_flow_as(
+        let classic = is_classic(name);
+        let mut rendered = render_flow_sheets(
             ast,
             output_dir,
             model,
             name,
+            !classic,
+            blank_unnamed_tname,
+            (!classic).then_some(&effective_wait_flags),
+            (!classic).then_some(job_bindings.as_slice()),
+            options,
+        )?;
+        model = rendered.model;
+        generated.append(&mut rendered.files);
+        resource_rows.append(&mut rendered.resource_rows);
+        referenced_patterns.append(&mut rendered.patterns);
+        if !classic {
+            row_test_ids.extend(rendered.row_test_ids);
+        }
+    }
+    for (name, _) in processed_flows {
+        if is_classic(name) {
+            continue;
+        }
+        let unrun = model
+            .get_flow(Some(name))
+            .map(|flow| flow.tests.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| !row_test_ids.contains(id))
+            .collect::<Vec<_>>();
+        if unrun.is_empty() {
+            continue;
+        }
+        let generator = FlowGenerator::with_context(
+            model,
             true,
             blank_unnamed_tname,
-            Some(&effective_wait_flags),
-            Some(&job_bindings),
-        )?;
-        model = next_model;
-        generated.append(&mut files);
-        resource_rows.append(&mut rows);
-        referenced_patterns.append(&mut patterns);
+            vec![],
+            Some(effective_wait_flags.clone()),
+        );
+        let instance_path = output_dir.join(format!("{}_instances.txt", name));
+        generator.write_instance_sheet(&instance_path, unrun, &effective_wait_flags)?;
+        generated.push(instance_path);
+        model = generator.model;
     }
     Ok((model, generated, resource_rows, referenced_patterns))
 }
 
-/// Render a flow as a Basic flow table when `basic`, else as a classic flow table and its test
-/// instance sheet.
+/// Render a flow as a Basic flow table when `basic`, else as a classic flow table, of the
+/// version of `Config::ultraflex_classic_flow_table_version`, and its test instance sheet.
+#[cfg(test)]
 fn render_flow_as(
     ast: &Node<PGM>,
     output_dir: &Path,
@@ -272,6 +425,37 @@ fn render_flow_as(
     effective_wait_flags: Option<&HashMap<usize, Vec<String>>>,
     job_bindings: Option<&[JobSheetBinding]>,
 ) -> Result<(Model, Vec<PathBuf>, Vec<ResourceRow>, Vec<String>)> {
+    let rendered = render_flow_sheets(
+        ast,
+        output_dir,
+        model,
+        flow_name,
+        basic,
+        blank_unnamed_tname,
+        effective_wait_flags,
+        job_bindings,
+        &SheetOptions::default(),
+    )?;
+    Ok((
+        rendered.model,
+        rendered.files,
+        rendered.resource_rows,
+        rendered.patterns,
+    ))
+}
+
+/// Render a flow as `render_flow_as` does, returning its rendering
+fn render_flow_sheets(
+    ast: &Node<PGM>,
+    output_dir: &Path,
+    model: Model,
+    flow_name: &str,
+    basic: bool,
+    blank_unnamed_tname: bool,
+    effective_wait_flags: Option<&HashMap<usize, Vec<String>>>,
+    job_bindings: Option<&[JobSheetBinding]>,
+    options: &SheetOptions,
+) -> Result<RenderedFlow> {
     let bindings = match job_bindings {
         Some(bindings) => bindings.to_vec(),
         None => {
@@ -305,16 +489,28 @@ fn render_flow_as(
         let wait_flags = effective_wait_flags.unwrap_or(&generator.wait_flags);
         write_sheet(&flow_path, &header, &generator.basic_rows(wait_flags)?)?;
     } else {
-        write_sheet(&flow_path, &FLOW_HEADER, &generator.classic_rows())?;
+        if options.classic_v3 {
+            let header = classic_v3_flow_header();
+            let header: Vec<&str> = header.iter().map(String::as_str).collect();
+            write_sheet(&flow_path, &header, &generator.classic_v3_rows())?;
+        } else {
+            write_sheet(&flow_path, &FLOW_HEADER, &generator.classic_rows())?;
+        }
         let instance_path = output_dir.join(format!("{}_instances.txt", flow_name));
-        generator.write_instances(&instance_path, flow_name)?;
-        files.push(instance_path);
+        let has_tests = generator
+            .model
+            .get_flow(Some(flow_name))
+            .map_or(false, |flow| !flow.tests.is_empty());
+        if has_tests || !options.omit_empty_sheets {
+            generator.write_instances(&instance_path, flow_name)?;
+            files.push(instance_path);
+        }
     }
 
     let patset_path = output_dir.join(format!("{}_patsets.txt", flow_name));
-    generator.write_patsets(&patset_path)?;
-
-    files.push(patset_path);
+    if generator.write_patsets(&patset_path, options.omit_empty_sheets)? {
+        files.push(patset_path);
+    }
     let patgroups_path = output_dir.join(format!("{}_patgroups.txt", flow_name));
     if generator.write_patgroups(&patgroups_path)? {
         files.push(patgroups_path);
@@ -336,40 +532,47 @@ fn render_flow_as(
                 .to_string()
         })
         .collect();
-    Ok((generator.model, files, generator.resources_rows, patterns))
+    let row_test_ids = generator.row_test_ids();
+    Ok(RenderedFlow {
+        model: generator.model,
+        files,
+        resource_rows: generator.resources_rows,
+        patterns,
+        row_test_ids,
+    })
 }
 
-/// Omit Job List `instances` references to generated `<flow>_instances` sheets that Basic mode
-/// does not write, while preserving references to external test instance sheets.
-fn reconcile_basic_job_instances(
-    resource_rows: &mut [ResourceRow],
-    omitted_instance_sheets: &HashSet<String>,
-) {
-    if omitted_instance_sheets.is_empty() {
+/// Omit the Job List's references to the given flow sheets, which weren't written, e.g.
+/// `<flow>_instances` of a Basic flow that runs all of its tests, while keeping references to
+/// other sheets, e.g. external test instance sheets
+fn reconcile_job_sheets(resource_rows: &mut [ResourceRow], omitted_sheets: &HashSet<String>) {
+    if omitted_sheets.is_empty() {
         return;
     }
     for row in resource_rows {
         if row.kind != IGXLResourceKind::Jobs {
             continue;
         }
-        if let Some(instances) = row.values.get_mut("instances") {
-            let kept: Vec<String> = instances
-                .iter()
-                .flat_map(|entry| entry.split(','))
-                .map(str::trim)
-                .filter(|sheet| {
-                    if sheet.is_empty() {
-                        return false;
-                    }
-                    let base = sheet
-                        .strip_suffix(".txt")
-                        .or_else(|| sheet.strip_suffix(".TXT"))
-                        .unwrap_or(sheet);
-                    !omitted_instance_sheets.contains(base)
-                })
-                .map(str::to_string)
-                .collect();
-            *instances = kept;
+        for column in ["instances", "patsets"] {
+            if let Some(sheets) = row.values.get_mut(column) {
+                let kept: Vec<String> = sheets
+                    .iter()
+                    .flat_map(|entry| entry.split(','))
+                    .map(str::trim)
+                    .filter(|sheet| {
+                        if sheet.is_empty() {
+                            return false;
+                        }
+                        let base = sheet
+                            .strip_suffix(".txt")
+                            .or_else(|| sheet.strip_suffix(".TXT"))
+                            .unwrap_or(sheet);
+                        !omitted_sheets.contains(base)
+                    })
+                    .map(str::to_string)
+                    .collect();
+                *sheets = kept;
+            }
         }
     }
 }
