@@ -241,6 +241,8 @@ pub fn is_flow_option(key: &str) -> bool {
         "unless_enabled" => true,
         "if_job" => true,
         "unless_job" => true,
+        "if_part" => true,
+        "unless_part" => true,
         "if_ran" => true,
         "unless_ran" => true,
         "if_passed" => true,
@@ -308,6 +310,20 @@ where
             ref_ids.push(flow_api::start_condition_with_list_form(
                 FlowCondition::UnlessJob(ids),
                 is_list("unless_job", kwargs)?,
+                src_caller_meta(),
+            )?);
+        }
+        if let Some(ids) = extract_condition("if_part", kwargs)? {
+            ref_ids.push(flow_api::start_condition_with_list_form(
+                FlowCondition::IfPart(ids),
+                is_list("if_part", kwargs)?,
+                src_caller_meta(),
+            )?);
+        }
+        if let Some(ids) = extract_condition("unless_part", kwargs)? {
+            ref_ids.push(flow_api::start_condition_with_list_form(
+                FlowCondition::UnlessPart(ids),
+                is_list("unless_part", kwargs)?,
                 src_caller_meta(),
             )?);
         }

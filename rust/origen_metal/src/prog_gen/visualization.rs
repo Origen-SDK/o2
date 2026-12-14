@@ -581,6 +581,11 @@ fn describe_node(node: &Node<PGM>, model: &Model) -> Option<(&'static str, Strin
             format!("Wait flags {}: {}", id, flags.join(", ")),
             None,
         ),
+        PGM::IGXLOpcodeLine(opcode, parameter, _) => (
+            "action",
+            truncate(&format!("{} {}", opcode, parameter), 72),
+            None,
+        ),
         PGM::FlowData(_) => ("action", "Tester flow data".to_string(), None),
         PGM::Unknown(kind, raw) => ("action", format!("{}: {}", kind, truncate(raw, 56)), None),
         PGM::Comment(text) => ("note", truncate(text, 72), None),
@@ -637,6 +642,8 @@ fn condition_label(condition: &FlowCondition) -> String {
     match condition {
         FlowCondition::IfJob(values) => format!("If job: {}", values.join(", ")),
         FlowCondition::UnlessJob(values) => format!("Unless job: {}", values.join(", ")),
+        FlowCondition::IfPart(values) => format!("If part: {}", values.join(", ")),
+        FlowCondition::UnlessPart(values) => format!("Unless part: {}", values.join(", ")),
         FlowCondition::IfEnable(values) => format!("If enabled: {}", values.join(", ")),
         FlowCondition::UnlessEnable(values) => format!("Unless enabled: {}", values.join(", ")),
         FlowCondition::IfFlag(values) => format!("If flag: {}", values.join(", ")),

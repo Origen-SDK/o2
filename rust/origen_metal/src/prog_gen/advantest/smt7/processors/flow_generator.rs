@@ -702,6 +702,9 @@ impl Processor<PGM> for FlowGenerator {
             PGM::OnPassed(_) => Return::None, // Done manually within the PGMTest handler
             PGM::Else => Return::None,        // Handled by its parent
             PGM::Condition(cond) => match cond {
+                FlowCondition::IfPart(_) | FlowCondition::UnlessPart(_) => {
+                    bail!("V93K SMT7 flows have no equivalent of a part condition (if_part)")
+                }
                 FlowCondition::IfJob(jobs) | FlowCondition::UnlessJob(jobs) => {
                     let mut jobstr = "if".to_string();
                     let else_node = node.children.iter().find(|n| matches!(n.attrs, PGM::Else));

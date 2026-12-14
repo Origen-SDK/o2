@@ -116,6 +116,9 @@ pub enum PGM {
     Uniqueness(UniquenessOption),
 
     IGXLSetWaitFlags(usize, Vec<String>),
+    /// A row of an IG-XL flow sheet, as it is given: (opcode, parameter, named column
+    /// values), see `flow_api::igxl_opcode_line`
+    IGXLOpcodeLine(String, String, Vec<(String, String)>),
     /// A row in an IG-XL resource worksheet: (sheet kind, row name, named column values).
     IGXLResource(IGXLResource),
     /// Select the output name for one IG-XL worksheet family.
@@ -313,6 +316,7 @@ mod tests {
                 PGM::Namespace(_) => "namespace",
                 PGM::Uniqueness(_) => "uniqueness",
                 PGM::IGXLSetWaitFlags(_, _) => "igxl_set_wait_flags",
+                PGM::IGXLOpcodeLine(_, _, _) => "igxl_opcode_line",
                 PGM::IGXLResource(_) => "igxl_resource",
                 PGM::IGXLResourcesFilename(_, _) => "igxl_resources_filename",
                 PGM::FlowData(_) => "flow_data",

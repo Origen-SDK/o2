@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use flow::{collect_job_bindings, collect_wait_flags, FlowGenerator, JobSheetBinding};
+pub use flow::{opcode_line_column, OPCODE_LINE_COLUMNS};
 use patterns::write_referenced_list;
 use resources::{ResourceGenerator, ResourceRow};
 

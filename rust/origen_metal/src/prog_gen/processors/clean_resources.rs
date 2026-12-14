@@ -129,6 +129,8 @@ impl Processor<PGM> for FlowDataOnly {
             PGM::Condition(condition) => match condition {
                 FlowCondition::IfJob(_)
                 | FlowCondition::UnlessJob(_)
+                | FlowCondition::IfPart(_)
+                | FlowCondition::UnlessPart(_)
                 | FlowCondition::IfEnable(_)
                 | FlowCondition::UnlessEnable(_)
                 | FlowCondition::IfFlag(_)
