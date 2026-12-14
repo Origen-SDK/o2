@@ -6,6 +6,36 @@ use std::path::PathBuf;
 /// `Config::set_ultraflex_log_opcode`
 pub const ULTRAFLEX_LOG_OPCODES: [&str; 3] = ["logprint", "print", "error-print"];
 
+/// The versions of the classic UltraFLEX flow table that a flow can be written as, see
+/// `Config::set_ultraflex_classic_flow_table_version`
+pub const ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS: [&str; 2] = ["2.2", "3.0"];
+
+/// Returns an error unless `opcode` is one of `ULTRAFLEX_LOG_OPCODES`, see
+/// `Config::set_ultraflex_log_opcode`
+pub fn check_ultraflex_log_opcode(opcode: &str) -> crate::Result<()> {
+    if !ULTRAFLEX_LOG_OPCODES.contains(&opcode) {
+        bail!(
+            "UltraFLEX log_opcode must be one of {}, got '{}'",
+            ULTRAFLEX_LOG_OPCODES.join(", "),
+            opcode
+        );
+    }
+    Ok(())
+}
+
+/// Returns an error unless `version` is one of `ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS`, see
+/// `Config::set_ultraflex_classic_flow_table_version`
+pub fn check_ultraflex_classic_flow_table_version(version: &str) -> crate::Result<()> {
+    if !ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS.contains(&version) {
+        bail!(
+            "UltraFLEX classic_flow_table_version must be one of {}, got '{}'",
+            ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS.join(", "),
+            version
+        );
+    }
+    Ok(())
+}
+
 /// Configuration for the program generator, an singleton is instantiated as
 /// `PROG_GEN_CONFIG` in `lib.rs`
 #[derive(Debug)]
@@ -49,6 +79,12 @@ pub struct Config {
     ultraflex_log_opcode: RwLock<String>,
     /// Write the text of an UltraFLEX log message in double quotes
     ultraflex_quote_log_text: RwLock<bool>,
+    /// The UltraFLEX flows written as classic flow tables when the others are Basic ones
+    ultraflex_classic_flows: RwLock<Vec<String>>,
+    /// The version of the classic UltraFLEX flow table: `2.2` or `3.0`
+    ultraflex_classic_flow_table_version: RwLock<String>,
+    /// Leave out a flow's UltraFLEX pattern set or test instance sheet that would be empty
+    ultraflex_omit_empty_sheets: RwLock<bool>,
     /// Custom relative flow package/path for V93K SMT8 flows instead of `flows`
     smt8_flow_path: RwLock<Option<String>>,
     /// Package prefix prepended to V93K SMT8 `calls` references for generated flows
@@ -95,6 +131,9 @@ impl Default for Config {
             ultraflex_enable_expressions: RwLock::new(false),
             ultraflex_log_opcode: RwLock::new("logprint".to_string()),
             ultraflex_quote_log_text: RwLock::new(false),
+            ultraflex_classic_flows: RwLock::new(vec![]),
+            ultraflex_classic_flow_table_version: RwLock::new("2.2".to_string()),
+            ultraflex_omit_empty_sheets: RwLock::new(false),
             smt8_flow_path: RwLock::new(None),
             smt8_calls_package_prefix: RwLock::new(None),
         }
@@ -338,13 +377,7 @@ impl Config {
     /// each to the datalog when datalogging is enabled; otherwise `print` and `error-print`
     /// write to the Test Program Output window in debug mode, and `logprint` nowhere.
     pub fn set_ultraflex_log_opcode(&self, opcode: &str) -> crate::Result<()> {
-        if !ULTRAFLEX_LOG_OPCODES.contains(&opcode) {
-            bail!(
-                "UltraFLEX log_opcode must be one of {}, got '{}'",
-                ULTRAFLEX_LOG_OPCODES.join(", "),
-                opcode
-            );
-        }
+        check_ultraflex_log_opcode(opcode)?;
         *self.ultraflex_log_opcode.write() = opcode.to_string();
         Ok(())
     }
@@ -365,6 +398,49 @@ impl Config {
     /// Returns true if the text of an UltraFLEX log message is written in double quotes
     pub fn ultraflex_quote_log_text(&self) -> bool {
         *self.ultraflex_quote_log_text.read()
+    }
+
+    /// Set the UltraFLEX flows that are written as classic flow tables, with a test instance
+    /// sheet, when the others are written as Basic flow tables, see
+    /// `set_ultraflex_basic_flow_tables`. A flow is named as it was created; names of flows
+    /// that the program doesn't have are ignored, with a warning when the program is rendered.
+    /// No flows by default.
+    pub fn set_ultraflex_classic_flows(&self, flows: Vec<String>) {
+        *self.ultraflex_classic_flows.write() = flows;
+    }
+
+    /// Returns the UltraFLEX flows that are written as classic flow tables in Basic mode
+    pub fn ultraflex_classic_flows(&self) -> Vec<String> {
+        self.ultraflex_classic_flows.read().clone()
+    }
+
+    /// Set the version of the classic UltraFLEX flow table, `2.2` by default. Version `3.0`,
+    /// as IG-XL 10 writes it, has the CT Profile Data columns before the Comment column, and
+    /// names the Action and Datalog Display Scale columns as IG-XL 10 does.
+    pub fn set_ultraflex_classic_flow_table_version(&self, version: &str) -> crate::Result<()> {
+        check_ultraflex_classic_flow_table_version(version)?;
+        *self.ultraflex_classic_flow_table_version.write() = version.to_string();
+        Ok(())
+    }
+
+    /// Returns the version of the classic UltraFLEX flow table
+    pub fn ultraflex_classic_flow_table_version(&self) -> String {
+        self.ultraflex_classic_flow_table_version.read().clone()
+    }
+
+    /// Set whether the pattern set sheet of an UltraFLEX flow that has no pattern sets, and
+    /// the test instance sheet of a classic flow table that has no tests, are left out, as
+    /// its pattern group and subroutine sheets are, rather than written with only their
+    /// headers, which they are by default. A Job List reference to a sheet that is left out
+    /// is removed.
+    pub fn set_ultraflex_omit_empty_sheets(&self, omit: bool) {
+        *self.ultraflex_omit_empty_sheets.write() = omit;
+    }
+
+    /// Returns true if an UltraFLEX flow's empty pattern set and test instance sheets are
+    /// left out
+    pub fn ultraflex_omit_empty_sheets(&self) -> bool {
+        *self.ultraflex_omit_empty_sheets.read()
     }
 
     /// Set a custom relative flow package/path for V93K SMT8 flows instead of the default `flows`,

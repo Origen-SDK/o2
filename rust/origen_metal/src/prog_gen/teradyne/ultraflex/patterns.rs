@@ -56,7 +56,9 @@ pub(super) fn write_referenced_list(
 }
 
 impl FlowGenerator {
-    pub(super) fn write_patsets(&self, path: &Path) -> Result<()> {
+    /// Write the flow's pattern set sheet, unless it has none and `omit_empty`, returning
+    /// whether it was written
+    pub(super) fn write_patsets(&self, path: &Path, omit_empty: bool) -> Result<bool> {
         let mut rows = vec![];
         for patset in self.patsets.values() {
             if patset.kind != PatternGroupType::Patset {
@@ -71,7 +73,11 @@ impl FlowGenerator {
                 rows.push(format!("\t{}", fields.join("\t")));
             }
         }
-        write_sheet(path, &PATSET_HEADER, &rows)
+        if rows.is_empty() && omit_empty {
+            return Ok(false);
+        }
+        write_sheet(path, &PATSET_HEADER, &rows)?;
+        Ok(true)
     }
 
     pub(super) fn write_patgroups(&self, path: &Path) -> Result<bool> {
