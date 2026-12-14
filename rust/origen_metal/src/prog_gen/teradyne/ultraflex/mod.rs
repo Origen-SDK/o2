@@ -33,25 +33,82 @@ const BASIC_FLOW_FIELDS: usize = 181;
 /// column
 const CLASSIC_V3_FLOW_FIELDS: usize = 39;
 
+/// The column titles that a Basic and a version 3.0 classic flow table have in common, from
+/// the empty first column to the last CT Profile Data column, Flow Step Locked
+const FLOW_COLUMN_TITLES: [&str; 37] = [
+    "",
+    "Label",
+    "Enable",
+    "Job",
+    "Part",
+    "Env",
+    "Opcode",
+    "Parameter",
+    "TName",
+    "TNum",
+    "LoLim",
+    "HiLim",
+    "Datalog Display Scale",
+    "Units",
+    "Format",
+    "Pass",
+    "Fail",
+    "Pass",
+    "Fail",
+    "Result",
+    "Pass",
+    "Fail",
+    "State",
+    "Specifier",
+    "Sense",
+    "Condition",
+    "Name",
+    "Sense",
+    "Condition",
+    "Name",
+    "Assume",
+    "Sites",
+    "Elapsed Time (s)",
+    "Background Type",
+    "Serialize",
+    "Resource Lock",
+    "Flow Step Locked",
+];
+
+/// The titles of the groups of `FLOW_COLUMN_TITLES`, by the field of their first column
+const FLOW_GROUP_TITLES: [(usize, &str); 11] = [
+    (3, "Gate"),
+    (6, "Command"),
+    (10, "Limits"),
+    (12, "Datalog Display Results"),
+    (15, "Bin Number"),
+    (17, "Sort Number"),
+    (20, "Action"),
+    (23, "Group"),
+    (27, "Device"),
+    (30, "Debug"),
+    (32, "CT Profile Data"),
+];
+
+/// A header line of `fields` fields, each title at its field
+fn header_line(fields: usize, titles: &[(usize, &str)]) -> String {
+    let mut line = vec![String::new(); fields];
+    for (field, title) in titles {
+        line[*field] = title.to_string();
+    }
+    line.join("\t")
+}
+
 /// The header of a version 3.0 classic flow table, as IG-XL 10 writes it: the columns of a
 /// Basic flow table without its test instance columns
 fn classic_v3_flow_header() -> Vec<String> {
-    let line = |titles: &[(usize, &str)]| -> String {
-        let mut fields = vec![String::new(); CLASSIC_V3_FLOW_FIELDS];
-        for (field, title) in titles {
-            fields[*field] = title.to_string();
-        }
-        fields.join("\t")
-    };
-    let basic = basic_flow_header();
-    // Label to Flow Step Locked, as a Basic flow table has them
-    let flow_columns = basic[3].split('\t').take(37).collect::<Vec<_>>();
-    let mut columns = flow_columns
+    let line = |titles: &[(usize, &str)]| header_line(CLASSIC_V3_FLOW_FIELDS, titles);
+    let mut columns = FLOW_COLUMN_TITLES
         .iter()
+        .copied()
         .enumerate()
-        .map(|(field, title)| (field, *title))
         .collect::<Vec<_>>();
-    columns.push((37, "Comment"));
+    columns.push((FLOW_COLUMN_TITLES.len(), "Comment"));
     vec![
         line(&[
             (
@@ -61,90 +118,47 @@ fn classic_v3_flow_header() -> Vec<String> {
             (1, "Flow Table"),
         ]),
         line(&[(6, "Flow Domain:")]),
-        line(&[
-            (3, "Gate"),
-            (6, "Command"),
-            (10, "Limits"),
-            (12, "Datalog Display Results"),
-            (15, "Bin Number"),
-            (17, "Sort Number"),
-            (20, "Action"),
-            (23, "Group"),
-            (27, "Device"),
-            (30, "Debug"),
-            (32, "CT Profile Data"),
-        ]),
+        line(&FLOW_GROUP_TITLES),
         line(&columns),
     ]
 }
 
 /// The header of a Basic flow table, each line's titles by their field
 fn basic_flow_header() -> Vec<String> {
-    let mut columns: Vec<String> = [
-        "",
-        "Label",
-        "Enable",
-        "Job",
-        "Part",
-        "Env",
-        "Opcode",
-        "Parameter",
-        "TName",
-        "TNum",
-        "LoLim",
-        "HiLim",
-        "Datalog Display Scale",
-        "Units",
-        "Format",
-        "Pass",
-        "Fail",
-        "Pass",
-        "Fail",
-        "Result",
-        "Pass",
-        "Fail",
-        "State",
-        "Specifier",
-        "Sense",
-        "Condition",
-        "Name",
-        "Sense",
-        "Condition",
-        "Name",
-        "Assume",
-        "Sites",
-        "Elapsed Time (s)",
-        "Background Type",
-        "Serialize",
-        "Resource Lock",
-        "Flow Step Locked",
-        "Type",
-        "Name",
-        "Called As",
-        "Category",
-        "Selector",
-        "Category",
-        "Selector",
-        "Time Sets",
-        "Edge Sets",
-        "Pin Levels",
-        "Mixed Signal Timing",
-        "Overlay",
-    ]
-    .iter()
-    .map(|title| title.to_string())
-    .collect();
+    let mut columns: Vec<String> = FLOW_COLUMN_TITLES
+        .iter()
+        .chain(
+            [
+                "Type",
+                "Name",
+                "Called As",
+                "Category",
+                "Selector",
+                "Category",
+                "Selector",
+                "Time Sets",
+                "Edge Sets",
+                "Pin Levels",
+                "Mixed Signal Timing",
+                "Overlay",
+            ]
+            .iter(),
+        )
+        .map(|title| title.to_string())
+        .collect();
     columns.extend((0..=129).map(|i| format!("Arg{}", i)));
     columns.push("Comment".to_string());
     columns.push(String::new());
 
-    let line = |titles: &[(usize, &str)]| -> String {
-        let mut fields = vec![String::new(); BASIC_FLOW_FIELDS];
-        for (field, title) in titles {
-            fields[*field] = title.to_string();
-        }
-        fields.join("\t")
-    };
+    let line = |titles: &[(usize, &str)]| header_line(BASIC_FLOW_FIELDS, titles);
+    let mut groups = FLOW_GROUP_TITLES.to_vec();
+    groups.extend([
+        (37, "Test Procedure"),
+        (40, "DC Specs"),
+        (42, "AC Specs"),
+        (44, "Sheet Parameters"),
+        (49, "Other Parameters"),
+    ]);
     vec![
         line(&[
             (
@@ -154,24 +168,7 @@ fn basic_flow_header() -> Vec<String> {
             (1, "Flow Table (Basic)"),
         ]),
         line(&[(6, "Flow Domain:")]),
-        line(&[
-            (3, "Gate"),
-            (6, "Command"),
-            (10, "Limits"),
-            (12, "Datalog Display Results"),
-            (15, "Bin Number"),
-            (17, "Sort Number"),
-            (20, "Action"),
-            (23, "Group"),
-            (27, "Device"),
-            (30, "Debug"),
-            (32, "CT Profile Data"),
-            (37, "Test Procedure"),
-            (40, "DC Specs"),
-            (42, "AC Specs"),
-            (44, "Sheet Parameters"),
-            (49, "Other Parameters"),
-        ]),
+        line(&groups),
         columns.join("\t"),
     ]
 }
@@ -188,7 +185,7 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
     let mut referenced_patterns = vec![];
     let basic = PROG_GEN_CONFIG.ultraflex_basic_flow_tables();
     let blank_unnamed_tname = PROG_GEN_CONFIG.ultraflex_blank_unnamed_tname();
-    let options = SheetOptions::from_config();
+    let options = SheetOptions::from_config()?;
     let mut flow_names = vec![];
     let model = FLOW.with_all_flows(|flows| {
         let mut model = Model::new(SupportedTester::ULTRAFLEX);
@@ -253,12 +250,25 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
         }
         Ok(model)
     })?;
+    if basic {
+        for name in &options.classic_flows {
+            if !flow_names.contains(name) {
+                log_warning!(
+                    "UltraFLEX classic_flows names '{}', which is not a flow of the program, \
+                     its flows are: {}",
+                    name,
+                    flow_names.join(", ")
+                );
+            }
+        }
+    }
     // The sheets of the flows that weren't written: a Basic flow's test instance sheet, and
     // with omit_empty_sheets an empty one, which the Job List can't name
+    let written = generated.iter().collect::<HashSet<_>>();
     let omitted_sheets = flow_names
         .iter()
         .flat_map(|name| [format!("{}_instances", name), format!("{}_patsets", name)])
-        .filter(|sheet| !generated.contains(&output_dir.join(format!("{}.txt", sheet))))
+        .filter(|sheet| !written.contains(&output_dir.join(format!("{}.txt", sheet))))
         .collect::<HashSet<_>>();
     reconcile_job_sheets(&mut resource_rows, &omitted_sheets);
     generated.append(&mut ResourceGenerator::new(resource_rows).render(output_dir)?);
@@ -275,19 +285,42 @@ pub fn render(output_dir: &Path) -> Result<(Vec<PathBuf>, Model)> {
 struct SheetOptions {
     /// The flows written as classic flow tables in Basic mode
     classic_flows: Vec<String>,
-    /// Write classic flow tables as version 3.0
-    classic_v3: bool,
+    /// The version of a classic flow table
+    classic_version: ClassicFlowTableVersion,
     /// Leave out an empty pattern set sheet, and a classic flow's empty test instance sheet
     omit_empty_sheets: bool,
 }
 
 impl SheetOptions {
-    fn from_config() -> Self {
-        Self {
+    fn from_config() -> Result<Self> {
+        Ok(Self {
             classic_flows: PROG_GEN_CONFIG.ultraflex_classic_flows(),
-            classic_v3: PROG_GEN_CONFIG.ultraflex_classic_flow_table_version() == "3.0",
+            classic_version: ClassicFlowTableVersion::from_version(
+                &PROG_GEN_CONFIG.ultraflex_classic_flow_table_version(),
+            )?,
             omit_empty_sheets: PROG_GEN_CONFIG.ultraflex_omit_empty_sheets(),
-        }
+        })
+    }
+}
+
+/// A version of the classic flow table, see `config::ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClassicFlowTableVersion {
+    #[default]
+    V2_2,
+    V3_0,
+}
+
+impl ClassicFlowTableVersion {
+    fn from_version(version: &str) -> Result<Self> {
+        Ok(match version {
+            "2.2" => Self::V2_2,
+            "3.0" => Self::V3_0,
+            _ => bail!(
+                "UltraFLEX classic_flow_table_version '{}' is not supported",
+                version
+            ),
+        })
     }
 }
 
@@ -489,12 +522,15 @@ fn render_flow_sheets(
         let wait_flags = effective_wait_flags.unwrap_or(&generator.wait_flags);
         write_sheet(&flow_path, &header, &generator.basic_rows(wait_flags)?)?;
     } else {
-        if options.classic_v3 {
-            let header = classic_v3_flow_header();
-            let header: Vec<&str> = header.iter().map(String::as_str).collect();
-            write_sheet(&flow_path, &header, &generator.classic_v3_rows())?;
-        } else {
-            write_sheet(&flow_path, &FLOW_HEADER, &generator.classic_rows())?;
+        match options.classic_version {
+            ClassicFlowTableVersion::V3_0 => {
+                let header = classic_v3_flow_header();
+                let header: Vec<&str> = header.iter().map(String::as_str).collect();
+                write_sheet(&flow_path, &header, &generator.classic_v3_rows())?;
+            }
+            ClassicFlowTableVersion::V2_2 => {
+                write_sheet(&flow_path, &FLOW_HEADER, &generator.classic_rows())?;
+            }
         }
         let instance_path = output_dir.join(format!("{}_instances.txt", flow_name));
         let has_tests = generator

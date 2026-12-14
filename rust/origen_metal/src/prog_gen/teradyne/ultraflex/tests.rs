@@ -1109,7 +1109,7 @@ fn basic_mode_can_write_classic_flows_and_the_tests_that_no_row_runs() -> Result
     let dir = tempdir()?;
     let options = SheetOptions {
         classic_flows: vec!["main".to_string()],
-        classic_v3: true,
+        classic_version: ClassicFlowTableVersion::V3_0,
         omit_empty_sheets: true,
     };
     let (_, files, _, _) = render_basic_flows_with(&processed, dir.path(), model, true, &options)?;

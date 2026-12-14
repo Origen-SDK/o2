@@ -246,13 +246,13 @@ fn set_ultraflex_options(
     omit_empty_sheets: bool,
 ) -> PyResult<()> {
     // Checked first, so that an invalid opcode or version leaves every option as it was
+    origen_metal::prog_gen::config::check_ultraflex_log_opcode(log_opcode)?;
+    origen_metal::prog_gen::config::check_ultraflex_classic_flow_table_version(
+        classic_flow_table_version,
+    )?;
     let config = &origen_metal::PROG_GEN_CONFIG;
-    let previous_version = config.ultraflex_classic_flow_table_version();
+    config.set_ultraflex_log_opcode(log_opcode)?;
     config.set_ultraflex_classic_flow_table_version(classic_flow_table_version)?;
-    if let Err(error) = config.set_ultraflex_log_opcode(log_opcode) {
-        config.set_ultraflex_classic_flow_table_version(&previous_version)?;
-        return Err(error.into());
-    }
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_basic_flow_tables(basic_flow_tables);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_blank_unnamed_tname(blank_unnamed_tname);
     origen_metal::PROG_GEN_CONFIG.set_ultraflex_global_spec_defaults(global_spec_defaults);

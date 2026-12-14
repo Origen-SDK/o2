@@ -10,6 +10,32 @@ pub const ULTRAFLEX_LOG_OPCODES: [&str; 3] = ["logprint", "print", "error-print"
 /// `Config::set_ultraflex_classic_flow_table_version`
 pub const ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS: [&str; 2] = ["2.2", "3.0"];
 
+/// Returns an error unless `opcode` is one of `ULTRAFLEX_LOG_OPCODES`, see
+/// `Config::set_ultraflex_log_opcode`
+pub fn check_ultraflex_log_opcode(opcode: &str) -> crate::Result<()> {
+    if !ULTRAFLEX_LOG_OPCODES.contains(&opcode) {
+        bail!(
+            "UltraFLEX log_opcode must be one of {}, got '{}'",
+            ULTRAFLEX_LOG_OPCODES.join(", "),
+            opcode
+        );
+    }
+    Ok(())
+}
+
+/// Returns an error unless `version` is one of `ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS`, see
+/// `Config::set_ultraflex_classic_flow_table_version`
+pub fn check_ultraflex_classic_flow_table_version(version: &str) -> crate::Result<()> {
+    if !ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS.contains(&version) {
+        bail!(
+            "UltraFLEX classic_flow_table_version must be one of {}, got '{}'",
+            ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS.join(", "),
+            version
+        );
+    }
+    Ok(())
+}
+
 /// Configuration for the program generator, an singleton is instantiated as
 /// `PROG_GEN_CONFIG` in `lib.rs`
 #[derive(Debug)]
@@ -351,13 +377,7 @@ impl Config {
     /// each to the datalog when datalogging is enabled; otherwise `print` and `error-print`
     /// write to the Test Program Output window in debug mode, and `logprint` nowhere.
     pub fn set_ultraflex_log_opcode(&self, opcode: &str) -> crate::Result<()> {
-        if !ULTRAFLEX_LOG_OPCODES.contains(&opcode) {
-            bail!(
-                "UltraFLEX log_opcode must be one of {}, got '{}'",
-                ULTRAFLEX_LOG_OPCODES.join(", "),
-                opcode
-            );
-        }
+        check_ultraflex_log_opcode(opcode)?;
         *self.ultraflex_log_opcode.write() = opcode.to_string();
         Ok(())
     }
@@ -383,7 +403,8 @@ impl Config {
     /// Set the UltraFLEX flows that are written as classic flow tables, with a test instance
     /// sheet, when the others are written as Basic flow tables, see
     /// `set_ultraflex_basic_flow_tables`. A flow is named as it was created; names of flows
-    /// that the program doesn't have are ignored. No flows by default.
+    /// that the program doesn't have are ignored, with a warning when the program is rendered.
+    /// No flows by default.
     pub fn set_ultraflex_classic_flows(&self, flows: Vec<String>) {
         *self.ultraflex_classic_flows.write() = flows;
     }
@@ -397,13 +418,7 @@ impl Config {
     /// as IG-XL 10 writes it, has the CT Profile Data columns before the Comment column, and
     /// names the Action and Datalog Display Scale columns as IG-XL 10 does.
     pub fn set_ultraflex_classic_flow_table_version(&self, version: &str) -> crate::Result<()> {
-        if !ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS.contains(&version) {
-            bail!(
-                "UltraFLEX classic_flow_table_version must be one of {}, got '{}'",
-                ULTRAFLEX_CLASSIC_FLOW_TABLE_VERSIONS.join(", "),
-                version
-            );
-        }
+        check_ultraflex_classic_flow_table_version(version)?;
         *self.ultraflex_classic_flow_table_version.write() = version.to_string();
         Ok(())
     }

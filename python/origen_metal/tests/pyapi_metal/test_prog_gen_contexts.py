@@ -1264,3 +1264,29 @@ def test_ultraflex_classic_flows_unrun_instances_and_empty_pattern_sets(tmp_path
 def test_ultraflex_options_check_the_classic_flow_table_version():
     with pytest.raises(Exception, match="must be one of 2.2, 3.0"):
         om.prog_gen.set_ultraflex_options(classic_flow_table_version="3")
+
+
+def test_ultraflex_options_are_left_as_they_were_by_an_invalid_one(tmp_path):
+    interface = om.interface.PyInterface()
+    igxl = om.tester_apis.IGXL("ultraflex")
+    refs = om.prog_gen.start_new_flow("main", None, None, None)
+    igxl.new_custom_test_instance("t1", "my_tml.Test", proc_type=".NET")
+    interface.add_test("t1")
+    om.prog_gen.end_flow(refs)
+    try:
+        om.prog_gen.set_ultraflex_options(
+            basic_flow_tables=True,
+            classic_flows=["main"],
+            classic_flow_table_version="3.0",
+        )
+        # A valid version with an invalid opcode, and the reverse, changes neither
+        for version, opcode in (("2.2", "printf"), ("3", "print")):
+            with pytest.raises(Exception, match="must be one of"):
+                om.prog_gen.set_ultraflex_options(
+                    classic_flow_table_version=version, log_opcode=opcode
+                )
+        om.prog_gen.render_program_for("ultraflex", str(tmp_path))
+    finally:
+        om.prog_gen.set_ultraflex_options()
+    flow = (tmp_path / "main_flow.txt").read_text()
+    assert flow.startswith("DTFlowtableSheet,version=3.0")
